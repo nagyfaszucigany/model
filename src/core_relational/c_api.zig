@@ -106,6 +106,7 @@ const PerturbationRecord = struct {
     type: enum { Node, Edge },
     target_id: []const u8,
     target_id2: []const u8,
+    edge_index: usize,
     old_weight: f64,
     old_real: f64,
     old_imag: f64,
@@ -301,13 +302,14 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
         records.clearRetainingCapacity();
         var edge_iter = graph.edges.iterator();
         while (edge_iter.next()) |entry| {
-            for (entry.value_ptr.items) |*edge| {
+            for (entry.value_ptr.items, 0..) |*edge, edge_index| {
                 if (self.prng.random().float(f64) < self.perturb_edge_prob) {
                     const perturbation = (self.prng.random().float(f64) - 0.5) * self.temperature * self.perturb_edge_factor;
                     try records.append(.{
                         .type = .Edge,
                         .target_id = edge.source,
                         .target_id2 = edge.target,
+                        .edge_index = edge_index,
                         .old_weight = edge.weight,
                         .old_real = 0.0,
                         .old_imag = 0.0,
@@ -327,6 +329,7 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
                     .type = .Node,
                     .target_id = entry.key_ptr.*,
                     .target_id2 = "",
+                    .edge_index = 0,
                     .old_weight = 0.0,
                     .old_real = state.re,
                     .old_imag = state.im,
@@ -345,8 +348,8 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
             if (rec.type == .Edge) {
                 const key = EdgeKey{ .source = rec.target_id, .target = rec.target_id2 };
                 if (graph.edges.getPtr(key)) |list| {
-                    if (list.items.len > 0) {
-                        list.items[0].weight = rec.old_weight;
+                    if (rec.edge_index < list.items.len) {
+                        list.items[rec.edge_index].weight = rec.old_weight;
                     }
                 }
             } else if (rec.type == .Node) {

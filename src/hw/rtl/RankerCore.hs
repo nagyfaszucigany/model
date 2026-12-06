@@ -24,19 +24,13 @@ type TokenSetSize = 64
 type CandTokensSize = 16
 
 fixWeightBase :: Fix16
-fixWeightBase = 0.25
+fixWeightBase = 0.4
 
 fixWeightOverlap :: Fix16
-fixWeightOverlap = 0.1875
+fixWeightOverlap = 0.3
 
 fixWeightJaccard :: Fix16
-fixWeightJaccard = 0.1875
-
-fixWeightDiversity :: Fix16
-fixWeightDiversity = 0.1875
-
-fixWeightProximity :: Fix16
-fixWeightProximity = 0.1875
+fixWeightJaccard = 0.3
 
 fixMaxRawScoreInv :: Fix16
 fixMaxRawScoreInv = 0.010009765625
@@ -285,17 +279,13 @@ fuseScores
     -> ScoreFix
     -> ScoreFix
     -> ScoreFix
-    -> ScoreFix
-    -> ScoreFix
-fuseScores (ScoreFix base) (ScoreFix overlap) (ScoreFix jaccard) (ScoreFix prox) (ScoreFix divScore) =
+fuseScores (ScoreFix base) (ScoreFix overlap) (ScoreFix jaccard) =
     let rawBase = max 0.0 (min 100.0 base)
         scaledBase = rawBase * fixMaxRawScoreInv
         partBase = scaledBase * fixWeightBase
         partOverlap = (max 0.0 (min 1.0 overlap)) * fixWeightOverlap
         partJaccard = (max 0.0 (min 1.0 jaccard)) * fixWeightJaccard
-        partProx = (max 0.0 (min 1.0 prox)) * fixWeightProximity
-        partDiv = (max 0.0 (min 1.0 divScore)) * fixWeightDiversity
-        combined = partBase + partOverlap + partJaccard + partProx + partDiv
+        combined = partBase + partOverlap + partJaccard
         finalClamped = max 0.0 (min 1.0 combined)
     in ScoreFix finalClamped
 
@@ -410,7 +400,7 @@ rankerEngineT st cmd = case csFSM st of
                                    else ScoreFix (min 1.0 ((fromIntegral cUnique :: Fix16) / (fromIntegral totTokens :: Fix16)))
                         ovScore = if maxUnique == 0 then ScoreFix 0.0
                                   else ScoreFix (min 1.0 ((fromIntegral nextOverlap :: Fix16) / (fromIntegral maxUnique :: Fix16)))
-                        fused = fuseScores (tsBaseScore tin) ovScore jaccard prox divScore
+                        fused = fuseScores (tsBaseScore tin) ovScore jaccard
                         candRanked = RankedCandidate (tsSegmentID tin) fused (tsPosition tin) True
                         (nextSystolic, _) = stepSystolicArray (csSystolic st) candRanked
                         nextSt = st
@@ -450,7 +440,7 @@ rankerEngineT st cmd = case csFSM st of
                     pScore = 1.0 - ((fromIntegral pClamped :: Fix16) / 1000.0)
                     prox = ScoreFix (max 0.0 (min 1.0 pScore))
                     (divScore, ovScore) = computeCandidateDiversityAndOverlap (csQueryTokens st) (candTokens cand)
-                    fused = fuseScores (candBaseScore cand) ovScore jaccard prox divScore
+                    fused = fuseScores (candBaseScore cand) ovScore jaccard
                     candRanked = RankedCandidate (candID cand) fused (candPosition cand) True
                     (nextSystolic, _) = stepSystolicArray (csSystolic st) candRanked
                     nextSt = st { csSystolic = nextSystolic }
@@ -496,7 +486,7 @@ rankerEngineT st cmd = case csFSM st of
                                    else ScoreFix (min 1.0 ((fromIntegral cUnique :: Fix16) / (fromIntegral totTokens :: Fix16)))
                         ovScore = if maxUnique == 0 then ScoreFix 0.0
                                   else ScoreFix (min 1.0 ((fromIntegral nextOverlap :: Fix16) / (fromIntegral maxUnique :: Fix16)))
-                        fused = fuseScores (tsBaseScore tin) ovScore jaccard prox divScore
+                        fused = fuseScores (tsBaseScore tin) ovScore jaccard
                         candRanked = RankedCandidate (tsSegmentID tin) fused (tsPosition tin) True
                         (nextSystolic, _) = stepSystolicArray (csSystolic st) candRanked
                         nextSt = st

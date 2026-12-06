@@ -72,9 +72,13 @@ pub fn build(b: *std.Build) void {
     kernels_gpu_step.setCwd(b.path(accel_dir));
     kernels_gpu_step.step.dependOn(&futhark_sync_step.step);
 
-    const futhark_check_step = b.addSystemCommand(&.{ "futhark", "check", "main.fut", "futhark_kernels.fut" });
-    futhark_check_step.setCwd(b.path(accel_dir));
-    futhark_check_step.step.dependOn(&futhark_sync_step.step);
+    const futhark_check_main_step = b.addSystemCommand(&.{ "futhark", "check", "main.fut" });
+    futhark_check_main_step.setCwd(b.path(accel_dir));
+    futhark_check_main_step.step.dependOn(&futhark_sync_step.step);
+
+    const futhark_check_kernels_step = b.addSystemCommand(&.{ "futhark", "check", "futhark_kernels.fut" });
+    futhark_check_kernels_step.setCwd(b.path(accel_dir));
+    futhark_check_kernels_step.step.dependOn(&futhark_sync_step.step);
 
     const regenerate_futhark_step = b.step("regen-futhark", "Regenerate every Futhark C source from the .fut definitions");
     regenerate_futhark_step.dependOn(&main_cpu_step.step);
@@ -83,7 +87,8 @@ pub fn build(b: *std.Build) void {
     regenerate_futhark_step.dependOn(&kernels_gpu_step.step);
 
     const futhark_lint_step = b.step("futhark-check", "Type check every Futhark source");
-    futhark_lint_step.dependOn(&futhark_check_step.step);
+    futhark_lint_step.dependOn(&futhark_check_main_step.step);
+    futhark_lint_step.dependOn(&futhark_check_kernels_step.step);
 
     const cpu_cflags = [_][]const u8{ "-O2", "-std=c11" };
     const gpu_cflags = [_][]const u8{ "-O2", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
@@ -242,18 +247,15 @@ pub fn build(b: *std.Build) void {
     // The accel-backed half of the invariant suite. Its import closure reaches
     // `src/hw/accel/accel_interface.zig`, whose `pub extern "c" fn futhark_*`
     // declarations are called from its destructors, so this artifact needs the
-    // Futhark-generated C to link. It is registered WITHOUT the Futhark
-    // codegen step so the failure surfaces as a link error rather than a
-    // missing-tool error, and it is reported as blocked when that happens.
+    // Futhark-generated C to link: same sources and codegen dependency as the
+    // inference server.
     const rsf_native_accel_tests = b.addTest(.{
         .name = "rsf-native-accel-tests",
         .root_source_file = b.path("src/tests/rsf_native_accel_test.zig"),
         .target = target,
         .optimize = optimize,
     });
-    rsf_native_accel_tests.linkLibC();
-    rsf_native_accel_tests.root_module.addOptions("build_options", build_options);
-    rsf_native_accel_tests.root_module.addImport("jaide", jaide_mod);
+    applyAccel(rsf_native_accel_tests, accel, false);
     const run_rsf_native_accel_tests = b.addRunArtifact(rsf_native_accel_tests);
     const test_rsf_native_accel_step = b.step("test-rsf-native-accel", "Run the accelerator-backed RSF-native invariants (needs the Futhark-generated C)");
     test_rsf_native_accel_step.dependOn(&run_rsf_native_accel_tests.step);

@@ -26,7 +26,7 @@ pub const CHECKPOINT_VERSION = checkpoint_envelope.VERSION;
 pub const CHECKPOINT_TRAILER = checkpoint_envelope.TRAILER;
 pub const sfd_fisher_gamma_default: f32 = 0.99;
 pub const sfd_fisher_epsilon_default: f32 = 1e-8;
-pub const fused_logdet_weight_default: f32 = -1e-3;
+pub const fused_logdet_weight_default: f32 = 1e-3;
 pub const MGTLanguage = @typeInfo(@TypeOf(MGT.init)).@"fn".params[4].type.?;
 pub const TokenizerFactory = *const fn (
     allocator: std.mem.Allocator,
@@ -1421,6 +1421,23 @@ pub const DistributedTrainerFuthark = struct {
             for (input_row) |token| if (@as(usize, token) >= self.vocab_size) return TrainerError.TokenIndexOutOfRange;
             for (target_row) |token| if (@as(usize, token) >= self.vocab_size) return TrainerError.TokenIndexOutOfRange;
         }
+        if (self.config.shuffle_target_control) {
+            self.shuffle_mutex.lock();
+            var local_shuffle_state = self.shuffle_control_state;
+            self.shuffle_mutex.unlock();
+            var permute_index: usize = targets.len;
+            while (permute_index > 1) {
+                permute_index -= 1;
+                local_shuffle_state = local_shuffle_state *% 6364136223846793005 +% 1442695040888963407;
+                const draw: usize = @intCast((local_shuffle_state >> 33) % @as(u64, @intCast(permute_index + 1)));
+                const swap = targets[permute_index];
+                targets[permute_index] = targets[draw];
+                targets[draw] = swap;
+            }
+            self.shuffle_mutex.lock();
+            self.shuffle_control_state = local_shuffle_state;
+            self.shuffle_mutex.unlock();
+        }
         return PreparedBatch{
             .allocator = self.allocator,
             .token_lists = std.ArrayList(std.ArrayList(u32)).init(self.allocator),
@@ -1871,6 +1888,10 @@ pub const DistributedTrainerFuthark = struct {
                 "[Rank 0] Step {d} completed loss={d:.6} recon={d:.6} logdet={d:.6} alpha={d:.4} src_rms={d:.6} global_tokens={d} step_total_ms={d}\n",
                 .{ completed_step, telemetry.loss, telemetry.reconstruction_loss, telemetry.logdet_mean, clamped_reconstruction_alpha, telemetry.source_rms, global_token_count, @divTrunc(step_total_elapsed, std.time.ns_per_ms) },
             );
+            std.debug.print(
+                "[Step {d}] Loss: {d:.6} | Recon: {d:.6} | LogDet: {d:.6} | SourceRMS: {d:.6}\n",
+                .{ completed_step, telemetry.loss, telemetry.reconstruction_loss, telemetry.logdet_mean, telemetry.source_rms },
+            );
         }
         var next_prepare_error: ?anyerror = null;
         if (preparation_thread) |thread| {
@@ -2291,8 +2312,8 @@ pub const DistributedTrainerFuthark = struct {
             try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_t, false);
             try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_s, false);
             try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_t, false);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_s, true);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_t, true);
+            try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_s, false);
+            try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_t, false);
             if (snapshot.embedding_optimizer_state) |embedding_state| {
                 try writer.writeByte(1);
                 try writer.writeInt(u64, @intCast(snapshot.embedding_vocab), .little);
@@ -2446,6 +2467,8 @@ pub const DistributedTrainerFuthark = struct {
         const columns = accel.rsf_coupling_width;
         const per_layer = try std.math.mul(usize, half, columns);
         const total_rsf_state = try std.math.mul(usize, per_layer, self.num_layers);
+        const fisher_per_layer = try std.math.mul(usize, half, 3);
+        const fisher_state = try std.math.mul(usize, fisher_per_layer, self.num_layers);
         const saved_master_weights_s = try self.readCheckpointF32Array(reader, total_rsf_state, false);
         defer self.allocator.free(saved_master_weights_s);
         const saved_master_weights_t = try self.readCheckpointF32Array(reader, total_rsf_state, false);
@@ -2454,9 +2477,9 @@ pub const DistributedTrainerFuthark = struct {
         defer self.allocator.free(saved_momentum_s);
         const saved_momentum_t = try self.readCheckpointF32Array(reader, total_rsf_state, false);
         defer self.allocator.free(saved_momentum_t);
-        const saved_fisher_s = try self.readCheckpointF32Array(reader, total_rsf_state, true);
+        const saved_fisher_s = try self.readCheckpointF32Array(reader, fisher_state, false);
         defer self.allocator.free(saved_fisher_s);
-        const saved_fisher_t = try self.readCheckpointF32Array(reader, total_rsf_state, true);
+        const saved_fisher_t = try self.readCheckpointF32Array(reader, fisher_state, false);
         defer self.allocator.free(saved_fisher_t);
         const has_embedding = try reader.readByte();
         if (has_embedding > 1) return TrainerError.InvalidCheckpointEmbeddingFlag;

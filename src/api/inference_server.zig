@@ -7,6 +7,7 @@ const Allocator = mem.Allocator;
 const RSF = @import("../processor/rsf.zig").RSF;
 const RSFLatentState = @import("../processor/rsf.zig").RSFLatentState;
 const RSFLayer = @import("../processor/rsf.zig").RSFLayer;
+const RSFSequenceMask = @import("../core/types.zig").RSFSequenceMask;
 const Ranker = @import("../ranker/ranker.zig").Ranker;
 const MGT = @import("../tokenizer/mgt.zig").MGT;
 const SSI = @import("../index/ssi.zig").SSI;
@@ -36,6 +37,7 @@ const QuantumSubgraph = core_relational.QuantumSubgraph;
 const checkpoint_schema = @import("../distributed/checkpoint_envelope.zig");
 
 const RESERVED_TOKEN_COUNT: usize = 4;
+const SCATTER_FLOW_GATE_THRESHOLD: f32 = 0.0;
 const DISTRIBUTED_CHECKPOINT_MAGIC = checkpoint_schema.MAGIC;
 const DISTRIBUTED_CHECKPOINT_VERSION = checkpoint_schema.VERSION;
 const MAX_DISTRIBUTED_CHECKPOINT_FILE_SIZE: u64 = 1 << 40;
@@ -244,8 +246,10 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8) !ModelForma
     const columns: usize = 2;
     const matrix_length = std.math.mul(usize, rsf_dim, columns) catch return error.InvalidCheckpointModel;
     const stack_length = std.math.mul(usize, matrix_length, layer_count) catch return error.InvalidCheckpointModel;
-    const stack_state_bytes = std.math.mul(usize, stack_length, @sizeOf(f32) * 6) catch return error.InvalidCheckpointModel;
+    const stack_state_bytes = std.math.mul(usize, stack_length, @sizeOf(f32) * 7) catch return error.InvalidCheckpointModel;
     if (stack_state_bytes > stat.size) return error.InvalidCheckpointStructure;
+    const fisher_per_layer = std.math.mul(usize, rsf_dim, 3) catch return error.InvalidCheckpointModel;
+    const fisher_state_length = std.math.mul(usize, fisher_per_layer, layer_count) catch return error.InvalidCheckpointModel;
 
     const master_s = try allocator.alloc(f32, stack_length);
     defer allocator.free(master_s);
@@ -255,8 +259,8 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8) !ModelForma
     try checkpointReadExpectedF32Array(&reader, master_t, false);
     try checkpointValidateExpectedF32Array(&reader, stack_length, false);
     try checkpointValidateExpectedF32Array(&reader, stack_length, false);
-    try checkpointValidateExpectedF32Array(&reader, stack_length, true);
-    try checkpointValidateExpectedF32Array(&reader, stack_length, true);
+    try checkpointValidateExpectedF32Array(&reader, fisher_state_length, false);
+    try checkpointValidateExpectedF32Array(&reader, fisher_state_length, false);
 
     var model = try ModelFormat.init(allocator, "JAIDE Distributed Checkpoint", "Distributed trainer checkpoint");
     errdefer model.deinit();
@@ -1118,38 +1122,36 @@ pub const InferenceServer = struct {
             const request_data = request_buf.items;
 
             const method_end = mem.indexOf(u8, request_data, " ") orelse return error.InvalidRequest;
-            const method = request_data[0..method_end];
-
             const path_start = method_end + 1;
             const path_end = mem.indexOfPos(u8, request_data, path_start, " ") orelse return error.InvalidRequest;
-            const path = request_data[path_start..path_end];
-
             const headers_end = mem.indexOf(u8, request_data, "\r\n\r\n") orelse return error.InvalidRequest;
-            const headers = request_data[0..headers_end];
+            const body_start = headers_end + 4;
 
             var content_length: usize = 0;
-            var header_lines = mem.splitSequence(u8, headers, "\r\n");
-            while (header_lines.next()) |line| {
-                if (line.len >= 16) {
-                    var lower_buf: [64]u8 = undefined;
-                    const prefix = line[0..@min(line.len, 15)];
-                    var pi: usize = 0;
-                    while (pi < prefix.len) : (pi += 1) {
-                        lower_buf[pi] = std.ascii.toLower(prefix[pi]);
-                    }
-                    if (mem.eql(u8, lower_buf[0..15], "content-length:")) {
-                        const colon_idx = mem.indexOf(u8, line, ":") orelse continue;
-                        const val = mem.trim(u8, line[colon_idx + 1 ..], " \t");
-                        content_length = std.fmt.parseInt(usize, val, 10) catch 0;
+            {
+                const header_view = request_data[0..headers_end];
+                var header_lines = mem.splitSequence(u8, header_view, "\r\n");
+                while (header_lines.next()) |line| {
+                    if (line.len >= 16) {
+                        var lower_buf: [64]u8 = undefined;
+                        const prefix = line[0..@min(line.len, 15)];
+                        var pi: usize = 0;
+                        while (pi < prefix.len) : (pi += 1) {
+                            lower_buf[pi] = std.ascii.toLower(prefix[pi]);
+                        }
+                        if (mem.eql(u8, lower_buf[0..15], "content-length:")) {
+                            const colon_idx = mem.indexOf(u8, line, ":") orelse continue;
+                            const val = mem.trim(u8, line[colon_idx + 1 ..], " \t");
+                            content_length = std.fmt.parseInt(usize, val, 10) catch 0;
+                        }
                     }
                 }
             }
 
-            const body_start = headers_end + 4;
-            const body = if (body_start < request_data.len) request_data[body_start..] else "";
+            const initial_body_len: usize = if (body_start < request_data.len) request_data.len - body_start else 0;
 
-            if (body.len < content_length and content_length <= self.config.max_request_size_bytes) {
-                var total_body_read: usize = body.len;
+            if (initial_body_len < content_length and content_length <= self.config.max_request_size_bytes) {
+                var total_body_read: usize = initial_body_len;
                 while (total_body_read < content_length) {
                     const remaining = content_length - total_body_read;
                     const to_read = @min(remaining, tmp_buf.len);
@@ -1157,9 +1159,14 @@ pub const InferenceServer = struct {
                     if (bytes_read == 0) break;
                     try request_buf.appendSlice(tmp_buf[0..bytes_read]);
                     total_body_read += bytes_read;
-                    _ = request_buf.items[body_start..];
                 }
             }
+
+            const final_data = request_buf.items;
+            const method = final_data[0..method_end];
+            const path = final_data[path_start..path_end];
+            const headers = final_data[0..headers_end];
+            const body = if (body_start < final_data.len) final_data[body_start..] else "";
 
             var connection_keep_alive = false;
             var conn_header_lines = mem.splitSequence(u8, headers, "\r\n");
@@ -1345,6 +1352,8 @@ pub const InferenceServer = struct {
                 try self.sendError(stream, "RSF not initialized", 500);
                 return;
             }).dim;
+            const flow_width = dim * 2;
+            const row_count = @max(final_tokens.len, 1);
 
             var emb_tensor = if (self.embedding) |*emb|
                 emb.forward(allocator, final_tokens, final_tokens.len) catch null
@@ -1352,204 +1361,53 @@ pub const InferenceServer = struct {
                 null;
             defer if (emb_tensor) |*t| t.deinit();
 
-            var input_tensor = if (emb_tensor) |et| blk: {
-                var t = try Tensor.init(allocator, &.{ 1, dim * 2 });
-                const copy_len = @min(et.data.len, t.data.len);
+            var prompt_input = if (emb_tensor) |et| blk: {
+                var t = try Tensor.init(allocator, &.{ row_count, flow_width });
+                const total = row_count * flow_width;
+                const copy_len = @min(et.data.len, total);
                 @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
                 if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
                 break :blk t;
             } else blk: {
-                var t = try Tensor.init(allocator, &.{ 1, dim * 2 });
-                var k: usize = 0;
-                while (k < t.data.len) : (k += 1) {
-                    t.data[k] = if (k < final_tokens.len)
-                        @as(f32, @floatFromInt(final_tokens[k])) / 1000.0
+                var t = try Tensor.init(allocator, &.{ row_count, flow_width });
+                var row: usize = 0;
+                while (row < row_count) : (row += 1) {
+                    const token_value: f32 = if (row < final_tokens.len)
+                        @as(f32, @floatFromInt(final_tokens[row])) / 1000.0
                     else
                         0.0;
+                    var c: usize = 0;
+                    while (c < flow_width) : (c += 1) {
+                        t.data[row * flow_width + c] = token_value;
+                    }
                 }
                 break :blk t;
             };
-            defer input_tensor.deinit();
+            defer prompt_input.deinit();
 
-            self.model.?.rsf.?.forward(&input_tensor) catch {
+            var graph_pass = try self.runGenerationGraphPass(allocator, final_tokens, row_count);
+            defer graph_pass.deinit(allocator);
+
+            var prompt_output = try Tensor.init(allocator, &.{ row_count, flow_width });
+            defer prompt_output.deinit();
+            @memcpy(prompt_output.data, prompt_input.data);
+
+            self.model.?.rsf.?.forwardSequence(&prompt_output, &graph_pass.mask) catch {
                 try self.sendError(stream, "Forward pass failed", 500);
                 return;
             };
 
-            if (self.ssi) |*ssi_idx| {
-                if (self.model.?.rsf) |base_model| {
-                    var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                    if (latent_state) |*state| {
-                        defer state.deinit();
-                        if (input_tensor.data.len >= dim * 2) {
-                            for (0..dim) |d| {
-                                state.data.data[d * 2] = input_tensor.data[d];
-                                state.data.data[d * 2 + 1] = input_tensor.data[dim + d];
-                            }
-                            const is_anchor = (self.request_count.load(.monotonic) % 10 == 0);
-                            ssi_idx.addLatent(base_model, state, final_tokens, self.request_count.load(.monotonic), is_anchor) catch {};
-                        }
-                    }
-                }
+            const last_row_start = (row_count - 1) * flow_width;
+            const last_row = prompt_output.data[last_row_start .. last_row_start + flow_width];
+            if (graph_pass.latents) |*latents| {
+                self.refineFlowRowWithScatterFlow(allocator, last_row, latents.items) catch {};
             }
-
-            if (self.nsir_graph) |*graph| {
-                const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                _ = graph.encodeInformation(tensor_bytes) catch {};
-            }
-
-            if (self.fractal_lpu) |*fl| {
-                if (self.nsir_graph) |*graph| {
-                    var node_iter = graph.nodes.iterator();
-                    while (node_iter.next()) |entry| {
-                        const node = entry.value_ptr;
-                        var hasher = std.hash.Wyhash.init(0);
-                        hasher.update(node.id);
-                        const node_hash = hasher.final();
-                        fl.mapNode(node_hash, 1.0) catch {};
-                    }
-                    fl.balanceAllTiles();
-                }
-            }
-
-            if (self.r_gpu) |*rg| {
-                if (self.nsir_graph) |*graph| {
-                    rg.distributeGraph(graph) catch {};
-                }
-            }
-
-            if (self.esso) |*esso_opt| {
-                if (self.nsir_graph) |*graph| {
-                    if (self.chaos_kernel) |*kernel| {
-                        var orchestrator = ReasoningOrchestrator.init(self.allocator, graph, esso_opt, kernel);
-                        defer orchestrator.deinit();
-                        var reasoning_cycles: usize = 1;
-                        if (std.posix.getenv("JAIDE_REASONING_CYCLES")) |cycles_str| {
-                            reasoning_cycles = std.fmt.parseInt(usize, cycles_str, 10) catch 1;
-                        }
-                        _ = orchestrator.runHierarchicalReasoning(reasoning_cycles) catch {};
-                    }
-                }
-            }
-
-            if (self.surprise_memory) |*sm| {
-                const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                _ = sm.storeWithSurprise(tensor_bytes, null) catch {};
-            }
-
-            if (self.temporal_graph) |*tg| {
-                const now_ns: i64 = @truncate(std.time.nanoTimestamp());
-                if (self.nsir_graph) |*graph| {
-                    var node_iter = graph.nodes.iterator();
-                    while (node_iter.next()) |entry| {
-                        const node = entry.value_ptr;
-                        const qs = QuantumState.init(
-                            node.qubit.a.re,
-                            node.qubit.a.im,
-                            node.qubit.b.re,
-                            node.qubit.b.im,
-                            node.phase,
-                            0.0,
-                        );
-                        tg.addNodeAtTime(node.id, qs, now_ns) catch {};
-                    }
-                }
-                const after_ns: i64 = @truncate(std.time.nanoTimestamp());
-                tg.advanceTime(after_ns - now_ns);
-            }
-
-            if (self.signal_engine) |*se| {
-                se.propagateStep() catch {};
-            }
-
-            if (self.z_runtime) |zr| {
-                var name_buf: [64]u8 = undefined;
-                const req_count = self.request_count.load(.monotonic);
-                const var_name = std.fmt.bufPrint(&name_buf, "inf_{}", .{req_count}) catch "inf";
-                _ = zr.createVariable(var_name, null) catch {};
-            }
-
-            if (self.vpu) |*v| {
-                if (self.nsir_graph) |*graph| {
-                    var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
-                    if (graph_embeddings_opt) |*embs| {
-                        defer embs.deinit();
-                        if (embs.items.len > 0) {
-                            const req_count = self.request_count.load(.monotonic);
-                            const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
-                            const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
-                            v.quantumVectorOps(embs.items, theta, phi);
-                            if (embs.items.len >= 2) {
-                                var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
-                                if (sim_matrix_opt) |*sm| {
-                                    defer {
-                                        for (sm.items) |*row| row.deinit();
-                                        sm.deinit();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (self.fnds_manager) |*fm| {
-                const tree_id_opt = fm.createTree(4, 3) catch null;
-                if (tree_id_opt) |tid| {
-                    const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                    var node_id_buf: [64]u8 = undefined;
-                    const req_count = self.request_count.load(.monotonic);
-                    const node_id = std.fmt.bufPrint(&node_id_buf, "inf_{d}", .{req_count}) catch "inf_node";
-                    _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
-                    fm.createIndex("inference_patterns") catch {};
-                    const pattern_len = @min(req_bytes.len, 32);
-                    if (pattern_len > 0) {
-                        var loc = PatternLocation.init(
-                            self.allocator,
-                            tid,
-                            0,
-                            node_id,
-                            0,
-                            pattern_len,
-                            1.0,
-                        ) catch null;
-                        if (loc) |*loc_val| {
-                            var loc_added = false;
-                            defer if (!loc_added) loc_val.deinit();
-                            fm.addPatternToIndex("inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
-                            loc_added = true;
-                        }
-                    }
-                }
-            }
-
-            if (self.crev_pipeline) |*cp| {
-                _ = cp.processTextStream(request.text) catch {};
-            }
-
-            if (self.quantum_adapter) |*qa| {
-                var subgraphs_opt = qa.identifyQuantumSubgraphs() catch null;
-                if (subgraphs_opt) |*sgs| {
-                    defer {
-                        for (sgs.items) |*sg| sg.deinit();
-                        sgs.deinit();
-                    }
-                    for (sgs.items) |*sg| {
-                        var task_result = qa.executeQuantumTask(sg) catch continue;
-                        defer task_result.deinit();
-                        if (task_result.success) {
-                            qa.applyResultsToGraph(sg, &task_result) catch {};
-                        }
-                    }
-                }
-            }
-
-            boostAboveMean(input_tensor.data);
+            boostAboveMean(last_row);
 
             embeddings = try allocator.alloc(f32, @min(dim, 128));
             var m: usize = 0;
             while (m < embeddings.?.len) : (m += 1) {
-                embeddings.?[m] = if (m < input_tensor.data.len) input_tensor.data[m] else 0.0;
+                embeddings.?[m] = if (m < last_row.len) last_row[m] else 0.0;
             }
         }
         _ = self.request_count.fetchAdd(1, .monotonic);
@@ -1581,62 +1439,41 @@ pub const InferenceServer = struct {
                 const dim = (self.model.?.rsf.?.ctrl orelse break).dim;
                 const flow_width = dim * 2;
 
-                const context_start = if (generated.items.len > 0) generated.items.len - 1 else 0;
-                const context_tokens = generated.items[context_start..];
+                var context_emb = self.embedding.?.forward(allocator, generated.items, generated.items.len) catch null;
+                defer if (context_emb) |*t| t.deinit();
 
-                var step_emb = self.embedding.?.forward(allocator, context_tokens, context_tokens.len) catch null;
-                defer if (step_emb) |*t| t.deinit();
+                if (context_emb) |et| {
+                    const ctx_len = @max(generated.items.len, 1);
+                    var context_input = Tensor.init(allocator, &.{ ctx_len, flow_width }) catch break;
+                    defer context_input.deinit();
+                    const total = ctx_len * flow_width;
+                    const copy_len = @min(et.data.len, total);
+                    @memcpy(context_input.data[0..copy_len], et.data[0..copy_len]);
+                    if (copy_len < context_input.data.len) @memset(context_input.data[copy_len..], 0.0);
 
-                if (step_emb) |et| {
-                    var step_tensor = Tensor.init(allocator, &.{ 1, flow_width }) catch break;
-                    defer step_tensor.deinit();
+                    var step_pass = self.runGenerationGraphPass(allocator, generated.items, ctx_len) catch break;
+                    defer step_pass.deinit(allocator);
 
-                    const row_start = if (et.data.len >= flow_width) et.data.len - flow_width else 0;
-                    const source_row = et.data[row_start..];
-                    const copy_len = @min(source_row.len, flow_width);
-                    @memcpy(step_tensor.data[0..copy_len], source_row[0..copy_len]);
-                    if (copy_len < flow_width) @memset(step_tensor.data[copy_len..], 0.0);
+                    var context_output = Tensor.init(allocator, &.{ ctx_len, flow_width }) catch break;
+                    defer context_output.deinit();
+                    @memcpy(context_output.data, context_input.data);
 
-                    const forward_ok = if (self.model.?.rsf.?.forward(&step_tensor)) |_| true else |_| false;
+                    const forward_ok = if (self.model.?.rsf.?.forwardSequence(&context_output, &step_pass.mask)) |_| true else |_| false;
 
                     if (forward_ok) {
-                        if (self.nsir_graph) |*graph| {
-                            const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
-                            _ = graph.encodeInformation(tensor_bytes) catch {};
-                        }
-
-                        const inversion_consistent = self.symplecticInversionDriftPasses(
-                            allocator,
-                            source_row,
-                            copy_len,
-                            flow_width,
-                            step_tensor.data,
-                        );
+                        const inversion_consistent = self.model.?.rsf.?.verifySequenceInvertible(
+                            &context_input,
+                            &step_pass.mask,
+                            0.05,
+                            0.05,
+                        ) catch false;
                         if (inversion_consistent) {
-                            next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
-                        }
-                    }
-                }
-            }
-
-            if (self.ssi) |*ssi_idx| {
-                if (self.ranker) |*rnk| {
-                    if (self.model.?.rsf) |base_model| {
-                        var query_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                        if (query_state) |*state| {
-                            defer state.deinit();
-                            const top_candidates = rnk.topKHeap(ssi_idx, generated.items, state, base_model, 5, allocator) catch null;
-                            if (top_candidates) |cands| {
-                                defer {
-                                    for (cands) |*c| {
-                                        c.deinit(allocator);
-                                    }
-                                    allocator.free(cands);
-                                }
-                                if (cands.len > 0 and cands[0].tokens.len > 0) {
-                                    next_token = cands[0].tokens[0];
-                                }
+                            const last_start = (ctx_len - 1) * flow_width;
+                            const last_row = context_output.data[last_start .. last_start + flow_width];
+                            if (step_pass.latents) |*latents| {
+                                self.refineFlowRowWithScatterFlow(allocator, last_row, latents.items) catch {};
                             }
+                            next_token = self.selectTokenFromFlowState(last_row) catch 0;
                         }
                     }
                 }
@@ -1644,7 +1481,7 @@ pub const InferenceServer = struct {
 
             if (next_token == 0) {
                 if (self.ssi) |*ssi_idx| {
-                    if (generated.items.len > 0) {
+                    if (generated.items.len > final_tokens.len) {
                         const start_idx = if (generated.items.len > 4) generated.items.len - 4 else 0;
                         const recent = generated.items[start_idx..];
                         const candidates = ssi_idx.retrieveTopK(recent, 5, allocator) catch null;
@@ -1758,6 +1595,9 @@ pub const InferenceServer = struct {
 
         try writer.writeAll("{\"results\":[");
 
+        self.inference_mutex.lock();
+        defer self.inference_mutex.unlock();
+
         var ti: usize = 0;
         while (ti < batch_req.texts.len) : (ti += 1) {
             if (ti > 0) try writer.writeAll(",");
@@ -1773,14 +1613,13 @@ pub const InferenceServer = struct {
 
             const max_gen_tokens = batch_req.max_tokens orelse 32;
 
-            self.inference_mutex.lock();
-
             if (self.model.?.rsf != null) {
                 const dim = (self.model.?.rsf.?.ctrl orelse {
-                    self.inference_mutex.unlock();
                     try writer.writeAll("{\"error\":\"RSF not initialized\"}");
                     continue;
                 }).dim;
+                const flow_width = dim * 2;
+                const row_count = @max(tokens.items.len, 1);
 
                 var emb_tensor = if (self.embedding) |*emb|
                     emb.forward(allocator, tokens.items, tokens.items.len) catch null
@@ -1788,115 +1627,41 @@ pub const InferenceServer = struct {
                     null;
                 defer if (emb_tensor) |*t| t.deinit();
 
-                if (emb_tensor) |et| {
-                    var input_tensor = blk: {
-                        var t = Tensor.init(allocator, &.{ 1, dim * 2 }) catch break;
-                        const copy_len = @min(et.data.len, t.data.len);
-                        @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
-                        if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
-                        break :blk t;
-                    };
-                    defer input_tensor.deinit();
-
-                    self.model.?.rsf.?.forward(&input_tensor) catch {};
-
-                    if (self.ssi) |*ssi_idx| {
-                        if (self.model.?.rsf) |base_model| {
-                            var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                            if (latent_state) |*state| {
-                                defer state.deinit();
-                                if (input_tensor.data.len >= dim * 2) {
-                                    for (0..dim) |d| {
-                                        state.data.data[d * 2] = input_tensor.data[d];
-                                        state.data.data[d * 2 + 1] = input_tensor.data[dim + d];
-                                    }
-                                    const is_anchor = (self.request_count.load(.monotonic) % 10 == 0);
-                                    ssi_idx.addLatent(base_model, state, tokens.items, self.request_count.load(.monotonic), is_anchor) catch {};
-                                }
-                            }
+                var prompt_input = if (emb_tensor) |et| blk: {
+                    var t = try Tensor.init(allocator, &.{ row_count, flow_width });
+                    const total = row_count * flow_width;
+                    const copy_len = @min(et.data.len, total);
+                    @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
+                    if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
+                    break :blk t;
+                } else blk: {
+                    var t = try Tensor.init(allocator, &.{ row_count, flow_width });
+                    var row: usize = 0;
+                    while (row < row_count) : (row += 1) {
+                        const token_value: f32 = if (row < tokens.items.len)
+                            @as(f32, @floatFromInt(tokens.items[row])) / 1000.0
+                        else
+                            0.0;
+                        var c: usize = 0;
+                        while (c < flow_width) : (c += 1) {
+                            t.data[row * flow_width + c] = token_value;
                         }
                     }
+                    break :blk t;
+                };
+                defer prompt_input.deinit();
 
-                    if (self.nsir_graph) |*graph| {
-                        const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                        _ = graph.encodeInformation(tensor_bytes) catch {};
-                    }
+                var graph_pass = self.runGenerationGraphPass(allocator, tokens.items, row_count) catch {
+                    try writer.writeAll("{\"error\":\"Forward failed\"}");
+                    continue;
+                };
+                defer graph_pass.deinit(allocator);
 
-                    if (self.vpu) |*v| {
-                        if (self.nsir_graph) |*graph| {
-                            var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
-                            if (graph_embeddings_opt) |*embs| {
-                                defer embs.deinit();
-                                if (embs.items.len > 0) {
-                                    const req_count = self.request_count.load(.monotonic);
-                                    const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
-                                    const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
-                                    v.quantumVectorOps(embs.items, theta, phi);
-                                    if (embs.items.len >= 2) {
-                                        var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
-                                        if (sim_matrix_opt) |*sm| {
-                                            defer {
-                                                for (sm.items) |*row| row.deinit();
-                                                sm.deinit();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                var prompt_output = try Tensor.init(allocator, &.{ row_count, flow_width });
+                defer prompt_output.deinit();
+                @memcpy(prompt_output.data, prompt_input.data);
 
-                    if (self.fnds_manager) |*fm| {
-                        const tree_id_opt = fm.createTree(4, 3) catch null;
-                        if (tree_id_opt) |tid| {
-                            const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                            var node_id_buf: [64]u8 = undefined;
-                            const req_count = self.request_count.load(.monotonic);
-                            const node_id = std.fmt.bufPrint(&node_id_buf, "batch_{d}_{d}", .{ req_count, ti }) catch "batch_node";
-                            _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
-                            fm.createIndex("batch_inference_patterns") catch {};
-                            const pattern_len = @min(req_bytes.len, 32);
-                            if (pattern_len > 0) {
-                                var loc = PatternLocation.init(
-                                    self.allocator,
-                                    tid,
-                                    0,
-                                    node_id,
-                                    0,
-                                    pattern_len,
-                                    1.0,
-                                ) catch null;
-                                if (loc) |*loc_val| {
-                                    var loc_added = false;
-                                    defer if (!loc_added) loc_val.deinit();
-                                    fm.addPatternToIndex("batch_inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
-                                    loc_added = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if (self.crev_pipeline) |*cp| {
-                        _ = cp.processTextStream(batch_req.texts[ti]) catch {};
-                    }
-
-                    if (self.quantum_adapter) |*qa| {
-                        var subgraphs_opt = qa.identifyQuantumSubgraphs() catch null;
-                        if (subgraphs_opt) |*sgs| {
-                            defer {
-                                for (sgs.items) |*sg| sg.deinit();
-                                sgs.deinit();
-                            }
-                            for (sgs.items) |*sg| {
-                                var task_result = qa.executeQuantumTask(sg) catch continue;
-                                defer task_result.deinit();
-                                if (task_result.success) {
-                                    qa.applyResultsToGraph(sg, &task_result) catch {};
-                                }
-                            }
-                        }
-                    }
-                }
+                _ = self.model.?.rsf.?.forwardSequence(&prompt_output, &graph_pass.mask) catch {};
             }
 
             var generated = std.ArrayList(u32).init(allocator);
@@ -1911,62 +1676,41 @@ pub const InferenceServer = struct {
                     const dim = (self.model.?.rsf.?.ctrl orelse break).dim;
                     const flow_width = dim * 2;
 
-                    const context_start = if (generated.items.len > 0) generated.items.len - 1 else 0;
-                    const context_tokens = generated.items[context_start..];
+                    var context_emb = self.embedding.?.forward(allocator, generated.items, generated.items.len) catch null;
+                    defer if (context_emb) |*t| t.deinit();
 
-                    var step_emb = self.embedding.?.forward(allocator, context_tokens, context_tokens.len) catch null;
-                    defer if (step_emb) |*t| t.deinit();
+                    if (context_emb) |et| {
+                        const ctx_len = @max(generated.items.len, 1);
+                        var context_input = Tensor.init(allocator, &.{ ctx_len, flow_width }) catch break;
+                        defer context_input.deinit();
+                        const total = ctx_len * flow_width;
+                        const copy_len = @min(et.data.len, total);
+                        @memcpy(context_input.data[0..copy_len], et.data[0..copy_len]);
+                        if (copy_len < context_input.data.len) @memset(context_input.data[copy_len..], 0.0);
 
-                    if (step_emb) |et| {
-                        var step_tensor = Tensor.init(allocator, &.{ 1, flow_width }) catch break;
-                        defer step_tensor.deinit();
+                        var step_pass = self.runGenerationGraphPass(allocator, generated.items, ctx_len) catch break;
+                        defer step_pass.deinit(allocator);
 
-                        const row_start = if (et.data.len >= flow_width) et.data.len - flow_width else 0;
-                        const source_row = et.data[row_start..];
-                        const copy_len = @min(source_row.len, flow_width);
-                        @memcpy(step_tensor.data[0..copy_len], source_row[0..copy_len]);
-                        if (copy_len < flow_width) @memset(step_tensor.data[copy_len..], 0.0);
+                        var context_output = Tensor.init(allocator, &.{ ctx_len, flow_width }) catch break;
+                        defer context_output.deinit();
+                        @memcpy(context_output.data, context_input.data);
 
-                        const forward_ok = if (self.model.?.rsf.?.forward(&step_tensor)) |_| true else |_| false;
+                        const forward_ok = if (self.model.?.rsf.?.forwardSequence(&context_output, &step_pass.mask)) |_| true else |_| false;
 
                         if (forward_ok) {
-                            if (self.nsir_graph) |*graph| {
-                                const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
-                                _ = graph.encodeInformation(tensor_bytes) catch {};
-                            }
-
-                            const inversion_consistent = self.symplecticInversionDriftPasses(
-                                allocator,
-                                source_row,
-                                copy_len,
-                                flow_width,
-                                step_tensor.data,
-                            );
+                            const inversion_consistent = self.model.?.rsf.?.verifySequenceInvertible(
+                                &context_input,
+                                &step_pass.mask,
+                                0.05,
+                                0.05,
+                            ) catch false;
                             if (inversion_consistent) {
-                                next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
-                            }
-                        }
-                    }
-                }
-
-                if (self.ssi) |*ssi_idx| {
-                    if (self.ranker) |*rnk| {
-                        if (self.model.?.rsf) |base_model| {
-                            var query_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                            if (query_state) |*state| {
-                                defer state.deinit();
-                                const top_candidates = rnk.topKHeap(ssi_idx, generated.items, state, base_model, 5, allocator) catch null;
-                                if (top_candidates) |cands| {
-                                    defer {
-                                        for (cands) |*c| {
-                                            c.deinit(allocator);
-                                        }
-                                        allocator.free(cands);
-                                    }
-                                    if (cands.len > 0 and cands[0].tokens.len > 0) {
-                                        next_token = cands[0].tokens[0];
-                                    }
+                                const last_start = (ctx_len - 1) * flow_width;
+                                const last_row = context_output.data[last_start .. last_start + flow_width];
+                                if (step_pass.latents) |*latents| {
+                                    self.refineFlowRowWithScatterFlow(allocator, last_row, latents.items) catch {};
                                 }
+                                next_token = self.selectTokenFromFlowState(last_row) catch 0;
                             }
                         }
                     }
@@ -1974,7 +1718,7 @@ pub const InferenceServer = struct {
 
                 if (next_token == 0) {
                     if (self.ssi) |*ssi_idx| {
-                        if (generated.items.len > 0) {
+                        if (generated.items.len > tokens.items.len) {
                             const start_idx = if (generated.items.len > 4) generated.items.len - 4 else 0;
                             const recent = generated.items[start_idx..];
                             const candidates = ssi_idx.retrieveTopK(recent, 5, allocator) catch null;
@@ -2006,8 +1750,6 @@ pub const InferenceServer = struct {
                 if (next_token == 0) break;
                 try generated.append(next_token);
             }
-
-            self.inference_mutex.unlock();
 
             _ = self.request_count.fetchAdd(1, .monotonic);
 
@@ -2110,6 +1852,172 @@ pub const InferenceServer = struct {
         const rms_reference = @sqrt(ref_square_sum / @as(f64, @floatFromInt(flow_width)));
         const tolerance = 0.05 * @max(rms_reference, 1.0);
         return max_drift <= tolerance;
+    }
+
+    const GenerationGraphPass = struct {
+        mask: RSFSequenceMask,
+        latents: ?std.ArrayList(RSFLatentState),
+
+        fn deinit(self: *GenerationGraphPass, _: Allocator) void {
+            self.mask.deinit();
+            if (self.latents) |*latents| {
+                for (latents.items) |*latent| latent.deinit();
+                latents.deinit();
+            }
+        }
+    };
+
+    fn rsfNativeGraphPass(
+        self: *InferenceServer,
+        allocator: Allocator,
+        vpu: *VPU,
+        graph: *SelfSimilarRelationalGraph,
+        rsf: *RSF,
+        tokens: []const u32,
+        seq_len: usize,
+    ) !GenerationGraphPass {
+        _ = self;
+        try graph.clear();
+
+        var node_ids = std.ArrayList([]const u8).init(allocator);
+        defer {
+            for (node_ids.items) |id| allocator.free(id);
+            node_ids.deinit();
+        }
+        var first_seen = std.AutoHashMap(u32, usize).init(allocator);
+        defer first_seen.deinit();
+
+        for (tokens, 0..) |tok, pos| {
+            const id = try std.fmt.allocPrint(allocator, "p{d:0>6}", .{pos});
+            node_ids.append(id) catch |err| {
+                allocator.free(id);
+                return err;
+            };
+            var payload: [4]u8 = undefined;
+            std.mem.writeInt(u32, &payload, tok, .little);
+            const node = try core_relational.Node.init(
+                allocator,
+                id,
+                &payload,
+                core_relational.nsir_core.Qubit.initBasis0(),
+                0.0,
+            );
+            try graph.addNode(node);
+            if (first_seen.get(tok)) |first| {
+                const prev = node_ids.items[first];
+                const skip_edge = try core_relational.Edge.init(
+                    allocator,
+                    prev,
+                    id,
+                    .coherent,
+                    1.0,
+                    core_relational.Complex(f64).init(1.0, 0.0),
+                    0.0,
+                );
+                try graph.addEdge(prev, id, skip_edge);
+            } else {
+                try first_seen.put(tok, pos);
+            }
+            if (pos > 0) {
+                const prev = node_ids.items[pos - 1];
+                const chain_edge = try core_relational.Edge.init(
+                    allocator,
+                    prev,
+                    id,
+                    .coherent,
+                    1.0,
+                    core_relational.Complex(f64).init(1.0, 0.0),
+                    0.0,
+                );
+                try graph.addEdge(prev, id, chain_edge);
+            }
+        }
+
+        var latents = try vpu.computeGraphLatents(graph, rsf, allocator);
+        errdefer {
+            for (latents.items) |*latent| latent.deinit();
+            latents.deinit();
+        }
+
+        var mask = try vpu.buildRelationalCausalMask(allocator, graph, node_ids.items);
+        if (mask.nnz == 0) {
+            mask.deinit();
+            return .{ .mask = try RSFSequenceMask.initCausal(allocator, seq_len), .latents = latents };
+        }
+        return .{ .mask = mask, .latents = latents };
+    }
+
+    /// Mirrors `tokens` into the NSIR graph (one node per position, chain plus
+    /// first-occurrence edges) and runs the VPU's RSF-native path over it:
+    /// `computeGraphLatents` re-weights every edge by the measured latent
+    /// cosine, and `buildRelationalCausalMask` turns the graph into the causal
+    /// mask consumed by `forwardSequence`. Any failure degrades to a plain
+    /// causal mask with no latents. The caller owns the returned pass and must
+    /// call `deinit`.
+    fn runGenerationGraphPass(
+        self: *InferenceServer,
+        allocator: Allocator,
+        tokens: []const u32,
+        seq_len: usize,
+    ) !GenerationGraphPass {
+        const Fallback = struct {
+            fn causal(alloc: Allocator, n: usize) !GenerationGraphPass {
+                return .{ .mask = try RSFSequenceMask.initCausal(alloc, n), .latents = null };
+            }
+        };
+
+        if (seq_len == 0 or tokens.len != seq_len) return try Fallback.causal(allocator, seq_len);
+        const rsf = if (self.model) |*model| model.rsf else null;
+        const vpu = if (self.vpu) |*unit| unit else null;
+        const graph = if (self.nsir_graph) |*g| g else null;
+        if (rsf == null or vpu == null or graph == null) return try Fallback.causal(allocator, seq_len);
+
+        if (self.rsfNativeGraphPass(allocator, vpu.?, graph.?, rsf.?, tokens, seq_len)) |pass| {
+            return pass;
+        } else |_| {
+            return try Fallback.causal(allocator, seq_len);
+        }
+    }
+
+    /// Scatters the current flow row through the RSF coupling stack with the
+    /// VPU's `scatterFlowPropagate`, gated per channel by the measured
+    /// sparsity of the graph latents (row = last position, matching the flow
+    /// row's position). Writes the refined values back into `row` in place.
+    fn refineFlowRowWithScatterFlow(
+        self: *InferenceServer,
+        allocator: Allocator,
+        row: []f32,
+        latents: []RSFLatentState,
+    ) !void {
+        const rsf = if (self.model) |*model| model.rsf else null;
+        const vpu = if (self.vpu) |*unit| unit else null;
+        const rsf_ptr = rsf orelse return;
+        const vpu_ptr = vpu orelse return;
+        if (latents.len == 0) return;
+        const dim = try rsf_ptr.dim();
+        if (row.len != dim * 2) return;
+
+        var state = try RSFLatentState.init(allocator, rsf_ptr, 1);
+        defer state.deinit();
+        {
+            const even = try state.evenView();
+            const odd = try state.oddView();
+            try even.copyRowFrom(0, row[0..dim]);
+            try odd.copyRowFrom(0, row[dim .. dim * 2]);
+        }
+
+        var gate = try vpu_ptr.latentChannelMask(latents, SCATTER_FLOW_GATE_THRESHOLD, allocator);
+        defer gate.deinit();
+        const layers = try rsf_ptr.layerCount();
+        try vpu_ptr.scatterFlowPropagate(&state, &gate, latents.len - 1, rsf_ptr, layers);
+
+        const even = try state.evenView();
+        const odd = try state.oddView();
+        var d: usize = 0;
+        while (d < dim) : (d += 1) {
+            row[d] = try even.get(0, d);
+            row[dim + d] = try odd.get(0, d);
+        }
     }
 
     fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32) !u32 {

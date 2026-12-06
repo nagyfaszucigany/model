@@ -3859,7 +3859,7 @@ pub fn causalCouplingBackward(
             dt_weight[d * coupling_width + coupling_weight_column] += g2 * y1_value;
             dt_weight[d * coupling_width + coupling_bias_column] += g2;
             dx1[base + d] = @exp(clipped) * mixed;
-            dx2[base + d] = g2 + w_s * ds;
+            dx2[base + d] = g2;
         }
     }
     if (mask.full_causal) {

@@ -257,10 +257,10 @@ fn modPow512(base: u512, exp: u512, modulus: u512) u512 {
 
     while (e > 0) {
         if (e & 1 == 1) {
-            result = @rem(result *% b, modulus);
+            result = @truncate((@as(u1024, result) * @as(u1024, b)) % @as(u1024, modulus));
         }
         e = e >> 1;
-        b = @rem(b *% b, modulus);
+        b = @truncate((@as(u1024, b) * @as(u1024, b)) % @as(u1024, modulus));
     }
 
     return result;
@@ -297,9 +297,11 @@ pub const HomomorphicEncryption = struct {
     }
 
     pub fn encrypt(self: *Self, plaintext: i64) !u512 {
+        const raw_bits: u64 = @bitCast(plaintext);
+        const magnitude: u64 = if (plaintext < 0) 0 -% raw_bits else raw_bits;
         const sign: u256 = if (plaintext < 0) 1 else 0;
-        const abs_val: u64 = if (plaintext < 0) @intCast(-plaintext) else @intCast(plaintext);
-        const encoded: u256 = (@as(u256, sign) << 255) | @as(u256, abs_val);
+        const encoded: u256 = (sign << 64) | @as(u256, magnitude);
+        if (encoded >= self.keys.n) return error.PlaintextOutOfRange;
 
         var r_bytes: [16]u8 = undefined;
         crypto.random.bytes(&r_bytes);
@@ -313,7 +315,7 @@ pub const HomomorphicEncryption = struct {
         const g_m = modPow512(@as(u512, self.keys.g), @as(u512, encoded), self.keys.n_squared);
         const r_n = modPow512(@as(u512, r), @as(u512, self.keys.n), self.keys.n_squared);
 
-        const ciphertext: u512 = (g_m * r_n) % self.keys.n_squared;
+        const ciphertext: u512 = @truncate((@as(u1024, g_m) * @as(u1024, r_n)) % @as(u1024, self.keys.n_squared));
 
         self.operation_count += 1;
 
@@ -327,24 +329,28 @@ pub const HomomorphicEncryption = struct {
 
         const encoded: u256 = @truncate((l_value * @as(u512, self.keys.mu)) % @as(u512, self.keys.n));
 
-        const sign_bit = (encoded >> 255) & 1;
+        const sign_bit = (encoded >> 64) & 1;
         const magnitude: u64 = @truncate(encoded & (((@as(u256, 1) << 64) - 1)));
 
-        const plaintext: i64 = if (sign_bit == 1) -@as(i64, @intCast(magnitude)) else @intCast(magnitude);
+        const plaintext: i64 = if (sign_bit == 1)
+            @bitCast(0 -% magnitude)
+        else
+            std.math.cast(i64, magnitude) orelse 0;
 
         return plaintext;
     }
 
     pub fn add(self: *Self, c1: u512, c2: u512) u512 {
         self.operation_count += 1;
-        return (c1 * c2) % self.keys.n_squared;
+        return @truncate((@as(u1024, c1) * @as(u1024, c2)) % @as(u1024, self.keys.n_squared));
     }
 
     pub fn multiplyScalar(self: *Self, c: u512, scalar: i64) u512 {
         self.operation_count += 1;
         if (scalar == 0) return 1;
         if (scalar == 1) return c;
-        const abs_scalar: u64 = if (scalar < 0) @intCast(-scalar) else @intCast(scalar);
+        const scalar_bits: u64 = @bitCast(scalar);
+        const abs_scalar: u64 = if (scalar < 0) 0 -% scalar_bits else scalar_bits;
         const result = modPow512(c, @as(u512, abs_scalar), self.keys.n_squared);
         if (scalar < 0) {
             return modInverse512(result, self.keys.n_squared);

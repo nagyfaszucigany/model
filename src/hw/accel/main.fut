@@ -36,7 +36,7 @@ let fwht_stages [n] (x: [n]f32) (block: i64) (stages: i64) : [n]f32 =
     in final
 
 let mix_radix_blocks [n] (x: [n]f32) (block: i64) (radix: i64) : [n]f32 =
-  if block <= 0 || radix <= 0 then x
+  if block <= 0 || radix <= 1 then x
   else
     let coeff = 2f32 / f32.i64 radix
     in tabulate n (\i ->
@@ -645,14 +645,36 @@ entry rsf_stack_backward_gradients_fused [batch_size][seq_len][half][num_layers]
   let recon_loss = recon_total / count_elements_f32
   let logdet_total = reduce (+) 0f32 ld_stack
   let logdet_mean = sanitize_f32 (logdet_total / count_tokens_f32)
-  let active_input_delta = map3 (\g_row x_row o_row ->
-    map3 (\gv xv ov ->
+  let recon_residual = map2 (\x_row o_row ->
+    map2 (\xv ov ->
+      let diff = xv - f32.f16 ov
+      in f32.max (-100f32) (f32.min 100f32 (sanitize_f32 diff))) x_row o_row) x_stack active_orig
+  let u_rows = if reconstruction_alpha == 0f32 then
+      map (\_ -> replicate (half * 2) 0f32) active_orig
+    else
+      let pass_a = map2 (\x_row seed_row ->
+        loop (cur_x, cur_g) = (x_row, seed_row) for l < num_layers do
+          let per = rsf_inverted_adjoint_token cur_x cur_g weights_s[l] weights_t[l] safe_clip_min safe_clip_max 0f32 diffusion radix block stages
+          let (_, _, _, _, y_next, g_next, _) = per
+          in (y_next, g_next)) x_stack recon_residual
+      let w_rows = map (\(_, g_row) -> g_row) pass_a
+      let pass_b = map2 (\y_row w_row ->
+        loop (cur_y, cur_g) = (y_row, w_row) for i < num_layers do
+          let l = num_layers - 1 - i
+          let per = rsf_forward_adjoint_token cur_y cur_g weights_s[l] weights_t[l] safe_clip_min safe_clip_max 0f32 diffusion radix block stages
+          let (_, _, _, _, y_next_raw, g_next, _) = per
+          let y_next = if i < num_layers - 1 then map clamp_f16_value y_next_raw else y_next_raw
+          in (y_next, g_next)) y_start w_rows
+      in map (\(_, g_row) -> g_row) pass_b
+  let active_input_delta = map4 (\g_row x_row o_row u_row ->
+    map4 (\gv xv ov uv ->
       let base = forward_scale * gradient_scale * sanitize_f32 gv
       let diff = xv - f32.f16 ov
       let safe_diff = f32.max (-100f32) (f32.min 100f32 (sanitize_f32 diff))
-      let combined = sanitize_f32 (base + reconstruction_alpha * 2f32 * safe_diff / gradient_element_divisor)
-      in f16.f32 (f32.max (-65504f32) (f32.min 65504f32 combined))) g_row x_row o_row
-    ) g_stack x_stack active_orig
+      let chain_diff = sanitize_f32 (uv - safe_diff)
+      let combined = sanitize_f32 (base + reconstruction_alpha * 2f32 * chain_diff / gradient_element_divisor)
+      in f16.f32 (f32.max (-65504f32) (f32.min 65504f32 combined))) g_row x_row o_row u_row
+    ) g_stack x_stack active_orig u_rows
   let zero_delta = replicate (batch_size * seq_len) (replicate (half * 2) 0f16)
   let input_delta = scatter zero_delta active_indices active_input_delta
   let input_delta_3d = unflatten input_delta :> [batch_size][seq_len][half*2]f16
@@ -933,3 +955,255 @@ entry rsf_causal_bitmask_inverse_stack [batch][seq_len][half][num_layers]
       let l = num_layers - 1 - i
       in rsf_causal_bitmask_inverse_seq cur bitmask weights_s[l] weights_t[l] safe_min safe_max diffusion radix block stages
     in map (map (\v -> f16.f32 (clamp_f16_value v))) xrec) y)
+
+let causal_prefix_sums [n][half] (rows: [n][half]f32) (sids: [n]i64) : [n][half]f32 =
+  if n == 0 then rows
+  else
+    let pairs = map2 (\sid row -> (sid, row)) sids rows
+    let scanned = scan (\(s1, v1) (s2, v2) -> if s1 == s2 then (s1, map2 (+) v1 v2) else (s2, v2))
+      (0i64, replicate half 0f32) pairs
+    in map2 (\(_, v) row -> map2 (-) v row) scanned rows
+
+let causal_suffix_sums [n][half] (rows: [n][half]f32) (sids: [n]i64) : [n][half]f32 =
+  if n == 0 then rows
+  else
+    let rows_r = reverse rows
+    let sids_r = reverse sids
+    let pairs = map2 (\sid row -> (sid, row)) sids_r rows_r
+    let scanned = scan (\(s1, v1) (s2, v2) -> if s1 == s2 then (s1, map2 (+) v1 v2) else (s2, v2))
+      (0i64, replicate half 0f32) pairs
+    let pre_r = map2 (\(_, v) row -> map2 (-) v row) scanned rows_r
+    in reverse pre_r
+
+let rsf_causal_layer_backward [n][half]
+  (y_all: [n][half*2]f32)
+  (g_all: [n][half*2]f32)
+  (sids: [n]i64)
+  (ws: [half][2]f16)
+  (wt: [half][2]f16)
+  (safe_clip_min: f32)
+  (safe_clip_max: f32)
+  (ld_shift: f32)
+  (diffusion: bool)
+  (radix: i64)
+  (block: i64)
+  (stages: i64)
+  : ([n][half*2]f32, [n][half*2]f32, [n]f32, [n][half][2]f32, [n][half][2]f32) =
+  let d2 = half * 2
+  let undos = map (\y_row -> causal_oftb_undo_row y_row diffusion radix block stages) y_all
+  let u1_all = map (\(a, _) -> a) undos
+  let u2_all = map (\(_, b) -> b) undos
+  let x2_all = map2 (\u1 u2 ->
+    tabulate half (\j -> u2[j] - sanitize_f32 (f32.f16 wt[j][0] * u1[j] + f32.f16 wt[j][1]))) u1_all u2_all
+  let key_all = causal_prefix_sums x2_all sids
+  let per_tok = map4 (\y_row g_row key_row u1 ->
+    let g_masked = map2 (\gv yv -> if f32.abs yv >= 60000f32 then 0f32 else sanitize_f32 gv) g_row y_row
+    let g_d = apply_diffuse g_masked diffusion radix block stages
+    let g1p = g_d[0:half] :> [half]f32
+    let g2p = g_d[half:d2] :> [half]f32
+    let h1 = map2 (\a b -> (a + b) * oftb_scale_f32) g1p g2p
+    let h2 = map2 (\a b -> (b - a) * oftb_scale_f32) g1p g2p
+    let dy1_total = tabulate half (\j -> h1[j] + h2[j] * f32.f16 wt[j][0])
+    let pre_scale = tabulate half (\dd -> f32.f16 ws[dd][0] * key_row[dd] + f32.f16 ws[dd][1])
+    let clipped = map (\p -> f32.max safe_clip_min (f32.min safe_clip_max p)) pre_scale
+    let scale = map f32.exp clipped
+    let x1 = map2 (\u_j s_j -> sanitize_f32 (u_j / s_j)) u1 scale
+    let dx1 = map2 (\dt_j s_j -> sanitize_f32 (dt_j * s_j)) dy1_total scale
+    let ds = map3 (\p dt_j u_j ->
+      if p >= safe_clip_min && p <= safe_clip_max
+      then sanitize_f32 (dt_j * u_j - ld_shift)
+      else 0f32) pre_scale dy1_total u1
+    let grad_ws = map2 (\ds_j k_j -> [sanitize_f32 (ds_j * k_j), ds_j] :> [2]f32) ds key_row
+    let grad_wt = map2 (\h2_j u_j -> [sanitize_f32 (h2_j * u_j), h2_j] :> [2]f32) h2 u1
+    let ld_tok = f32.sum clipped
+    in (ds, grad_ws, grad_wt, x1, dx1, h2, ld_tok)) y_all g_all key_all u1_all
+  let ds_all = map (\(ds, _, _, _, _, _, _) -> ds) per_tok
+  let suf_all = causal_suffix_sums ds_all sids
+  let y_next_all = map2 (\pt x2 ->
+    let (_, _, _, x1, _, _, _) = pt
+    in (x1 ++ x2) :> [half*2]f32) per_tok x2_all
+  let g_next_all = map2 (\pt suf_row ->
+    let (_, _, _, _, dx1, dx2d, _) = pt
+    in (dx1 ++ tabulate half (\j -> sanitize_f32 (dx2d[j] + f32.f16 ws[j][0] * suf_row[j]))) :> [half*2]f32) per_tok suf_all
+  let ld_layer = map (\(_, _, _, _, _, _, ld) -> ld) per_tok
+  let gws_all = map (\(_, gws, _, _, _, _, _) -> gws) per_tok
+  let gwt_all = map (\(_, _, gwt, _, _, _, _) -> gwt) per_tok
+  in (y_next_all, g_next_all, ld_layer, gws_all, gwt_all)
+
+entry rsf_stack_backward_gradients_fused_causal [batch_size][seq_len][half][num_layers]
+  (final_outputs: [batch_size][seq_len][half*2]f16)
+  (targets: [batch_size][seq_len][half*2]f16)
+  (originals: [batch_size][seq_len][half*2]f16)
+  (lengths: [batch_size]i64)
+  (weights_s: [num_layers][half][2]f16)
+  (weights_t: [num_layers][half][2]f16)
+  (grad_mean: bool)
+  (gradient_scale: f32)
+  (clip_min: f32)
+  (clip_max: f32)
+  (reconstruction_alpha: f32)
+  (forward_scale: f32)
+  (logdet_weight: f32)
+  (diffusion: bool)
+  (radix: i64)
+  (block: i64)
+  (stages: i64)
+  : (*[num_layers][half][2]f32,
+     *[num_layers][half][2]f32,
+     *[batch_size][seq_len][half*2]f16,
+     f32,
+     f32,
+     f32) =
+  let half2 = half * 2
+  let valid_tokens = i64.sum lengths
+  let gradient_element_divisor: f32 =
+    if grad_mean && valid_tokens > 0 then f32.i64 valid_tokens else 1f32
+  let safe_clip_min = f32.min clip_min clip_max
+  let safe_clip_max = f32.max clip_min clip_max
+  let y_start = map (map (\r -> map sanitize_f32 (map f32.f16 r))) final_outputs
+  let t_flat = map (\r -> map (map f32.f16) r) targets
+  let orig_flat = flatten originals
+  let limits = map (\l -> if l > 0 && l <= seq_len then l else seq_len) lengths
+  let active_indices = filter (\idx ->
+    let seq = idx / seq_len
+    let t = idx % seq_len
+    in t < limits[seq]) (iota (batch_size * seq_len))
+  let active_seq = map (\t -> t / seq_len) active_indices
+  let active_y = map (\idx -> y_start[idx / seq_len][idx % seq_len]) active_indices
+  let active_t = map (\idx -> t_flat[idx / seq_len][idx % seq_len]) active_indices
+  let active_orig = map (\idx -> orig_flat[idx]) active_indices
+  let base_g = map2 (\y t ->
+    map2 (\yv tv -> yv - tv) y t) active_y active_t
+  let ld_shift = if logdet_weight == 0f32 then 0f32 else logdet_weight
+  let (gs_stack, gt_stack, x_stack, g_stack, ld_stack) =
+    loop (gs_acc, gt_acc, y_all, g_all, ld_all) =
+      (replicate num_layers (replicate half (replicate 2 0f32)),
+       replicate num_layers (replicate half (replicate 2 0f32)),
+       active_y,
+       base_g,
+       map (\_ -> 0f32) active_y)
+    for i < num_layers do
+      let l = num_layers - 1 - i
+      let (y_next_raw, g_next_raw, ld_layer, gws, gwt) =
+        rsf_causal_layer_backward y_all g_all active_seq weights_s[l] weights_t[l]
+          safe_clip_min safe_clip_max ld_shift diffusion radix block stages
+      let gs_l_total = tabulate half (\d ->
+        [f32.sum (map (\tok -> tok[d][0]) gws),
+         f32.sum (map (\tok -> tok[d][1]) gws)] :> [2]f32)
+      let gt_l_total = tabulate half (\d ->
+        [f32.sum (map (\tok -> tok[d][0]) gwt),
+         f32.sum (map (\tok -> tok[d][1]) gwt)] :> [2]f32)
+      let ld_next = map2 (+) ld_all ld_layer
+      let y_next = if i < num_layers - 1 then map (map clamp_f16_value) y_next_raw else y_next_raw
+      in (gs_acc with [l] = gs_l_total,
+          gt_acc with [l] = gt_l_total,
+          y_next,
+          g_next_raw,
+          ld_next)
+  let gs_normalized = map (map (map (\value -> sanitize_f32 (value * gradient_scale)))) gs_stack
+  let gt_normalized = map (map (map (\value -> sanitize_f32 (value * gradient_scale)))) gt_stack
+  let logdet_mean: f32 =
+    if valid_tokens > 0 then f32.sum ld_stack / f32.i64 valid_tokens else 0f32
+  let per_token_loss = map2 (\y t -> f32.max 1e-6f32 (f32.sum (map2 (\a b -> (a - b) * (a - b)) y t))) active_y active_t
+  let sum_per_token = f32.sum per_token_loss
+  let mean_loss: f32 = if grad_mean && valid_tokens > 0 then sum_per_token / f32.i64 valid_tokens else sum_per_token
+  let loss = mean_loss * forward_scale
+  let recon_total = map2 (\x_row o_row ->
+    f32.sum (map2 (\xv ov ->
+      let diff = xv - f32.f16 ov
+      in (f32.max (-100f32) (f32.min 100f32 (sanitize_f32 diff))) * (f32.max (-100f32) (f32.min 100f32 (sanitize_f32 diff)))) x_row o_row)) x_stack active_orig
+  let sum_recon = f32.sum recon_total
+  let recon_loss: f32 = if reconstruction_alpha != 0f32
+    then (if grad_mean && valid_tokens > 0 then sum_recon / f32.i64 valid_tokens else sum_recon) * reconstruction_alpha
+    else 0f32
+  let recon_residual = map2 (\x_row o_row ->
+    map2 (\xv ov ->
+      let diff = xv - f32.f16 ov
+      in f32.max (-100f32) (f32.min 100f32 (sanitize_f32 diff))) x_row o_row) x_stack active_orig
+  let u_rows = if reconstruction_alpha == 0f32 then
+      map (\_ -> replicate (half * 2) 0f32) active_orig
+    else
+      let pass_a = loop (cur_x, cur_g) = (x_stack, recon_residual) for l < num_layers do
+        let ws = weights_s[l]
+        let wt = weights_t[l]
+        let x2_all = map (\x_row -> x_row[half:half2] :> [half]f32) cur_x
+        let key_all = causal_prefix_sums x2_all active_seq
+        let ds_all = map3 (\x_row key_row g_row ->
+          let x1 = x_row[0:half] :> [half]f32
+          let g1 = map sanitize_f32 (g_row[0:half] :> [half]f32)
+          let pre = tabulate half (\dd -> f32.f16 ws[dd][0] * key_row[dd] + f32.f16 ws[dd][1])
+          in map3 (\p g1_j x1_j ->
+            if p >= safe_clip_min && p <= safe_clip_max
+            then sanitize_f32 (-g1_j * x1_j)
+            else 0f32) pre g1 x1) cur_x key_all cur_g
+        let suf_all = causal_suffix_sums ds_all active_seq
+        let next = map4 (\x_row key_row g_row suf_row ->
+          let x1 = x_row[0:half] :> [half]f32
+          let x2 = x_row[half:half2] :> [half]f32
+          let g1 = map sanitize_f32 (g_row[0:half] :> [half]f32)
+          let g2 = map sanitize_f32 (g_row[half:half2] :> [half]f32)
+          let pre = tabulate half (\dd -> f32.f16 ws[dd][0] * key_row[dd] + f32.f16 ws[dd][1])
+          let clipped = map (\p -> f32.max safe_clip_min (f32.min safe_clip_max p)) pre
+          let inv_scale = map (\s -> f32.exp (-s)) clipped
+          let g2_total = tabulate half (\j -> sanitize_f32 (g2[j] + f32.f16 ws[j][0] * suf_row[j]))
+          let gy1 = tabulate half (\j -> sanitize_f32 (g1[j] * inv_scale[j] - f32.f16 wt[j][0] * g2_total[j]))
+          let gy2 = g2_total
+          let h1 = map2 (\a b -> (a - b) * oftb_scale_f32) gy1 gy2
+          let h2 = map2 (\a b -> (a + b) * oftb_scale_f32) gy1 gy2
+          let g_joined = (h1 ++ h2) :> [half*2]f32
+          let g_next = apply_diffuse g_joined diffusion radix block stages
+          let scale = map f32.exp clipped
+          let y1 = map2 (*) x1 scale
+          let y2 = tabulate half (\j ->
+            x2[j] + sanitize_f32 (f32.f16 wt[j][0] * y1[j] + f32.f16 wt[j][1]))
+          let o1 = map2 (\a b -> (a - b) * oftb_scale_f32) y1 y2
+          let o2 = map2 (\a b -> (a + b) * oftb_scale_f32) y1 y2
+          let y_joined = (o1 ++ o2) :> [half*2]f32
+          let y_next = map clamp_f16_value (apply_diffuse y_joined diffusion radix block stages)
+          in (y_next, g_next)) cur_x key_all cur_g suf_all
+        in (map (\(yn, _) -> yn) next, map (\(_, gn) -> gn) next)
+      let w_rows = pass_a.1
+      let pass_b = loop (cur_y, cur_g) = (active_y, w_rows) for i < num_layers do
+        let l = num_layers - 1 - i
+        let (y_next_raw, g_next, _, _, _) =
+          rsf_causal_layer_backward cur_y cur_g active_seq weights_s[l] weights_t[l]
+            safe_clip_min safe_clip_max 0f32 diffusion radix block stages
+        let y_next = if i < num_layers - 1 then map (map clamp_f16_value) y_next_raw else y_next_raw
+        in (y_next, g_next)
+      in pass_b.1
+  let active_input_delta = map4 (\g_row x_row o_row u_row ->
+    map4 (\gv xv ov uv ->
+      let base = forward_scale * gradient_scale * sanitize_f32 gv
+      let diff = xv - f32.f16 ov
+      let safe_diff = f32.max (-100f32) (f32.min 100f32 (sanitize_f32 diff))
+      let chain_diff = sanitize_f32 (uv - safe_diff)
+      let combined = sanitize_f32 (base + reconstruction_alpha * 2f32 * chain_diff / gradient_element_divisor)
+      in f16.f32 (f32.max (-65504f32) (f32.min 65504f32 combined))) g_row x_row o_row u_row
+    ) g_stack x_stack active_orig u_rows
+  let zero_delta = replicate (batch_size * seq_len) (replicate (half * 2) 0f16)
+  let input_delta = scatter zero_delta active_indices active_input_delta
+  let input_delta_3d = unflatten input_delta :> [batch_size][seq_len][half*2]f16
+  in (copy gs_normalized, copy gt_normalized, input_delta_3d,
+      f32.max 0f32 loss, f32.max 0f32 recon_loss, logdet_mean)
+
+entry rsf_stack_forward_causal [batch_size][seq_len][half][num_layers]
+  (inputs: [batch_size][seq_len][half*2]f16)
+  (weights_s: [num_layers][half][2]f16)
+  (weights_t: [num_layers][half][2]f16)
+  (clip_min: f16)
+  (clip_max: f16)
+  (diffusion: bool)
+  (radix: i64)
+  (block: i64)
+  (stages: i64)
+  : *[batch_size][seq_len][half*2]f16 =
+  let raw_min = f32.f16 clip_min
+  let raw_max = f32.f16 clip_max
+  let safe_min = f32.min raw_min raw_max
+  let safe_max = f32.max raw_min raw_max
+  let bitmask = tabulate_2d seq_len seq_len (\i j -> if j < i then 1u8 else 0u8)
+  in copy (map (\seq ->
+    let xf = map (map (\v -> sanitize_f32 (f32.f16 v))) seq
+    let y = loop cur = xf for l < num_layers do
+      rsf_causal_bitmask_forward_seq cur bitmask weights_s[l] weights_t[l] safe_min safe_max diffusion radix block stages
+    in map (map (\v -> f16.f32 (clamp_f16_value v))) y) inputs)

@@ -119,7 +119,7 @@ GRADIENT_CLIP_NORM = os.environ.get("JAIDE_BENCH_GRADIENT_CLIP_NORM", "1.0")
 SFD_TRUST_RATIO = os.environ.get("JAIDE_BENCH_SFD_TRUST_RATIO", "0.1")
 SFD_WEIGHT_FLOOR = os.environ.get("JAIDE_BENCH_SFD_WEIGHT_FLOOR", "0.001")
 SPECTRAL_INTERVAL = int(os.environ.get("JAIDE_BENCH_SPECTRAL_INTERVAL", "100"))
-LOGDET_WEIGHT = os.environ.get("JAIDE_BENCH_LOGDET_WEIGHT", "-0.001")
+LOGDET_WEIGHT = os.environ.get("JAIDE_BENCH_LOGDET_WEIGHT", "0.001")
 CLIP_MIN = os.environ.get("JAIDE_BENCH_CLIP_MIN", "-5.0")
 CLIP_MAX = os.environ.get("JAIDE_BENCH_CLIP_MAX", "5.0")
 CHECKPOINT_VERSION = int(os.environ.get("JAIDE_BENCH_CHECKPOINT_VERSION", "7"))
@@ -527,7 +527,7 @@ def _run_multirank(
                     continue
                 last_output = now
                 decoded = chunk.decode("utf-8", errors="replace")
-                if init_marker in decoded:
+                if init_marker in decoded or " completed loss=" in decoded:
                     init_seen = True
                 prefix = f"[GPU-{rank_index}] ".encode("utf-8")
                 for line in chunk.splitlines(keepends=True):
@@ -1864,6 +1864,7 @@ def run_gpu_train_and_infer(
         train_env["JAIDE_SKIP_KNOWLEDGE_GRAPH"] = SKIP_KNOWLEDGE_GRAPH
         train_env["JAIDE_GRAPH_CHUNK_SIZE"] = GRAPH_CHUNK_SIZE
         train_env["JAIDE_INIT_SPECTRAL_ITERS"] = INIT_SPECTRAL_ITERS
+        train_env["JAIDE_TEXT_DATASET"] = DATASET_PATH
         train_env["JAIDE_FUTHARK_UNIFIED_MEMORY"] = "0"
         _export_anchor_list(train_env)
         vocab_file = Path(CHECKPOINT_PATH)
@@ -2015,6 +2016,17 @@ def run_gpu_train_and_infer(
                         source_rms_curve.append((step_index, float(rms_part)))
                     except (ValueError, IndexError):
                         pass
+            if "[Step " not in line and "completed loss=" in line and "recon=" in line:
+                try:
+                    step_index = int(line.split("Step ", 1)[1].split(" ", 1)[0].strip())
+                    loss_value = float(line.split("loss=", 1)[1].split()[0])
+                    loss_curve.append((step_index, loss_value))
+                    if "recon=" in line:
+                        recon_curve.append((step_index, float(line.split("recon=", 1)[1].split()[0])))
+                    if "src_rms=" in line:
+                        source_rms_curve.append((step_index, float(line.split("src_rms=", 1)[1].split()[0])))
+                except (ValueError, IndexError):
+                    pass
             if "[Epoch " in line and "Loss:" in line and "Time:" in line:
                 try:
                     epoch_line = line.split("[Epoch ", 1)[1]

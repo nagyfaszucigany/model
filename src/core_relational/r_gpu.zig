@@ -1708,8 +1708,9 @@ pub const RelationalGraphProcessingUnit = struct {
     rsf_collision_exchanges: usize = 0,
     diffusion_exchanges: usize = 0,
     diffusion_cycles: usize = 0,
-    rsf_token_saturation: AutoHashMap(usize, bool) = undefined,
+    rsf_token_saturation: AutoHashMap(u64, bool) = undefined,
     rsf_layer_placement: AutoHashMap(usize, usize) = undefined,
+    rsf_token_count: usize = 0,
 
     pub fn init(allocator: Allocator, grid_width: usize, grid_height: usize) !RelationalGraphProcessingUnit {
         return RelationalGraphProcessingUnit{
@@ -1722,7 +1723,7 @@ pub const RelationalGraphProcessingUnit = struct {
             .global_graph_owned = false,
             .execution_cycles = 0,
             .allocator = allocator,
-            .rsf_token_saturation = AutoHashMap(usize, bool).init(allocator),
+            .rsf_token_saturation = AutoHashMap(u64, bool).init(allocator),
             .rsf_layer_placement = AutoHashMap(usize, usize).init(allocator),
         };
     }
@@ -2472,6 +2473,33 @@ pub const RelationalGraphProcessingUnit = struct {
         self.rsf_logdet_reductions = 0;
         self.rsf_grad_packets = 0;
         self.rsf_collision_exchanges = 0;
+
+        var placement_valid = self.rsf_layer_placement.count() == layers;
+        if (placement_valid) {
+            var placement_iter = self.rsf_layer_placement.iterator();
+            while (placement_iter.next()) |entry| {
+                if (entry.key_ptr.* >= layers or self.noc.getCore(entry.value_ptr.*) == null) {
+                    placement_valid = false;
+                    break;
+                }
+            }
+        }
+        if (!placement_valid) try self.mapLayersToCores(model);
+
+        var assign_core: usize = 0;
+        while (assign_core < partition.active_cores) : (assign_core += 1) {
+            const core = self.noc.getCore(core_ids[assign_core]) orelse return error.CoreNotFound;
+            if (core.rsf_shards.items.len == 0) continue;
+            var chosen: usize = 0;
+            var assign_iter = self.rsf_layer_placement.iterator();
+            while (assign_iter.next()) |entry| {
+                if (entry.value_ptr.* == core_ids[assign_core] and entry.key_ptr.* < core.rsf_shards.items.len) {
+                    chosen = entry.key_ptr.*;
+                    break;
+                }
+            }
+            core.rsf_shard = core.rsf_shards.items[chosen];
+        }
     }
 
     /// Releases every shard held by every core and clears the distribution.
@@ -2490,6 +2518,7 @@ pub const RelationalGraphProcessingUnit = struct {
             .partition = undefined,
             .populated = false,
         };
+        self.rsf_layer_placement.clearRetainingCapacity();
     }
 
     /// Returns the active (shard-owning) cores in ascending id order.
@@ -2662,6 +2691,9 @@ pub const RelationalGraphProcessingUnit = struct {
         defer allocator.free(cores);
         if (cores.len == 0) return error.NoShardsDistributed;
 
+        self.rsf_token_saturation.clearRetainingCapacity();
+        self.rsf_token_count = shape.batch;
+
         const rows = try allocator.alloc(f32, shape.batch * shape.dim * 2);
         defer allocator.free(rows);
         try latentToBlocked(state, rows);
@@ -2712,6 +2744,7 @@ pub const RelationalGraphProcessingUnit = struct {
                         shard.dim_range[0],
                         shard.dim_range[1],
                         s * mask.seq_len,
+                        l,
                     );
                 }
                 shard.logdet_contribution = total_logdet;
@@ -2830,7 +2863,7 @@ pub const RelationalGraphProcessingUnit = struct {
         try latentToBlocked(grad_output, g);
         try latentToBlocked(input, x);
         const valid_tokens: f32 = @floatFromInt(shape.batch);
-        const ld_shift = if (valid_tokens > 0) logdet_weight / valid_tokens else 0.0;
+        const ld_shift = if (valid_tokens > 0) -logdet_weight / valid_tokens else 0.0;
 
         var scratch = try core_tensor.InvertedFlowScratch.init(allocator, shape.dim);
         defer scratch.deinit();
@@ -2838,6 +2871,51 @@ pub const RelationalGraphProcessingUnit = struct {
         defer allocator.free(s_grad_full);
         const t_grad_full = try allocator.alloc(f32, shape.dim * core_tensor.coupling_width);
         defer allocator.free(t_grad_full);
+
+        const row_len = shape.dim * 2;
+        const states = try allocator.alloc([]f32, dist.layer_count + 1);
+        defer {
+            for (states) |buf| allocator.free(buf);
+            allocator.free(states);
+        }
+        @memset(states, &[_]f32{});
+        states[0] = try allocator.alloc(f32, shape.batch * row_len);
+        @memcpy(states[0], x);
+        var fwd: usize = 0;
+        while (fwd < dist.layer_count) : (fwd += 1) {
+            const next = try allocator.alloc(f32, shape.batch * row_len);
+            @memcpy(next, states[fwd]);
+            for (cores) |core_id| {
+                const core = self.noc.getCore(core_id) orelse return error.CoreNotFound;
+                const shard = &core.rsf_shards.items[fwd];
+                const a = shard.dim_range[0];
+                const b = shard.dim_range[1];
+                const params = try core_tensor.RSFCouplingParams.init(
+                    shard.s_weight.data,
+                    shard.t_weight.data,
+                    b - a,
+                    core_tensor.rsf_default_clip_min,
+                    core_tensor.rsf_default_clip_max,
+                );
+                for (0..shape.batch) |r| {
+                    const row = next[r * row_len ..][0 .. row_len];
+                    _ = try core_tensor.couplingForwardHalves(
+                        params,
+                        row[a..b],
+                        row[shape.dim + a .. shape.dim + b],
+                        scratch.scale[a..b],
+                        scratch.trans[a..b],
+                    );
+                    try rotationForwardRange(row, shape.dim, a, b);
+                }
+            }
+            if (dist.partition.diffusion) {
+                for (0..shape.batch) |r| {
+                    try diffuseRowSharded(next[r * row_len ..][0 .. row_len], dist.partition, self);
+                }
+            }
+            states[fwd + 1] = next;
+        }
 
         for (cores) |core_id| {
             const core = self.noc.getCore(core_id) orelse return error.CoreNotFound;
@@ -2852,9 +2930,13 @@ pub const RelationalGraphProcessingUnit = struct {
             const l = idx - 1;
             if (dist.partition.diffusion) {
                 for (0..shape.batch) |r| {
-                    try diffuseRowSharded(g[r * shape.dim * 2 ..][0 .. shape.dim * 2], dist.partition, self);
+                    try diffuseRowSharded(g[r * row_len ..][0 .. row_len], dist.partition, self);
                 }
             }
+            for (0..shape.batch) |r| {
+                try rotationInverseRange(g[r * row_len ..][0 .. row_len], shape.dim, 0, shape.dim);
+            }
+            const layer_in = states[l];
             for (cores) |core_id| {
                 const core = self.noc.getCore(core_id) orelse return error.CoreNotFound;
                 const shard = &core.rsf_shards.items[l];
@@ -2870,14 +2952,19 @@ pub const RelationalGraphProcessingUnit = struct {
                 );
                 const grad_s = shard.s_grad.?.data;
                 const grad_t = shard.t_grad.?.data;
+                const y1_buf = try allocator.alloc(f32, width);
+                defer allocator.free(y1_buf);
                 for (0..shape.batch) |r| {
-                    const grow = g[r * shape.dim * 2 ..][0 .. shape.dim * 2];
-                    const xrow = x[r * shape.dim * 2 ..][0 .. shape.dim * 2];
+                    const grow = g[r * row_len ..][0 .. row_len];
+                    const xrow = layer_in[r * row_len ..][0 .. row_len];
+                    for (0..width) |d| {
+                        y1_buf[d] = xrow[a + d] * core_tensor.couplingScaleFromInput(params, xrow[shape.dim + a + d], d);
+                    }
                     _ = try core_tensor.couplingBackwardHalves(
                         params,
                         xrow[a..b],
                         xrow[shape.dim + a .. shape.dim + b],
-                        grow[a..b],
+                        y1_buf,
                         grow[a..b],
                         grow[shape.dim + a .. shape.dim + b],
                         ld_shift,
@@ -2888,10 +2975,6 @@ pub const RelationalGraphProcessingUnit = struct {
                     );
                 }
                 self.rsf_coupling_ops += shape.batch;
-            }
-            // Rotation adjoint is lane-local: Rᵀ on the gradient.
-            for (0..shape.batch) |r| {
-                try rotationInverseRange(g[r * shape.dim * 2 ..][0 .. shape.dim * 2], shape.dim, 0, shape.dim);
             }
         }
 
@@ -3152,12 +3235,16 @@ pub const RelationalGraphProcessingUnit = struct {
     pub fn shardTokenActivityMask(self: *RelationalGraphProcessingUnit, layer: usize, allocator: Allocator) ![]bool {
         const dist = try self.requireDistribution();
         if (layer >= dist.layer_count) return error.InvalidLayer;
-        const mask = try allocator.alloc(bool, self.rsf_token_saturation.count());
-        var i: usize = 0;
+        const mask = try allocator.alloc(bool, self.rsf_token_count);
+        @memset(mask, false);
         var iter = self.rsf_token_saturation.iterator();
         while (iter.next()) |entry| {
-            mask[i] = entry.value_ptr.*;
-            i += 1;
+            const key = entry.key_ptr.*;
+            const key_layer: usize = @intCast(key >> 32);
+            const token: usize = @intCast(key & 0xFFFF_FFFF);
+            if (key_layer == layer and token < mask.len) {
+                mask[token] = entry.value_ptr.*;
+            }
         }
         return mask;
     }
@@ -3172,6 +3259,7 @@ pub const RelationalGraphProcessingUnit = struct {
         a: usize,
         b: usize,
         first_token: usize,
+        layer: usize,
     ) !void {
         const width = b - a;
         for (0..seq_len) |t| {
@@ -3186,7 +3274,8 @@ pub const RelationalGraphProcessingUnit = struct {
                     break;
                 }
             }
-            try self.rsf_token_saturation.put(first_token + t, any_saturated);
+            const key = (@as(u64, @intCast(layer)) << 32) | @as(u64, @intCast(first_token + t));
+            try self.rsf_token_saturation.put(key, any_saturated);
         }
     }
 
