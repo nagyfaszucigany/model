@@ -1,19 +1,10 @@
-//! Shared helpers for the offline corpus tools.
-//!
-//! Both the pre-tokenizer and the vocabulary trainer consume the benchmark
-//! corpus, which is a JSONL stream whose records carry a `text` field. The
-//! helpers below centralise path handling, atomic file replacement, buffered
-//! line streaming and text extraction so both tools behave identically and
-//! reject malformed input in exactly the same way.
-
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const ByteList = std.ArrayList(u8);
+const posix = if (@hasDecl(std, "posix")) std.posix else std.os;
 
-/// Maximum accepted length of a single JSONL record.
 pub const max_line_size: usize = 64 * 1024 * 1024;
-
-/// Default read buffer size of `LineReader`. The buffer lives on the heap so
-/// large record sizes can never overflow the thread stack.
 pub const default_buffer_size: usize = 4 * 1024 * 1024;
 
 pub const DatasetTextError = error{
@@ -22,8 +13,12 @@ pub const DatasetTextError = error{
     InvalidPath,
 };
 
+fn validPath(path: []const u8) bool {
+    return path.len != 0 and std.mem.indexOfScalar(u8, path, 0) == null;
+}
+
 pub fn openRead(path: []const u8) !std.fs.File {
-    if (path.len == 0) return DatasetTextError.InvalidPath;
+    if (!validPath(path)) return DatasetTextError.InvalidPath;
     if (std.fs.path.isAbsolute(path)) {
         return std.fs.openFileAbsolute(path, .{ .mode = .read_only });
     }
@@ -31,15 +26,16 @@ pub fn openRead(path: []const u8) !std.fs.File {
 }
 
 pub fn openWrite(path: []const u8) !std.fs.File {
-    if (path.len == 0) return DatasetTextError.InvalidPath;
+    if (!validPath(path)) return DatasetTextError.InvalidPath;
+    const flags: std.fs.File.CreateFlags = .{ .truncate = true, .read = true };
     if (std.fs.path.isAbsolute(path)) {
-        return std.fs.createFileAbsolute(path, .{ .truncate = true, .read = true });
+        return std.fs.createFileAbsolute(path, flags);
     }
-    return std.fs.cwd().createFile(path, .{ .truncate = true, .read = true });
+    return std.fs.cwd().createFile(path, flags);
 }
 
 pub fn deleteFile(path: []const u8) void {
-    if (path.len == 0) return;
+    if (!validPath(path)) return;
     if (std.fs.path.isAbsolute(path)) {
         std.fs.deleteFileAbsolute(path) catch {};
     } else {
@@ -48,46 +44,80 @@ pub fn deleteFile(path: []const u8) void {
 }
 
 pub fn renameFile(old_path: []const u8, new_path: []const u8) !void {
-    if (old_path.len == 0 or new_path.len == 0) return DatasetTextError.InvalidPath;
-    if (std.fs.path.isAbsolute(old_path) != std.fs.path.isAbsolute(new_path)) {
-        return DatasetTextError.InvalidPath;
-    }
-    if (std.fs.path.isAbsolute(old_path)) {
-        return std.fs.renameAbsolute(old_path, new_path);
-    }
+    if (!validPath(old_path) or !validPath(new_path)) return DatasetTextError.InvalidPath;
+    const absolute = std.fs.path.isAbsolute(old_path);
+    if (absolute != std.fs.path.isAbsolute(new_path)) return DatasetTextError.InvalidPath;
+    if (absolute) return std.fs.renameAbsolute(old_path, new_path);
     return std.fs.cwd().rename(old_path, new_path);
 }
 
+const WindowsFileId = extern struct {
+    volume_serial: u64,
+    file_id: [16]u8,
+
+    const windows = std.os.windows;
+    const file_id_info_class: c_int = 18;
+    const calling_convention: std.builtin.CallingConvention = if (@hasDecl(std.builtin.CallingConvention, "winapi"))
+        .winapi
+    else
+        windows.WINAPI;
+
+    extern "kernel32" fn GetFileInformationByHandleEx(
+        handle: windows.HANDLE,
+        info_class: c_int,
+        info: *anyopaque,
+        size: u32,
+    ) callconv(calling_convention) windows.BOOL;
+
+    fn query(handle: windows.HANDLE) !WindowsFileId {
+        var info: WindowsFileId = undefined;
+        if (GetFileInformationByHandleEx(handle, file_id_info_class, &info, @sizeOf(WindowsFileId)) == 0) {
+            return error.FileIdentityUnavailable;
+        }
+        return info;
+    }
+};
+
 pub fn sameFile(left: *const std.fs.File, right: *const std.fs.File) !bool {
-    const left_stat = try left.stat();
-    const right_stat = try right.stat();
-    return left_stat.inode == right_stat.inode;
+    if (builtin.os.tag == .windows) {
+        const left_id = try WindowsFileId.query(left.handle);
+        const right_id = try WindowsFileId.query(right.handle);
+        return left_id.volume_serial == right_id.volume_serial and
+            std.mem.eql(u8, &left_id.file_id, &right_id.file_id);
+    }
+
+    if (builtin.os.tag == .wasi and !builtin.link_libc) {
+        const wasi = std.os.wasi;
+        var left_info: wasi.filestat_t = undefined;
+        var right_info: wasi.filestat_t = undefined;
+        if (wasi.fd_filestat_get(left.handle, &left_info) != .SUCCESS or
+            wasi.fd_filestat_get(right.handle, &right_info) != .SUCCESS)
+        {
+            return error.FileIdentityUnavailable;
+        }
+        return left_info.dev == right_info.dev and left_info.ino == right_info.ino;
+    }
+
+    const left_stat = try posix.fstat(left.handle);
+    const right_stat = try posix.fstat(right.handle);
+    return left_stat.dev == right_stat.dev and left_stat.ino == right_stat.ino;
 }
 
-/// Heap-backed newline scanner.
-///
-/// `std.io.BufferedReader` stores its buffer inline, so a multi-megabyte read
-/// buffer would live on the thread stack. This reader keeps the buffer on the
-/// heap and appends only the bytes of the current record, which keeps the cost
-/// of scanning a multi-gigabyte corpus to one `read` per buffer fill plus one
-/// copy per record.
 pub const LineReader = struct {
     file: std.fs.File,
     allocator: Allocator,
     buffer: []u8,
-    start: usize,
-    end: usize,
-    eof: bool,
+    start: usize = 0,
+    end: usize = 0,
+    eof: bool = false,
+    discarding: bool = false,
 
     pub fn init(allocator: Allocator, file: std.fs.File, buffer_size: usize) !LineReader {
-        if (buffer_size == 0) return DatasetTextError.InvalidPath;
+        if (buffer_size == 0) return DatasetTextError.InvalidInput;
         return .{
             .file = file,
             .allocator = allocator,
             .buffer = try allocator.alloc(u8, buffer_size),
-            .start = 0,
-            .end = 0,
-            .eof = false,
         };
     }
 
@@ -98,87 +128,87 @@ pub const LineReader = struct {
 
     fn fill(self: *LineReader) !bool {
         if (self.eof) return false;
+        const count = try self.file.read(self.buffer);
         self.start = 0;
-        self.end = 0;
-        while (true) {
-            const read = self.file.read(self.buffer) catch |err| switch (err) {
-                error.InputOutput => return err,
-                else => return err,
-            };
-            if (read == 0) {
-                self.eof = true;
-                return false;
-            }
-            self.end = read;
-            return true;
+        self.end = count;
+        self.eof = count == 0;
+        return !self.eof;
+    }
+
+    fn appendFragment(self: *const LineReader, out: *ByteList, fragment: []const u8) !void {
+        if (fragment.len > max_line_size - out.items.len) return DatasetTextError.InputTooLarge;
+        if (comptime @hasField(ByteList, "allocator")) {
+            return out.appendSlice(fragment);
+        } else {
+            return out.appendSlice(self.allocator, fragment);
         }
     }
 
-    /// Reads the next physical line into `out`. Returns false at end of file.
-    pub fn nextLine(self: *LineReader, out: *std.ArrayList(u8)) !bool {
+    pub fn nextLine(self: *LineReader, out: *ByteList) !bool {
         out.clearRetainingCapacity();
+        errdefer out.clearRetainingCapacity();
 
         while (true) {
             if (self.start == self.end) {
-                if (!try self.fill()) {
-                    return out.items.len > 0;
+                const available = self.fill() catch |err| {
+                    if (out.items.len != 0) self.discarding = true;
+                    return err;
+                };
+                if (!available) {
+                    self.discarding = false;
+                    return out.items.len != 0;
                 }
             }
 
-            const slice = self.buffer[self.start..self.end];
-            if (std.mem.indexOfScalar(u8, slice, '\n')) |offset| {
-                try out.appendSlice(slice[0..offset]);
-                self.start += offset + 1;
-                return true;
+            const bytes = self.buffer[self.start..self.end];
+            const newline = std.mem.indexOfScalar(u8, bytes, '\n');
+            const length = newline orelse bytes.len;
+            self.start += length;
+            if (newline != null) self.start += 1;
+
+            if (self.discarding) {
+                if (newline != null) self.discarding = false;
+                continue;
             }
 
-            try out.appendSlice(slice);
-            self.start = self.end;
-            if (out.items.len > max_line_size) return DatasetTextError.InputTooLarge;
+            self.appendFragment(out, bytes[0..length]) catch |err| {
+                self.discarding = newline == null;
+                return err;
+            };
+            if (newline != null) return true;
         }
     }
 };
 
-/// Reads the next non-empty record, stripping a trailing carriage return.
-pub fn readNextRecord(reader: *LineReader, out: *std.ArrayList(u8)) !bool {
+pub fn readNextRecord(reader: *LineReader, out: *ByteList) !bool {
     while (try reader.nextLine(out)) {
-        var length = out.items.len;
-        while (length > 0 and (out.items[length - 1] == '\r' or out.items[length - 1] == ' ' or out.items[length - 1] == '\t')) {
-            length -= 1;
+        const record = std.mem.trim(u8, out.items, " \t\r");
+        if (record.len == 0) continue;
+        if (record.ptr != out.items.ptr) {
+            std.mem.copyForwards(u8, out.items[0..record.len], record);
         }
-        var begin: usize = 0;
-        while (begin < length and (out.items[begin] == ' ' or out.items[begin] == '\t')) : (begin += 1) {}
-
-        if (begin == length) continue;
-
-        if (begin > 0) std.mem.copyForwards(u8, out.items[0 .. length - begin], out.items[begin..length]);
-        out.shrinkRetainingCapacity(length - begin);
+        out.shrinkRetainingCapacity(record.len);
         return true;
     }
     return false;
 }
 
-/// Extracts the `text` field of one JSONL record.
-///
-/// The returned slice points into `arena`, which the caller resets between
-/// records; no per-record free is required and the parser reuses the arena's
-/// retained capacity, which keeps the tools free of allocation churn on
-/// multi-gigabyte corpora.
 pub fn extractText(arena: Allocator, line: []const u8) ![]const u8 {
     if (line.len == 0) return DatasetTextError.InvalidInput;
+    if (line.len > max_line_size) return DatasetTextError.InputTooLarge;
 
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{
         .allocate = .alloc_always,
+        .max_value_len = max_line_size,
     }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return DatasetTextError.InvalidInput,
     };
 
-    const object = switch (parsed) {
-        .object => |value| value,
+    const text_value = switch (parsed) {
+        .object => |object| object.get("text") orelse return DatasetTextError.InvalidInput,
         else => return DatasetTextError.InvalidInput,
     };
-    const text_value = object.get("text") orelse return DatasetTextError.InvalidInput;
     const text = switch (text_value) {
         .string => |value| value,
         else => return DatasetTextError.InvalidInput,
