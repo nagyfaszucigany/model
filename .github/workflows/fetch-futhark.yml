@@ -1,0 +1,31 @@
+name: fetch-futhark
+
+on:
+  push:
+    branches: [arena/4982fcac-model]
+    paths: ['.github/workflows/fetch-futhark.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download futhark release tarball
+        run: |
+          curl -fL --retry 3 --retry-delay 2 -o futhark-0.29.1-linux-x86_64.tar.xz \
+            https://github.com/diku-dk/futhark/releases/download/v0.29.1/futhark-0.29.1-linux-x86_64.tar.xz
+          echo "820f151766b7fe83969a2732c9300e3a779f7fbe468bddd45be291be19e177ca  futhark-0.29.1-linux-x86_64.tar.xz" | sha256sum -c -
+
+      - name: Push tarball to temp branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add futhark-0.29.1-linux-x86_64.tar.xz
+          git commit -m "asset: futhark 0.29.1 linux x86_64"
+          git push origin HEAD:futhark-asset-tmp
