@@ -1,16 +1,3 @@
-//! Offline vocabulary trainer for the JAIDE tokenizer.
-//!
-//! The tool streams a bounded slice of the JSONL corpus, builds the complete
-//! Morpho-Graph Tokenizer vocabulary with the tokenizer's own trainer (special
-//! tokens, affixes, byte tokens, morphological roots and then byte-pair
-//! merges), verifies that the requested vocabulary size was reached and writes
-//! the result atomically. The morphological roots are additionally exported as
-//! a newline-separated anchor list next to the vocabulary, which is the format
-//! the distributed trainer reads through `JAIDE_TOKENIZER_ANCHORS`. Running
-//! this on a CPU worker keeps vocabulary construction off the GPU clock, which
-//! is why the benchmark pipeline can prepare everything it needs for training
-//! without holding a GPU allocation.
-
 const std = @import("std");
 const MGT = @import("../tokenizer/mgt.zig").MGT;
 const text_tools = @import("dataset_text.zig");
@@ -18,10 +5,12 @@ const text_tools = @import("dataset_text.zig");
 const CliError = error{
     InvalidArguments,
     InvalidInput,
+    InvalidOutput,
     VocabularyTooSmall,
     VocabularyTargetNotReached,
 };
 
+const minimum_vocabulary_size: u32 = 260;
 const default_corpus_bytes: u64 = 10 * 1024 * 1024;
 const default_progress_interval_seconds: u64 = 5;
 
@@ -36,79 +25,93 @@ const Options = struct {
     root_evidence: MGT.RootEvidence,
 };
 
-/// Reads an unsigned environment variable, falling back to `default_value`
-/// when it is unset. A variable that is set to something other than a positive
-/// decimal number is an error: silently keeping the default would make a
-/// misconfigured run look identical to a correctly configured one.
-fn readPositiveEnv(allocator: std.mem.Allocator, comptime name: []const u8, default_value: u64) !u64 {
+const ReadStats = struct {
+    input_bytes: u64 = 0,
+    text_bytes: u64 = 0,
+    skipped_records: u64 = 0,
+};
+
+const ArtifactSizes = struct {
+    vocabulary: u64,
+    anchors: ?u64,
+};
+
+fn parseDecimal(comptime T: type, raw: []const u8) !T {
+    if (raw.len == 0) return CliError.InvalidArguments;
+    for (raw) |byte| {
+        if (byte < '0' or byte > '9') return CliError.InvalidArguments;
+    }
+    return std.fmt.parseInt(T, raw, 10) catch return CliError.InvalidArguments;
+}
+
+fn readNumberEnv(
+    allocator: std.mem.Allocator,
+    comptime name: []const u8,
+    default_value: u64,
+    allow_zero: bool,
+) !u64 {
     const raw = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
         error.EnvironmentVariableNotFound => return default_value,
         else => return err,
     };
     defer allocator.free(raw);
 
-    const value = std.fmt.parseInt(u64, raw, 10) catch return CliError.InvalidArguments;
-    if (value == 0) return CliError.InvalidArguments;
+    const value = try parseDecimal(u64, raw);
+    if (!allow_zero and value == 0) return CliError.InvalidArguments;
     return value;
 }
 
 fn printUsage(writer: anytype) !void {
-    try writer.writeAll(
+    try writer.print(
         \\usage: jaide-vocab-train <input.jsonl> <output.vocab> <vocabulary_size> [corpus_bytes]
         \\
-        \\  input.jsonl      JSONL corpus; every record must carry a string "text" field
+        \\  input.jsonl      JSONL corpus; usable records must contain a string "text" field
         \\  output.vocab     destination vocabulary (replaced atomically)
-        \\  vocabulary_size  requested number of tokens (>= 260: four specials plus every byte)
-        \\  corpus_bytes     maximum number of corpus bytes to read (default 10485760)
+        \\  vocabulary_size  requested number of tokens (>= {d}: four specials plus every byte)
+        \\  corpus_bytes     maximum JSONL bytes to read (default {d}); incomplete records are skipped
         \\
         \\environment:
-        \\  JAIDE_VOCAB_PROGRESS_SECONDS         progress heartbeat interval in seconds (default 5, 0 disables)
-        \\  JAIDE_VOCAB_MIN_ROOT_FREQUENCY       corpus frequency a stem needs to become a root (default 2)
-        \\  JAIDE_VOCAB_ROOT_BUDGET_DIVISOR      roots may take 1/N of the free vocabulary capacity (default 8)
-        \\  JAIDE_VOCAB_ROOT_EVIDENCE            auto (default) uses paradigm and falls back to frequency only
-        \\                                       when the corpus proves no paradigm at all; paradigm requires a
-        \\                                       stem to occur in more than one shape; frequency mines every stem
-        \\                                       that reaches the minimum frequency
+        \\  JAIDE_VOCAB_PROGRESS_SECONDS      read progress interval in seconds (default {d}, 0 disables)
+        \\  JAIDE_VOCAB_MIN_ROOT_FREQUENCY    minimum corpus frequency for a root (default {d})
+        \\  JAIDE_VOCAB_ROOT_BUDGET_DIVISOR   roots may take 1/N of the free vocabulary capacity (default {d})
+        \\  JAIDE_VOCAB_ROOT_EVIDENCE         auto, paradigm, or frequency (default {s}); auto falls back
+        \\                                    to frequency only when no stem paradigm is found
         \\
-    );
+    , .{
+        minimum_vocabulary_size,
+        default_corpus_bytes,
+        default_progress_interval_seconds,
+        MGT.default_root_min_frequency,
+        MGT.default_root_capacity_divisor,
+        @tagName((MGT.RootMiningPolicy{}).evidence),
+    });
 }
 
-fn parseOptions(allocator: std.mem.Allocator) !Options {
-    var args = try std.process.argsWithAllocator(allocator);
-    defer args.deinit();
+fn parseOptions(allocator: std.mem.Allocator, args: []const [:0]u8) !Options {
+    if (args.len != 4 and args.len != 5) return CliError.InvalidArguments;
+    if (args[1].len == 0 or args[2].len == 0) return CliError.InvalidArguments;
 
-    _ = args.next();
-    const input_path = args.next() orelse return CliError.InvalidArguments;
-    const output_path = args.next() orelse return CliError.InvalidArguments;
-    const vocabulary_size = std.fmt.parseInt(u32, args.next() orelse return CliError.InvalidArguments, 10) catch return CliError.InvalidArguments;
-    if (vocabulary_size <= 260) return CliError.VocabularyTooSmall;
+    const output_name = std.fs.path.basename(args[2]);
+    if (output_name.len == 0 or
+        !std.mem.endsWith(u8, args[2], output_name) or
+        std.mem.eql(u8, output_name, ".") or
+        std.mem.eql(u8, output_name, ".."))
+    {
+        return CliError.InvalidArguments;
+    }
 
-    const corpus_bytes = if (args.next()) |raw| blk: {
-        const value = std.fmt.parseInt(u64, raw, 10) catch return CliError.InvalidArguments;
-        if (value == 0) return CliError.InvalidArguments;
-        break :blk value;
-    } else default_corpus_bytes;
+    const vocabulary_size = try parseDecimal(u32, args[3]);
+    if (vocabulary_size < minimum_vocabulary_size) return CliError.VocabularyTooSmall;
 
-    if (args.next() != null) return CliError.InvalidArguments;
+    const corpus_bytes = if (args.len == 5) try parseDecimal(u64, args[4]) else default_corpus_bytes;
+    if (corpus_bytes == 0) return CliError.InvalidArguments;
 
-    const progress_interval_seconds = blk: {
-        const raw = std.process.getEnvVarOwned(allocator, "JAIDE_VOCAB_PROGRESS_SECONDS") catch |err| switch (err) {
-            error.EnvironmentVariableNotFound => break :blk default_progress_interval_seconds,
-            else => return err,
-        };
-        defer allocator.free(raw);
-        break :blk std.fmt.parseInt(u64, raw, 10) catch return CliError.InvalidArguments;
-    };
-
-    const root_min_frequency = readPositiveEnv(allocator, "JAIDE_VOCAB_MIN_ROOT_FREQUENCY", MGT.default_root_min_frequency) catch |err| switch (err) {
-        CliError.InvalidArguments => return CliError.InvalidArguments,
-        else => return err,
-    };
-    const root_capacity_divisor_u64 = readPositiveEnv(allocator, "JAIDE_VOCAB_ROOT_BUDGET_DIVISOR", MGT.default_root_capacity_divisor) catch |err| switch (err) {
-        CliError.InvalidArguments => return CliError.InvalidArguments,
-        else => return err,
-    };
-    const root_capacity_divisor = std.math.cast(usize, root_capacity_divisor_u64) orelse return CliError.InvalidArguments;
+    const divisor = try readNumberEnv(
+        allocator,
+        "JAIDE_VOCAB_ROOT_BUDGET_DIVISOR",
+        @intCast(MGT.default_root_capacity_divisor),
+        false,
+    );
 
     const root_evidence = blk: {
         const raw = std.process.getEnvVarOwned(allocator, "JAIDE_VOCAB_ROOT_EVIDENCE") catch |err| switch (err) {
@@ -120,89 +123,294 @@ fn parseOptions(allocator: std.mem.Allocator) !Options {
     };
 
     return .{
-        .input_path = input_path,
-        .output_path = output_path,
+        .input_path = args[1],
+        .output_path = args[2],
         .vocabulary_size = vocabulary_size,
         .corpus_bytes = corpus_bytes,
-        .progress_interval_seconds = progress_interval_seconds,
-        .root_min_frequency = root_min_frequency,
-        .root_capacity_divisor = root_capacity_divisor,
+        .progress_interval_seconds = try readNumberEnv(
+            allocator,
+            "JAIDE_VOCAB_PROGRESS_SECONDS",
+            default_progress_interval_seconds,
+            true,
+        ),
+        .root_min_frequency = try readNumberEnv(
+            allocator,
+            "JAIDE_VOCAB_MIN_ROOT_FREQUENCY",
+            MGT.default_root_min_frequency,
+            false,
+        ),
+        .root_capacity_divisor = std.math.cast(usize, divisor) orelse return CliError.InvalidArguments,
         .root_evidence = root_evidence,
     };
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer {
-        const leaked = gpa.deinit();
-        if (leaked == .leak) {
-            std.debug.print("jaide-vocab-train: internal allocation leak detected\n", .{});
-        }
-    }
-    const allocator = gpa.allocator();
+fn elapsedSeconds(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / @as(f64, std.time.ns_per_s);
+}
 
-    const options = parseOptions(allocator) catch |err| switch (err) {
-        CliError.InvalidArguments, CliError.VocabularyTooSmall => {
-            try printUsage(std.io.getStdErr().writer());
-            return CliError.InvalidArguments;
+fn appendRecord(
+    scratch: *std.heap.ArenaAllocator,
+    strings: std.mem.Allocator,
+    corpus: *std.ArrayList([]const u8),
+    stats: *ReadStats,
+    raw: []const u8,
+) !void {
+    const line = std.mem.trim(u8, raw, " \t\r\n");
+    if (line.len == 0) return;
+
+    defer _ = scratch.reset(.retain_capacity);
+    const text = text_tools.extractText(scratch.allocator(), line) catch |err| switch (err) {
+        text_tools.DatasetTextError.InvalidInput => {
+            stats.skipped_records += 1;
+            return;
         },
         else => return err,
     };
 
-    const stderr = std.io.getStdErr().writer();
+    const length = std.math.cast(u64, text.len) orelse return CliError.InvalidInput;
+    const total = std.math.add(u64, stats.text_bytes, length) catch return CliError.InvalidInput;
+    try corpus.append(try strings.dupe(u8, text));
+    stats.text_bytes = total;
+}
 
-    const input_file = try text_tools.openRead(options.input_path);
-    defer input_file.close();
+fn readCorpus(
+    allocator: std.mem.Allocator,
+    strings: std.mem.Allocator,
+    corpus: *std.ArrayList([]const u8),
+    options: Options,
+    timer: *std.time.Timer,
+    stderr: anytype,
+) !ReadStats {
+    const input = try text_tools.openRead(options.input_path);
+    defer input.close();
 
-    var line_reader = try text_tools.LineReader.init(allocator, input_file, text_tools.default_buffer_size);
-    defer line_reader.deinit();
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
 
     var record = std.ArrayList(u8).init(allocator);
     defer record.deinit();
 
-    var corpus = std.ArrayList([]const u8).init(allocator);
-    defer corpus.deinit();
+    var stats: ReadStats = .{};
+    var last_report_ns = timer.read();
+    var buffer: [64 * 1024]u8 = undefined;
 
-    var corpus_bytes: u64 = 0;
-    var records: u64 = 0;
-    var last_report_ns = std.time.nanoTimestamp();
-    const started_ns = last_report_ns;
-    const report_interval_ns: i128 = @as(i128, options.progress_interval_seconds) * std.time.ns_per_s;
-    const progress_enabled = options.progress_interval_seconds > 0;
+    while (stats.input_bytes < options.corpus_bytes) {
+        const wanted: usize = @intCast(@min(options.corpus_bytes - stats.input_bytes, buffer.len));
+        const count = try input.read(buffer[0..wanted]);
+        if (count == 0) break;
+        stats.input_bytes += @intCast(count);
 
-    while (corpus_bytes < options.corpus_bytes) {
-        const has_record = try text_tools.readNextRecord(&line_reader, &record);
-        if (!has_record) break;
+        var remaining: []const u8 = buffer[0..count];
+        while (std.mem.indexOfScalar(u8, remaining, '\n')) |end| {
+            try record.appendSlice(remaining[0..end]);
+            try appendRecord(&scratch, strings, corpus, &stats, record.items);
+            record.clearRetainingCapacity();
+            remaining = remaining[end + 1 ..];
+        }
+        try record.appendSlice(remaining);
 
-        const text = text_tools.extractText(arena.allocator(), record.items) catch |err| switch (err) {
-            text_tools.DatasetTextError.InvalidInput => continue,
-            else => return err,
-        };
-        try corpus.append(text);
-        records += 1;
-        corpus_bytes = std.math.add(u64, corpus_bytes, @intCast(text.len)) catch return CliError.InvalidInput;
-
-        if (progress_enabled) {
-            const now = std.time.nanoTimestamp();
-            if (now - last_report_ns >= report_interval_ns) {
-                const elapsed_seconds = @as(f64, @floatFromInt(now - started_ns)) / @as(f64, std.time.ns_per_s);
+        if (options.progress_interval_seconds != 0) {
+            const now = timer.read();
+            if ((now - last_report_ns) / std.time.ns_per_s >= options.progress_interval_seconds) {
                 try stderr.print(
                     "jaide-vocab-train: read records={d} bytes={d}/{d} elapsed={d:.1}s\n",
-                    .{ records, corpus_bytes, options.corpus_bytes, elapsed_seconds },
+                    .{ corpus.items.len, stats.input_bytes, options.corpus_bytes, elapsedSeconds(now) },
                 );
                 last_report_ns = now;
             }
         }
     }
 
-    if (corpus.items.len == 0) return CliError.InvalidInput;
+    if (record.items.len != 0) {
+        try appendRecord(&scratch, strings, corpus, &stats, record.items);
+    }
+
+    if (stats.skipped_records != 0) {
+        try stderr.print(
+            "jaide-vocab-train: skipped {d} invalid or incomplete JSONL records\n",
+            .{stats.skipped_records},
+        );
+    }
+    if (corpus.items.len == 0) {
+        try stderr.writeAll("jaide-vocab-train: no usable records in the input slice\n");
+        return CliError.InvalidInput;
+    }
+
+    return stats;
+}
+
+fn createStage(dir: std.fs.Dir, buffer: []u8) ![]const u8 {
+    for (0..32) |_| {
+        const name = try std.fmt.bufPrint(buffer, ".jaide-vocab-{x:0>32}.tmp", .{std.crypto.random.int(u128)});
+        dir.makeDir(name) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        return name;
+    }
+    return error.PathAlreadyExists;
+}
+
+fn syncAndMeasure(dir: std.fs.Dir, name: []const u8) !u64 {
+    const file = try dir.openFile(name, .{ .mode = .read_write });
+    defer file.close();
+    try file.sync();
+    return file.getEndPos();
+}
+
+fn backUpVocabulary(dir: std.fs.Dir, name: []const u8, backup: []const u8) !?[]const u8 {
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const target: ?[]const u8 = dir.readLink(name, &link_buffer) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.NotLink => null,
+        else => return err,
+    };
+
+    if (target) |link_target| {
+        try dir.symLink(link_target, backup, .{});
+    } else {
+        const stat = try dir.statFile(name);
+        if (stat.kind != .file) return CliError.InvalidOutput;
+        try dir.copyFile(name, dir, backup, .{});
+    }
+    return backup;
+}
+
+fn setAsideAnchors(dir: std.fs.Dir, name: []const u8, backup: []const u8) !?[]const u8 {
+    const reservation = try dir.createFile(backup, .{ .exclusive = true });
+    reservation.close();
+
+    dir.rename(name, backup) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return backup;
+}
+
+fn restoreOutputs(
+    dir: std.fs.Dir,
+    vocab_name: []const u8,
+    anchors_name: []const u8,
+    vocabulary_replaced: bool,
+    saved_vocab: ?[]const u8,
+    saved_anchors: ?[]const u8,
+) !void {
+    if (vocabulary_replaced) {
+        if (saved_vocab) |backup| {
+            try dir.rename(backup, vocab_name);
+        } else {
+            try dir.deleteFile(vocab_name);
+        }
+    }
+    if (saved_anchors) |backup| {
+        try dir.rename(backup, anchors_name);
+    }
+}
+
+fn writeOutputs(allocator: std.mem.Allocator, output_path: []const u8, tokenizer: *MGT) !ArtifactSizes {
+    var path_arena = std.heap.ArenaAllocator.init(allocator);
+    defer path_arena.deinit();
+    const paths = path_arena.allocator();
+
+    const parent_path = std.fs.path.dirname(output_path) orelse ".";
+    const vocab_name = std.fs.path.basename(output_path);
+    const anchors_name = try std.fmt.allocPrint(paths, "{s}.anchors", .{vocab_name});
+    const lock_name = try std.fmt.allocPrint(paths, ".{s}.lock", .{vocab_name});
+
+    var dir = if (std.fs.path.isAbsolute(parent_path))
+        try std.fs.openDirAbsolute(parent_path, .{})
+    else
+        try std.fs.cwd().openDir(parent_path, .{});
+    defer dir.close();
+
+    var stage_buffer: [64]u8 = undefined;
+    const stage = try createStage(dir, &stage_buffer);
+    var preserve_stage = false;
+    defer {
+        if (!preserve_stage) {
+            dir.deleteTree(stage) catch |err| {
+                std.log.warn("jaide-vocab-train: cannot remove {s} in {s}: {s}", .{
+                    stage,
+                    parent_path,
+                    @errorName(err),
+                });
+            };
+        }
+    }
+
+    const new_vocab = try std.fs.path.join(paths, &.{ stage, "new.vocab" });
+    const new_anchors = try std.fs.path.join(paths, &.{ stage, "new.anchors" });
+    const previous_vocab = try std.fs.path.join(paths, &.{ stage, "previous.vocab" });
+    const previous_anchors = try std.fs.path.join(paths, &.{ stage, "previous.anchors" });
+
+    try tokenizer.saveVocab(try std.fs.path.join(paths, &.{ parent_path, new_vocab }));
+    const anchors_written = try tokenizer.writeAnchorList(try std.fs.path.join(paths, &.{ parent_path, new_anchors }));
+
+    const sizes: ArtifactSizes = .{
+        .vocabulary = try syncAndMeasure(dir, new_vocab),
+        .anchors = if (anchors_written) try syncAndMeasure(dir, new_anchors) else null,
+    };
+
+    const lock = try dir.createFile(lock_name, .{ .truncate = false, .lock = .exclusive });
+    defer lock.close();
+
+    const saved_vocab = if (anchors_written) try backUpVocabulary(dir, vocab_name, previous_vocab) else null;
+    const saved_anchors = try setAsideAnchors(dir, anchors_name, previous_anchors);
+    var vocabulary_replaced = false;
+    errdefer {
+        restoreOutputs(dir, vocab_name, anchors_name, vocabulary_replaced, saved_vocab, saved_anchors) catch |err| {
+            preserve_stage = true;
+            std.log.err("jaide-vocab-train: rollback failed ({s}); recovery files retained in {s}{c}{s}", .{
+                @errorName(err),
+                parent_path,
+                std.fs.path.sep,
+                stage,
+            });
+        };
+    }
+
+    try dir.rename(new_vocab, vocab_name);
+    vocabulary_replaced = true;
+    if (anchors_written) {
+        try dir.rename(new_anchors, anchors_name);
+    }
+
+    return sizes;
+}
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer {
+        if (gpa.deinit() == .leak) {
+            std.debug.print("jaide-vocab-train: internal allocation leak detected\n", .{});
+        }
+    }
+    const allocator = gpa.allocator();
+    const stderr = std.io.getStdErr().writer();
+
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+
+    const options = parseOptions(allocator, args) catch |err| switch (err) {
+        CliError.InvalidArguments, CliError.VocabularyTooSmall => {
+            try printUsage(stderr);
+            return err;
+        },
+        else => return err,
+    };
+
+    var strings = std.heap.ArenaAllocator.init(allocator);
+    defer strings.deinit();
+
+    var corpus = std.ArrayList([]const u8).init(allocator);
+    defer corpus.deinit();
+
+    var timer = try std.time.Timer.start();
+    const stats = try readCorpus(allocator, strings.allocator(), &corpus, options, &timer, stderr);
 
     try stderr.print(
         "jaide-vocab-train: training bpe on records={d} bytes={d} target={d}\n",
-        .{ records, corpus_bytes, options.vocabulary_size },
+        .{ corpus.items.len, stats.text_bytes, options.vocabulary_size },
     );
 
     var tokenizer = try MGT.init(allocator, &.{}, &.{}, options.vocabulary_size, .english);
@@ -238,63 +446,15 @@ pub fn main() !void {
 
     if (reached != options.vocabulary_size) {
         try stderr.print(
-            "jaide-vocab-train: requested vocabulary size {d} was not reachable, the corpus exhausted its mergeable pairs at {d}\n",
+            "jaide-vocab-train: requested vocabulary size {d}, but the trainer produced {d}; not writing outputs\n",
             .{ options.vocabulary_size, reached },
         );
         return CliError.VocabularyTargetNotReached;
     }
 
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{options.output_path});
-    defer allocator.free(temporary_path);
-    text_tools.deleteFile(temporary_path);
-
-    var temporary_is_present = true;
-    errdefer if (temporary_is_present) text_tools.deleteFile(temporary_path);
-
-    try tokenizer.saveVocab(temporary_path);
-    try text_tools.renameFile(temporary_path, options.output_path);
-    temporary_is_present = false;
-
-    // The anchor list carries the mined roots in the plain token-list format
-    // the distributed trainer reads from JAIDE_TOKENIZER_ANCHORS, so a rank that
-    // builds its tokenizer from a text vocabulary sees exactly the roots this
-    // run mined. It is written after the vocabulary and through the same
-    // temporary-file protocol, so a failed write can never leave a stale list
-    // next to a fresh vocabulary.
-    const anchors_path = try std.fmt.allocPrint(allocator, "{s}.anchors", .{options.output_path});
-    defer allocator.free(anchors_path);
-
-    const anchors_temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{anchors_path});
-    defer allocator.free(anchors_temporary_path);
-    text_tools.deleteFile(anchors_temporary_path);
-
-    var anchors_temporary_is_present = true;
-    errdefer if (anchors_temporary_is_present) text_tools.deleteFile(anchors_temporary_path);
-
-    const anchors_written = try tokenizer.writeAnchorList(anchors_temporary_path);
-    if (anchors_written) {
-        try text_tools.renameFile(anchors_temporary_path, anchors_path);
-        anchors_temporary_is_present = false;
-    } else {
-        // The vocabulary carries no anchors, so no list is produced. A stale
-        // list from an earlier run must not survive next to the fresh
-        // vocabulary, because the trainer would then load anchors that this
-        // vocabulary does not contain.
-        text_tools.deleteFile(anchors_temporary_path);
-        anchors_temporary_is_present = false;
-        text_tools.deleteFile(anchors_path);
-    }
-
-    const anchors_size = if (anchors_written) blk: {
-        const anchors_file = try text_tools.openRead(anchors_path);
-        defer anchors_file.close();
-        break :blk try anchors_file.getEndPos();
-    } else 0;
-
     if (root_stats.fell_back) {
-        try stderr.print(
+        try stderr.writeAll(
             "jaide-vocab-train: the corpus proves no stem paradigm, so the frequency rule decided the root set; roots mined this way can be truncations\n",
-            .{},
         );
     }
 
@@ -305,20 +465,17 @@ pub fn main() !void {
         );
     }
 
-    const output_file = try text_tools.openRead(options.output_path);
-    defer output_file.close();
-    const output_size = try output_file.getEndPos();
-
-    const elapsed_seconds = @as(f64, @floatFromInt(std.time.nanoTimestamp() - started_ns)) / @as(f64, std.time.ns_per_s);
-    if (anchors_written) {
+    const sizes = try writeOutputs(allocator, options.output_path, &tokenizer);
+    const elapsed = elapsedSeconds(timer.read());
+    if (sizes.anchors) |anchor_bytes| {
         try stderr.print(
-            "jaide-vocab-train: finished vocabulary={d} bytes={d} anchors={s} anchor_bytes={d} elapsed={d:.1}s\n",
-            .{ reached, output_size, anchors_path, anchors_size, elapsed_seconds },
+            "jaide-vocab-train: finished vocabulary={d} bytes={d} anchors={s}.anchors anchor_bytes={d} elapsed={d:.1}s\n",
+            .{ reached, sizes.vocabulary, options.output_path, anchor_bytes, elapsed },
         );
     } else {
         try stderr.print(
             "jaide-vocab-train: finished vocabulary={d} bytes={d} anchors=none elapsed={d:.1}s\n",
-            .{ reached, output_size, elapsed_seconds },
+            .{ reached, sizes.vocabulary, elapsed },
         );
     }
 }
