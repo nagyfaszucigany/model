@@ -247,18 +247,15 @@ pub fn build(b: *std.Build) void {
     // The accel-backed half of the invariant suite. Its import closure reaches
     // `src/hw/accel/accel_interface.zig`, whose `pub extern "c" fn futhark_*`
     // declarations are called from its destructors, so this artifact needs the
-    // Futhark-generated C to link. It is registered WITHOUT the Futhark
-    // codegen step so the failure surfaces as a link error rather than a
-    // missing-tool error, and it is reported as blocked when that happens.
+    // Futhark-generated C to link: same sources and codegen dependency as the
+    // inference server.
     const rsf_native_accel_tests = b.addTest(.{
         .name = "rsf-native-accel-tests",
         .root_source_file = b.path("src/tests/rsf_native_accel_test.zig"),
         .target = target,
         .optimize = optimize,
     });
-    rsf_native_accel_tests.linkLibC();
-    rsf_native_accel_tests.root_module.addOptions("build_options", build_options);
-    rsf_native_accel_tests.root_module.addImport("jaide", jaide_mod);
+    applyAccel(rsf_native_accel_tests, accel, false);
     const run_rsf_native_accel_tests = b.addRunArtifact(rsf_native_accel_tests);
     const test_rsf_native_accel_step = b.step("test-rsf-native-accel", "Run the accelerator-backed RSF-native invariants (needs the Futhark-generated C)");
     test_rsf_native_accel_step.dependOn(&run_rsf_native_accel_tests.step);

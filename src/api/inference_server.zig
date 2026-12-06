@@ -1858,7 +1858,7 @@ pub const InferenceServer = struct {
         mask: RSFSequenceMask,
         latents: ?std.ArrayList(RSFLatentState),
 
-        fn deinit(self: *GenerationGraphPass, allocator: Allocator) void {
+        fn deinit(self: *GenerationGraphPass, _: Allocator) void {
             self.mask.deinit();
             if (self.latents) |*latents| {
                 for (latents.items) |*latent| latent.deinit();
