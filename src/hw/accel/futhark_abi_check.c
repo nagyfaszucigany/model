@@ -53,7 +53,11 @@ typedef int (*rsf_forward_type)(
     const struct futhark_f16_2d *,
     const struct futhark_f16_2d *,
     uint16_t,
-    uint16_t
+    uint16_t,
+    bool,
+    int64_t,
+    int64_t,
+    int64_t
 );
 
 typedef int (*scale_matrix_f32_type)(
@@ -111,7 +115,11 @@ typedef int (*rsf_stack_forward_type)(
     const struct futhark_f16_3d *,
     const struct futhark_f16_3d *,
     uint16_t,
-    uint16_t
+    uint16_t,
+    bool,
+    int64_t,
+    int64_t,
+    int64_t
 );
 
 typedef int (*rsf_stack_inverse_type)(
@@ -121,7 +129,11 @@ typedef int (*rsf_stack_inverse_type)(
     const struct futhark_f16_3d *,
     const struct futhark_f16_3d *,
     uint16_t,
-    uint16_t
+    uint16_t,
+    bool,
+    int64_t,
+    int64_t,
+    int64_t
 );
 
 typedef int (*backward_gradients_type)(
@@ -139,7 +151,11 @@ typedef int (*backward_gradients_type)(
     float,
     float,
     float,
-    float
+    float,
+    bool,
+    int64_t,
+    int64_t,
+    int64_t
 );
 
 typedef int (*stack_sfd_type)(
@@ -180,8 +196,7 @@ typedef int (*stack_spectral_type)(
     struct futhark_context *,
     struct futhark_opaque_tup3_arr3d_f32_f32_f32 **,
     const struct futhark_f32_3d *,
-    float,
-    int64_t
+    float
 );
 
 typedef int (*embedding_spectral_type)(
@@ -249,10 +264,12 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_embedding_
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_rsf_stack_forward), rsf_stack_forward_type), "rsf_stack_forward ABI mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_rsf_stack_inverse), rsf_stack_inverse_type), "rsf_stack_inverse ABI mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_rsf_stack_backward_gradients_fused), backward_gradients_type), "rsf_stack_backward_gradients_fused ABI mismatch");
-_Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_stack_update_sfd_master), stack_sfd_type), "stack_update_sfd_master ABI mismatch");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_rsf_stack_forward_causal), rsf_stack_forward_type), "rsf_stack_forward_causal ABI mismatch");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_rsf_stack_backward_gradients_fused_causal), backward_gradients_type), "rsf_stack_backward_gradients_fused_causal ABI mismatch");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_stack_update_sfd_block2x2_master), stack_sfd_type), "stack_update_sfd_block2x2_master ABI mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_embedding_forward_padded), embedding_forward_padded_type), "embedding_forward_padded ABI mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_embedding_backward_padded), embedding_backward_padded_type), "embedding_backward_padded ABI mismatch");
-_Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_stack_spectral_normalize), stack_spectral_type), "stack_spectral_normalize ABI mismatch");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_stack_spectral_normalize_exact), stack_spectral_type), "stack_spectral_normalize_exact ABI mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_embedding_spectral_normalize), embedding_spectral_type), "embedding_spectral_normalize ABI mismatch");
 _Static_assert(__builtin_types_compatible_p(__typeof__(&futhark_entry_graph_batch_encode), graph_batch_encode_type), "graph_batch_encode ABI mismatch");
 

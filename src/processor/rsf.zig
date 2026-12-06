@@ -1424,6 +1424,11 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
         const s = 1.0 / @as(f32, @floatFromInt(batch_size));
         break :blk if (std.math.isFinite(s)) s else 1.0;
     };
+    const logdet_divisor: f32 = if (core.cfg.grad_mean)
+        @as(f32, @floatFromInt(batch_size))
+    else
+        1.0;
+    const logdet_adjoint = -logdet_weight / logdet_divisor;
     const allocator = scratchAllocator();
     const state_len = try checkedMul(layer_count, dim2);
     const states = try allocator.alloc(f32, state_len);
@@ -1475,7 +1480,7 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
                 ds_weight_buf,
                 dt_weight_buf,
                 grad_scale,
-                logdet_weight,
+                logdet_adjoint,
             );
             @memcpy(dy, dx);
         }
@@ -1771,6 +1776,11 @@ fn backwardSequenceOnCore(
         const value = 1.0 / @as(f32, @floatFromInt(shape.tokens));
         break :blk if (std.math.isFinite(value)) value else 1.0;
     };
+    const logdet_divisor: f32 = if (core.cfg.grad_mean)
+        @as(f32, @floatFromInt(shape.tokens))
+    else
+        1.0;
+    const logdet_adjoint = -logdet_weight / logdet_divisor;
     const seq_dim = try shape.seqDim();
     const state_len = try shape.stateLen();
     const allocator = scratchAllocator();
@@ -1848,7 +1858,7 @@ fn backwardSequenceOnCore(
                 recovered1,
                 g1,
                 g2,
-                logdet_weight,
+                logdet_adjoint,
                 scratch.ds_weight,
                 scratch.dt_weight,
                 dx1,

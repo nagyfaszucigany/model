@@ -1257,13 +1257,13 @@ pub const CouplingBatch = struct {
                 mask.*,
                 scratch.x1,
                 scratch.x2,
-                scratch.x1,
-                scratch.x2,
+                scratch.y1,
+                scratch.y2,
                 scratch.key,
                 scratch.scale,
                 scratch.trans,
             );
-            scatterHalves(scratch.x1, scratch.x2, mask.seq_len, self.dim, self.rows.items[base .. base + mask.seq_len * self.rowLen()]);
+            scatterHalves(scratch.y1, scratch.y2, mask.seq_len, self.dim, self.rows.items[base .. base + mask.seq_len * self.rowLen()]);
         }
         return total;
     }
@@ -1302,6 +1302,8 @@ pub const CouplingBatch = struct {
 pub const CausalCouplingScratch = struct {
     x1: []f32,
     x2: []f32,
+    y1: []f32,
+    y2: []f32,
     key: []f32,
     scale: []f32,
     trans: []f32,
@@ -1312,12 +1314,27 @@ pub const CausalCouplingScratch = struct {
     const Self = @This();
 
     pub fn init(allocator: Allocator, seq_len: usize, dim: usize) !Self {
+        const x1 = try allocator.alloc(f32, seq_len * dim);
+        errdefer allocator.free(x1);
+        const x2 = try allocator.alloc(f32, seq_len * dim);
+        errdefer allocator.free(x2);
+        const y1 = try allocator.alloc(f32, seq_len * dim);
+        errdefer allocator.free(y1);
+        const y2 = try allocator.alloc(f32, seq_len * dim);
+        errdefer allocator.free(y2);
+        const key = try allocator.alloc(f32, dim);
+        errdefer allocator.free(key);
+        const scale = try allocator.alloc(f32, dim);
+        errdefer allocator.free(scale);
+        const trans = try allocator.alloc(f32, dim);
         return Self{
-            .x1 = try allocator.alloc(f32, seq_len * dim),
-            .x2 = try allocator.alloc(f32, seq_len * dim),
-            .key = try allocator.alloc(f32, dim),
-            .scale = try allocator.alloc(f32, dim),
-            .trans = try allocator.alloc(f32, dim),
+            .x1 = x1,
+            .x2 = x2,
+            .y1 = y1,
+            .y2 = y2,
+            .key = key,
+            .scale = scale,
+            .trans = trans,
             .seq_len = seq_len,
             .dim = dim,
             .allocator = allocator,
@@ -1327,11 +1344,15 @@ pub const CausalCouplingScratch = struct {
     pub fn deinit(self: *Self) void {
         self.allocator.free(self.x1);
         self.allocator.free(self.x2);
+        self.allocator.free(self.y1);
+        self.allocator.free(self.y2);
         self.allocator.free(self.key);
         self.allocator.free(self.scale);
         self.allocator.free(self.trans);
         self.x1 = &.{};
         self.x2 = &.{};
+        self.y1 = &.{};
+        self.y2 = &.{};
         self.key = &.{};
         self.scale = &.{};
         self.trans = &.{};
@@ -1648,17 +1669,6 @@ pub const MatrixOps = struct {
                     {
                         var idx: usize = 0;
                         while (idx < 4) : (idx += 1) {
-                            col_k[idx] -= dot_prod * q.get(idx, j_idx);
-                        }
-                    }
-                    {
-                        var idx: usize = 0;
-                        while (idx < 4) : (idx += 1) {
-                            dot_prod = 0;
-                            var ii: usize = 0;
-                            while (ii < 4) : (ii += 1) {
-                                dot_prod += q.get(ii, j_idx) * col_k[ii];
-                            }
                             col_k[idx] -= dot_prod * q.get(idx, j_idx);
                         }
                     }

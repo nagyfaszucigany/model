@@ -74,7 +74,7 @@ pub const MmapTokenDataset = struct {
     payload: []const u32,
     header: Header,
 
-    pub fn open(path: []const u8, expected_vocabulary_size: ?u64) !MmapTokenDataset {
+    pub fn open(path: []const u8, expected_vocabulary_size: ?u64, expected_maximum_sequence_length: ?u64) !MmapTokenDataset {
         const file = if (std.fs.path.isAbsolute(path))
             try std.fs.openFileAbsolute(path, .{ .mode = .read_only })
         else
@@ -92,6 +92,9 @@ pub const MmapTokenDataset = struct {
         if (expected_size != file_size) return Error.InvalidFileSize;
         if (expected_vocabulary_size) |vocab| {
             if (parsed.vocabulary_size != vocab) return Error.InvalidVocabularySize;
+        }
+        if (expected_maximum_sequence_length) |max_seq| {
+            if (parsed.maximum_sequence_length != max_seq) return Error.InvalidMaximumSequenceLength;
         }
         const payload_offset = std.math.cast(usize, parsed.header_size) orelse return Error.InvalidFileSize;
         const token_count = std.math.cast(usize, parsed.total_token_count) orelse return Error.InvalidTokenCount;

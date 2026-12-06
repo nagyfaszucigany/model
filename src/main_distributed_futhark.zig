@@ -1247,9 +1247,21 @@ pub fn main() !void {
     const dataset_path: []const u8 = dataset_path_owned orelse
         "/data/dataset/finephrase_bench.bin";
 
+    const text_dataset_path_owned: ?[]u8 = std.process.getEnvVarOwned(
+        allocator,
+        "JAIDE_TEXT_DATASET",
+    ) catch null;
+    defer if (text_dataset_path_owned) |owned| allocator.free(owned);
+    const text_dataset_path: []const u8 = text_dataset_path_owned orelse
+        "/data/dataset/train.jsonl";
+
     std.debug.print(
         "[Rank {d}] Loading dataset from {s}\n",
         .{ rank, dataset_path },
+    );
+    std.debug.print(
+        "[Rank {d}] Loading text dataset from {s}\n",
+        .{ rank, text_dataset_path },
     );
 
     const vocab_path_owned: ?[]u8 = std.process.getEnvVarOwned(
@@ -1306,7 +1318,7 @@ pub fn main() !void {
             vocabulary_training: {
                 const vocabulary_samples = loadTokenizerDataset(
                     allocator,
-                    dataset_path,
+                    text_dataset_path,
                     10 * 1024 * 1024,
                 ) catch |err| {
                     vocabulary_error = err;
@@ -1464,6 +1476,7 @@ pub fn main() !void {
         trainer_config.trust_ratio = trust_ratio;
         trainer_config.weight_floor = weight_floor;
         trainer_config.logdet_weight = logdet_weight;
+        trainer_config.init_spectral_iterations = init_spectral_iterations;
 
         const components = TrainerComponents{
             .tokenizer = tokenizer,
@@ -1487,7 +1500,17 @@ pub fn main() !void {
         break :trainer_initialization initialized_trainer;
     };
     defer trainer.deinit();
-    var token_dataset = try mmap_dataset.MmapTokenDataset.open(dataset_path, tokenizer.next_token_id);
+    const expected_max_seq_len: ?u64 = blk: {
+        const raw = std.process.getEnvVarOwned(allocator, "JAIDE_MAX_SEQ_LEN") catch |err| switch (err) {
+            error.EnvironmentVariableNotFound => break :blk null,
+            else => return err,
+        };
+        defer allocator.free(raw);
+        const parsed = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidEnvironmentValue;
+        if (parsed == 0) return error.InvalidEnvironmentValue;
+        break :blk parsed;
+    };
+    var token_dataset = try mmap_dataset.MmapTokenDataset.open(dataset_path, tokenizer.next_token_id, expected_max_seq_len);
     defer token_dataset.close();
     std.debug.print("[Rank {d}] model_compile_initialization_ms={d}\n", .{ rank, @divTrunc(model_initialization_elapsed, std.time.ns_per_ms) });
 
@@ -1593,7 +1616,7 @@ pub fn main() !void {
             graph_stage_error = error.InvalidEnvironmentValue;
             break :graph_construction;
         }
-        const hashes = loadDatasetHashes(allocator, dataset_path, 10 * 1024 * 1024) catch |err| {
+        const hashes = loadDatasetHashes(allocator, text_dataset_path, 10 * 1024 * 1024) catch |err| {
             graph_stage_error = err;
             break :graph_construction;
         };

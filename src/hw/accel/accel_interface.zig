@@ -2744,7 +2744,7 @@ pub const RSFAccelerator = struct {
         const clip_max_f32: f32 = @floatCast(self.clip_max);
 
         var final_outputs: ?*futhark.struct_futhark_f16_3d = null;
-        const forward_rc = futhark.futhark_entry_rsf_stack_forward(
+        const forward_rc = futhark.futhark_entry_rsf_stack_forward_causal(
             handle,
             &final_outputs,
             inputs.arr,
@@ -2764,7 +2764,7 @@ pub const RSFAccelerator = struct {
         defer _ = futhark.futhark_free_f16_3d(handle, final_outputs.?);
 
         var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
-        const backward_rc = futhark.futhark_entry_rsf_stack_backward_gradients_fused(
+        const backward_rc = futhark.futhark_entry_rsf_stack_backward_gradients_fused_causal(
             handle,
             &tuple,
             final_outputs.?,

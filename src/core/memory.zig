@@ -1226,8 +1226,8 @@ pub const LockFreeQueue = struct {
             const seq = @atomicLoad(usize, &cell.sequence, .acquire);
             const diff: isize = @as(isize, @bitCast(seq)) -% @as(isize, @bitCast(pos));
             if (diff == 0) {
-                cell.data = @intFromPtr(item);
                 if (@cmpxchgWeak(usize, &self.tail, pos, pos + 1, .monotonic, .monotonic) == null) {
+                    @atomicStore(usize, &cell.data, @intFromPtr(item), .release);
                     @atomicStore(usize, &cell.sequence, pos + 1, .release);
                     return true;
                 }
@@ -1247,7 +1247,7 @@ pub const LockFreeQueue = struct {
             const diff: isize = @as(isize, @bitCast(seq)) -% @as(isize, @bitCast(pos + 1));
             if (diff == 0) {
                 if (@cmpxchgWeak(usize, &self.head, pos, pos + 1, .monotonic, .monotonic) == null) {
-                    const data = cell.data;
+                    const data = @atomicLoad(usize, &cell.data, .acquire);
                     @atomicStore(usize, &cell.sequence, pos + self.mask + 1, .release);
                     return @ptrFromInt(data);
                 }

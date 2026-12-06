@@ -12,12 +12,12 @@ extern fn jaide_rtl_signature_similarity(a: c_ulonglong, b: c_ulonglong) c_uint;
 extern fn jaide_rtl_compute_similarity(a: c_ulonglong, b: c_ulonglong) c_uint;
 extern fn jaide_rtl_bucket_index(position: c_ulonglong) c_uint;
 extern fn jaide_rtl_hash_tokens(tokens: [*]const c_uint, count: c_uint) c_ulonglong;
-extern fn jaide_rtl_fuse_scores(base: f64, overlap: f64, jaccard: f64, proximity: f64, diversity: f64) f64;
+extern fn jaide_rtl_fuse_scores(base: f64, overlap: f64, jaccard: f64) f64;
 extern fn jaide_rtl_arbiter_first_grant(mask: c_uint) c_int;
 extern fn jaide_rtl_arbiter_service_cycles() c_uint;
 extern fn jaide_rtl_max_search_depth() c_uint;
 
-const expected_abi_version: c_uint = 1;
+const expected_abi_version: c_uint = 2;
 const expected_service_cycles: c_uint = 4;
 const expected_max_search_depth: c_uint = 64;
 
@@ -76,14 +76,12 @@ fn referenceComputeSimilarityQ16(first: u64, second: u64) u32 {
     return @intCast((@as(u64, intersection) * 65536) / root);
 }
 
-fn referenceFuseScores(base: f64, overlap: f64, jaccard: f64, proximity: f64, diversity: f64) f64 {
+fn referenceFuseScores(base: f64, overlap: f64, jaccard: f64) f64 {
     const raw_base = std.math.clamp(base, 0.0, 100.0);
     const scaled_base = raw_base * 0.010009765625;
-    const combined = scaled_base * 0.25 +
-        std.math.clamp(overlap, 0.0, 1.0) * 0.1875 +
-        std.math.clamp(jaccard, 0.0, 1.0) * 0.1875 +
-        std.math.clamp(proximity, 0.0, 1.0) * 0.1875 +
-        std.math.clamp(diversity, 0.0, 1.0) * 0.1875;
+    const combined = scaled_base * 0.4 +
+        std.math.clamp(overlap, 0.0, 1.0) * 0.3 +
+        std.math.clamp(jaccard, 0.0, 1.0) * 0.3;
     return std.math.clamp(combined, 0.0, 1.0);
 }
 
@@ -172,10 +170,8 @@ pub fn main() !u8 {
         const base = random.float(f64) * 100.0;
         const overlap = random.float(f64);
         const jaccard = random.float(f64);
-        const proximity = random.float(f64);
-        const diversity = random.float(f64);
-        const hardware_score = jaide_rtl_fuse_scores(base, overlap, jaccard, proximity, diversity);
-        const reference_score = referenceFuseScores(base, overlap, jaccard, proximity, diversity);
+        const hardware_score = jaide_rtl_fuse_scores(base, overlap, jaccard);
+        const reference_score = referenceFuseScores(base, overlap, jaccard);
         if (@abs(hardware_score - reference_score) > 1.0e-3) {
             fuse_matches = false;
         }

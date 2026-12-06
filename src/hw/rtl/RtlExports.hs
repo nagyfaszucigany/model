@@ -19,7 +19,7 @@ import qualified SSISearch as SSI
 foreign export ccall jaide_rtl_abi_version :: CUInt
 
 jaide_rtl_abi_version :: CUInt
-jaide_rtl_abi_version = 1
+jaide_rtl_abi_version = 2
 
 foreign export ccall jaide_rtl_mix_hash :: CULLong -> CULLong -> CULLong
 
@@ -70,18 +70,16 @@ jaide_rtl_hash_tokens tokenPtr tokenCount = do
     P.return (P.fromIntegral (toInteger folded))
 
 foreign export ccall jaide_rtl_fuse_scores
-    :: CDouble -> CDouble -> CDouble -> CDouble -> CDouble -> CDouble
+    :: CDouble -> CDouble -> CDouble -> CDouble
 
-jaide_rtl_fuse_scores :: CDouble -> CDouble -> CDouble -> CDouble -> CDouble -> CDouble
-jaide_rtl_fuse_scores base overlap jaccard proximity diversity =
+jaide_rtl_fuse_scores :: CDouble -> CDouble -> CDouble -> CDouble
+jaide_rtl_fuse_scores base overlap jaccard =
     let toFix :: CDouble -> RC.ScoreFix
         toFix (CDouble d) = RC.ScoreFix (realToFrac d)
         RC.ScoreFix fused = RC.fuseScores
             (toFix base)
             (toFix overlap)
             (toFix jaccard)
-            (toFix proximity)
-            (toFix diversity)
     in CDouble (realToFrac fused)
 
 foreign export ccall jaide_rtl_arbiter_first_grant :: CUInt -> CInt

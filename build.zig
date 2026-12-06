@@ -72,9 +72,13 @@ pub fn build(b: *std.Build) void {
     kernels_gpu_step.setCwd(b.path(accel_dir));
     kernels_gpu_step.step.dependOn(&futhark_sync_step.step);
 
-    const futhark_check_step = b.addSystemCommand(&.{ "futhark", "check", "main.fut", "futhark_kernels.fut" });
-    futhark_check_step.setCwd(b.path(accel_dir));
-    futhark_check_step.step.dependOn(&futhark_sync_step.step);
+    const futhark_check_main_step = b.addSystemCommand(&.{ "futhark", "check", "main.fut" });
+    futhark_check_main_step.setCwd(b.path(accel_dir));
+    futhark_check_main_step.step.dependOn(&futhark_sync_step.step);
+
+    const futhark_check_kernels_step = b.addSystemCommand(&.{ "futhark", "check", "futhark_kernels.fut" });
+    futhark_check_kernels_step.setCwd(b.path(accel_dir));
+    futhark_check_kernels_step.step.dependOn(&futhark_sync_step.step);
 
     const regenerate_futhark_step = b.step("regen-futhark", "Regenerate every Futhark C source from the .fut definitions");
     regenerate_futhark_step.dependOn(&main_cpu_step.step);
@@ -83,7 +87,8 @@ pub fn build(b: *std.Build) void {
     regenerate_futhark_step.dependOn(&kernels_gpu_step.step);
 
     const futhark_lint_step = b.step("futhark-check", "Type check every Futhark source");
-    futhark_lint_step.dependOn(&futhark_check_step.step);
+    futhark_lint_step.dependOn(&futhark_check_main_step.step);
+    futhark_lint_step.dependOn(&futhark_check_kernels_step.step);
 
     const cpu_cflags = [_][]const u8{ "-O2", "-std=c11" };
     const gpu_cflags = [_][]const u8{ "-O2", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
