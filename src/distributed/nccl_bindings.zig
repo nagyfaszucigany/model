@@ -1,88 +1,181 @@
-const std = @import("std");
+pub const c = @cImport({
+    @cInclude("cuda_runtime_api.h");
+    @cInclude("nccl.h");
+});
 
-pub const ncclResult_t = enum(c_int) {
-    ncclSuccess = 0,
-    ncclUnhandledCudaError = 1,
-    ncclSystemError = 2,
-    ncclInternalError = 3,
-    ncclInvalidArgument = 4,
-    ncclInvalidUsage = 5,
-    ncclRemoteError = 6,
-    ncclInProgress = 7,
-    ncclNumResults = 8,
+pub const ncclResult_t = enum(c.ncclResult_t) {
+    ncclSuccess = c.ncclSuccess,
+    ncclUnhandledCudaError = c.ncclUnhandledCudaError,
+    ncclSystemError = c.ncclSystemError,
+    ncclInternalError = c.ncclInternalError,
+    ncclInvalidArgument = c.ncclInvalidArgument,
+    ncclInvalidUsage = c.ncclInvalidUsage,
+    ncclRemoteError = c.ncclRemoteError,
+    ncclInProgress = c.ncclInProgress,
+    ncclNumResults = c.ncclNumResults,
+    _,
 };
 
-pub const ncclDataType_t = enum(c_int) {
-    ncclInt8 = 0,
-    ncclUint8 = 1,
-    ncclInt32 = 2,
-    ncclUint32 = 3,
-    ncclInt64 = 4,
-    ncclUint64 = 5,
-    ncclFloat16 = 6,
-    ncclFloat32 = 7,
-    ncclFloat64 = 8,
-    ncclBfloat16 = 9,
-    ncclNumTypes = 10,
+pub const ncclDataType_t = if (@hasDecl(c, "ncclFloat8e4m3") and @hasDecl(c, "ncclFloat8e5m2"))
+    enum(c.ncclDataType_t) {
+        ncclInt8 = c.ncclInt8,
+        ncclUint8 = c.ncclUint8,
+        ncclInt32 = c.ncclInt32,
+        ncclUint32 = c.ncclUint32,
+        ncclInt64 = c.ncclInt64,
+        ncclUint64 = c.ncclUint64,
+        ncclFloat16 = c.ncclFloat16,
+        ncclFloat32 = c.ncclFloat32,
+        ncclFloat64 = c.ncclFloat64,
+        ncclBfloat16 = c.ncclBfloat16,
+        ncclFloat8e4m3 = c.ncclFloat8e4m3,
+        ncclFloat8e5m2 = c.ncclFloat8e5m2,
+        ncclNumTypes = c.ncclNumTypes,
+        _,
+    }
+else
+    enum(c.ncclDataType_t) {
+        ncclInt8 = c.ncclInt8,
+        ncclUint8 = c.ncclUint8,
+        ncclInt32 = c.ncclInt32,
+        ncclUint32 = c.ncclUint32,
+        ncclInt64 = c.ncclInt64,
+        ncclUint64 = c.ncclUint64,
+        ncclFloat16 = c.ncclFloat16,
+        ncclFloat32 = c.ncclFloat32,
+        ncclFloat64 = c.ncclFloat64,
+        ncclBfloat16 = c.ncclBfloat16,
+        ncclNumTypes = c.ncclNumTypes,
+        _,
+    };
+
+pub const ncclChar: ncclDataType_t = @enumFromInt(c.ncclChar);
+pub const ncclInt: ncclDataType_t = @enumFromInt(c.ncclInt);
+pub const ncclHalf: ncclDataType_t = @enumFromInt(c.ncclHalf);
+pub const ncclFloat: ncclDataType_t = @enumFromInt(c.ncclFloat);
+pub const ncclDouble: ncclDataType_t = @enumFromInt(c.ncclDouble);
+
+pub const ncclRedOp_t = enum(c.ncclRedOp_t) {
+    ncclSum = c.ncclSum,
+    ncclProd = c.ncclProd,
+    ncclMax = c.ncclMax,
+    ncclMin = c.ncclMin,
+    ncclAvg = c.ncclAvg,
+    ncclNumOps = c.ncclNumOps,
+    ncclMaxRedOp = c.ncclMaxRedOp,
+    _,
 };
 
-pub const ncclChar = ncclDataType_t.ncclInt8;
-pub const ncclInt = ncclDataType_t.ncclInt32;
-pub const ncclHalf = ncclDataType_t.ncclFloat16;
-pub const ncclFloat = ncclDataType_t.ncclFloat32;
-pub const ncclDouble = ncclDataType_t.ncclFloat64;
+pub const ncclComm = c.struct_ncclComm;
+pub const ncclComm_t = c.ncclComm_t;
+pub const ncclUniqueId = c.ncclUniqueId;
+pub const NCCL_UNIQUE_ID_BYTES: usize = c.NCCL_UNIQUE_ID_BYTES;
+pub const cudaStream_t = c.cudaStream_t;
 
-pub const ncclRedOp_t = enum(c_int) {
-    ncclSum = 0,
-    ncclProd = 1,
-    ncclMax = 2,
-    ncclMin = 3,
-    ncclAvg = 4,
-    ncclNumOps = 5,
+pub const CudaError = enum(c.cudaError_t) {
+    cudaSuccess = c.cudaSuccess,
+    cudaErrorInvalidValue = c.cudaErrorInvalidValue,
+    cudaErrorMemoryAllocation = c.cudaErrorMemoryAllocation,
+    _,
 };
 
-pub const ncclComm = opaque {};
-pub const ncclUniqueId = extern struct {
-    internal: [128]u8,
+pub const cudaError_t = CudaError;
+
+pub const cudaMemcpyKind = enum(c.enum_cudaMemcpyKind) {
+    cudaMemcpyHostToHost = c.cudaMemcpyHostToHost,
+    cudaMemcpyHostToDevice = c.cudaMemcpyHostToDevice,
+    cudaMemcpyDeviceToHost = c.cudaMemcpyDeviceToHost,
+    cudaMemcpyDeviceToDevice = c.cudaMemcpyDeviceToDevice,
+    cudaMemcpyDefault = c.cudaMemcpyDefault,
+    _,
 };
 
-pub extern fn ncclGetUniqueId(uniqueId: *ncclUniqueId) ncclResult_t;
-pub extern fn ncclCommInitRank(comm: **ncclComm, nranks: c_int, commId: ncclUniqueId, rank: c_int) ncclResult_t;
-pub extern fn ncclCommDestroy(comm: *ncclComm) ncclResult_t;
-pub extern fn ncclCommFinalize(comm: *ncclComm) ncclResult_t;
+pub fn ncclGetUniqueId(unique_id: *ncclUniqueId) ncclResult_t {
+    return @enumFromInt(c.ncclGetUniqueId(unique_id));
+}
 
-pub extern fn ncclAllReduce(
+pub fn ncclCommInitRank(
+    comm: *ncclComm_t,
+    nranks: c_int,
+    comm_id: ncclUniqueId,
+    rank: c_int,
+) ncclResult_t {
+    return @enumFromInt(c.ncclCommInitRank(comm, nranks, comm_id, rank));
+}
+
+pub fn ncclCommDestroy(comm: ncclComm_t) ncclResult_t {
+    return @enumFromInt(c.ncclCommDestroy(comm));
+}
+
+pub fn ncclCommFinalize(comm: ncclComm_t) ncclResult_t {
+    return @enumFromInt(c.ncclCommFinalize(comm));
+}
+
+pub fn ncclAllReduce(
     sendbuff: ?*const anyopaque,
     recvbuff: ?*anyopaque,
     count: usize,
     datatype: ncclDataType_t,
     op: ncclRedOp_t,
-    comm: *ncclComm,
-    stream: ?*anyopaque,
-) ncclResult_t;
+    comm: ncclComm_t,
+    stream: cudaStream_t,
+) ncclResult_t {
+    return @enumFromInt(c.ncclAllReduce(
+        sendbuff,
+        recvbuff,
+        count,
+        @intFromEnum(datatype),
+        @intFromEnum(op),
+        comm,
+        stream,
+    ));
+}
 
-pub extern fn ncclGetErrorString(result: ncclResult_t) [*:0]const u8;
+pub fn ncclGetErrorString(result: ncclResult_t) [*:0]const u8 {
+    return @ptrCast(c.ncclGetErrorString(@intFromEnum(result)));
+}
 
-pub const CudaError = enum(c_int) {
-    cudaSuccess = 0,
-    cudaErrorInvalidValue = 1,
-    cudaErrorMemoryAllocation = 2,
-    _,
-};
+pub fn cudaGetDeviceCount(count: *c_int) CudaError {
+    return @enumFromInt(c.cudaGetDeviceCount(count));
+}
 
-pub extern fn cudaGetDeviceCount(count: *c_int) CudaError;
-pub extern fn cudaSetDevice(device: c_int) CudaError;
-pub extern fn cudaMalloc(devPtr: *?*anyopaque, size: usize) CudaError;
-pub extern fn cudaFree(devPtr: ?*anyopaque) CudaError;
-pub extern fn cudaMemcpy(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_int) CudaError;
-pub extern fn cudaStreamCreate(pStream: **anyopaque) CudaError;
-pub extern fn cudaStreamDestroy(stream: *anyopaque) CudaError;
-pub extern fn cudaStreamSynchronize(stream: *anyopaque) CudaError;
-pub extern fn cudaGetErrorString(err: CudaError) [*:0]const u8;
-pub extern fn cudaGetLastError() CudaError;
+pub fn cudaSetDevice(device: c_int) CudaError {
+    return @enumFromInt(c.cudaSetDevice(device));
+}
 
-pub const cudaMemcpyKind = struct {
-    pub const cudaMemcpyHostToDevice: c_int = 1;
-    pub const cudaMemcpyDeviceToHost: c_int = 2;
-    pub const cudaMemcpyDeviceToDevice: c_int = 3;
-};
+pub fn cudaMalloc(dev_ptr: *?*anyopaque, size: usize) CudaError {
+    return @enumFromInt(c.cudaMalloc(dev_ptr, size));
+}
+
+pub fn cudaFree(dev_ptr: ?*anyopaque) CudaError {
+    return @enumFromInt(c.cudaFree(dev_ptr));
+}
+
+pub fn cudaMemcpy(
+    dst: ?*anyopaque,
+    src: ?*const anyopaque,
+    count: usize,
+    kind: cudaMemcpyKind,
+) CudaError {
+    return @enumFromInt(c.cudaMemcpy(dst, src, count, @intFromEnum(kind)));
+}
+
+pub fn cudaStreamCreate(stream: *cudaStream_t) CudaError {
+    return @enumFromInt(c.cudaStreamCreate(stream));
+}
+
+pub fn cudaStreamDestroy(stream: cudaStream_t) CudaError {
+    return @enumFromInt(c.cudaStreamDestroy(stream));
+}
+
+pub fn cudaStreamSynchronize(stream: cudaStream_t) CudaError {
+    return @enumFromInt(c.cudaStreamSynchronize(stream));
+}
+
+pub fn cudaGetErrorString(err: CudaError) [*:0]const u8 {
+    return @ptrCast(c.cudaGetErrorString(@intFromEnum(err)));
+}
+
+pub fn cudaGetLastError() CudaError {
+    return @enumFromInt(c.cudaGetLastError());
+}
