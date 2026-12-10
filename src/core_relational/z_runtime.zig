@@ -17,6 +17,645 @@ const LogicGate = quantum.LogicGate;
 const QuantumState = quantum.QuantumState;
 const MeasurementResult = quantum.MeasurementResult;
 
+fn lessString(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn freeStrings(list: *ArrayList([]const u8), allocator: Allocator) void {
+    for (list.items) |value| {
+        allocator.free(value);
+    }
+    list.deinit();
+    list.* = ArrayList([]const u8).init(allocator);
+}
+
+fn appendString(
+    list: *ArrayList([]const u8),
+    allocator: Allocator,
+    value: []const u8,
+) !void {
+    const owned = try allocator.dupe(u8, value);
+    errdefer allocator.free(owned);
+    try list.append(owned);
+}
+
+fn replaceString(
+    allocator: Allocator,
+    destination: *?[]const u8,
+    value: []const u8,
+) !void {
+    const replacement = try allocator.dupe(u8, value);
+    if (destination.*) |previous| {
+        allocator.free(previous);
+    }
+    destination.* = replacement;
+}
+
+fn validateState(state: QuantumState) !void {
+    for (state.amplitudes) |amplitude| {
+        if (!std.math.isFinite(amplitude.re) or
+            !std.math.isFinite(amplitude.im))
+        {
+            return error.InvalidQuantumState;
+        }
+    }
+
+    if (!std.math.isFinite(state.phase) or
+        !std.math.isFinite(state.entanglement_degree))
+    {
+        return error.InvalidQuantumState;
+    }
+
+    if (state.entanglement_degree < 0.0 or
+        state.entanglement_degree > 1.0)
+    {
+        return error.InvalidQuantumState;
+    }
+
+    const probability = state.prob0() + state.prob1();
+
+    if (!std.math.isFinite(probability) or
+        probability <= 0.0 or
+        @abs(probability - 1.0) > 1e-9)
+    {
+        return error.InvalidQuantumState;
+    }
+}
+
+fn normalizeState(state: *QuantumState) !void {
+    const probability = state.prob0() + state.prob1();
+
+    if (!std.math.isFinite(probability) or probability <= 0.0) {
+        return error.InvalidQuantumState;
+    }
+
+    state.normalize();
+    try validateState(state.*);
+}
+
+fn parseBoolean(value: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(value, "true") or
+        std.mem.eql(u8, value, "1"))
+    {
+        return true;
+    }
+
+    if (std.ascii.eqlIgnoreCase(value, "false") or
+        std.mem.eql(u8, value, "0"))
+    {
+        return false;
+    }
+
+    return null;
+}
+
+fn encodeState(value: []const u8) QuantumState {
+    if (parseBoolean(value)) |boolean| {
+        return QuantumState.initBasis(boolean, 0.0, 0.0);
+    }
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
+
+    const a = std.mem.readInt(u64, digest[0..8], .little);
+    const b = std.mem.readInt(u64, digest[8..16], .little);
+
+    const scale: f64 = 9007199254740992.0;
+
+    const probability = @as(f64, @floatFromInt(a >> 11)) / scale;
+    const phase = 2.0 * std.math.pi *
+        @as(f64, @floatFromInt(b >> 11)) / scale;
+
+    const alpha = @sqrt(1.0 - probability);
+    const beta = @sqrt(probability);
+
+    return QuantumState.init(
+        alpha,
+        0.0,
+        beta * @cos(phase),
+        beta * @sin(phase),
+        phase,
+        0.0,
+    );
+}
+
+fn stateToQubit(state: QuantumState) Qubit {
+    return Qubit.init(state.amplitudes[0], state.amplitudes[1]);
+}
+
+fn qubitToState(qubit: Qubit, phase: f64) QuantumState {
+    return QuantumState.init(
+        qubit.a.re,
+        qubit.a.im,
+        qubit.b.re,
+        qubit.b.im,
+        phase,
+        0.0,
+    );
+}
+
+fn serializeState(allocator: Allocator, state: QuantumState) ![]const u8 {
+    try validateState(state);
+
+    if (state.prob1() <= 1e-15) {
+        return allocator.dupe(u8, "false");
+    }
+
+    if (state.prob0() <= 1e-15) {
+        return allocator.dupe(u8, "true");
+    }
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"alpha\":[{e},{e}],\"beta\":[{e},{e}],\"phase\":{e},\"entanglement\":{e}}}",
+        .{
+            state.amplitudes[0].re,
+            state.amplitudes[0].im,
+            state.amplitudes[1].re,
+            state.amplitudes[1].im,
+            state.phase,
+            state.entanglement_degree,
+        },
+    );
+}
+
+fn serializeMeasurement(
+    allocator: Allocator,
+    result: MeasurementResult,
+) ![]const u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"result\":{d},\"probability_zero\":{e},\"probability_one\":{e},\"collapsed_state\":{{\"alpha\":[{e},{e}],\"beta\":[{e},{e}],\"phase\":{e},\"entanglement\":{e}}}}}",
+        .{
+            result.result,
+            result.probability_zero,
+            result.probability_one,
+            result.collapsed_state.amplitudes[0].re,
+            result.collapsed_state.amplitudes[0].im,
+            result.collapsed_state.amplitudes[1].re,
+            result.collapsed_state.amplitudes[1].im,
+            result.collapsed_state.phase,
+            result.collapsed_state.entanglement_degree,
+        },
+    );
+}
+
+fn createGraph(allocator: Allocator) !*SelfSimilarRelationalGraph {
+    const graph = try allocator.create(SelfSimilarRelationalGraph);
+    errdefer allocator.destroy(graph);
+
+    graph.* = try SelfSimilarRelationalGraph.init(allocator);
+
+    return graph;
+}
+
+fn destroyGraph(
+    allocator: Allocator,
+    graph: *SelfSimilarRelationalGraph,
+) void {
+    graph.deinit();
+    allocator.destroy(graph);
+}
+
+fn createLogic(allocator: Allocator) !*RelationalQuantumLogic {
+    const logic = try allocator.create(RelationalQuantumLogic);
+    logic.* = RelationalQuantumLogic.init(allocator);
+    return logic;
+}
+
+fn destroyLogic(
+    allocator: Allocator,
+    logic: *RelationalQuantumLogic,
+) void {
+    logic.deinit();
+    allocator.destroy(logic);
+}
+
+fn insertNodeOwned(
+    graph: *SelfSimilarRelationalGraph,
+    node: Node,
+) !void {
+    if (graph.nodes.contains(node.id) or
+        graph.quantum_register.contains(node.id))
+    {
+        return error.DuplicateNode;
+    }
+
+    const allocator = graph.allocator;
+
+    const node_key = try allocator.dupe(u8, node.id);
+    errdefer allocator.free(node_key);
+
+    const quantum_key = try allocator.dupe(u8, node.id);
+    errdefer allocator.free(quantum_key);
+
+    try graph.nodes.ensureUnusedCapacity(1);
+    try graph.quantum_register.ensureUnusedCapacity(1);
+
+    graph.nodes.putAssumeCapacity(node_key, node);
+    graph.quantum_register.putAssumeCapacity(quantum_key, node.qubit);
+
+    graph.topology_hash_dirty = true;
+}
+
+fn importNode(
+    graph: *SelfSimilarRelationalGraph,
+    source: *const Node,
+) !void {
+    if (graph.nodes.getPtr(source.id)) |existing| {
+        if (!std.mem.eql(u8, existing.data, source.data)) {
+            return error.NodeIdentityCollision;
+        }
+        return;
+    }
+
+    var node = try source.clone(graph.allocator);
+    errdefer node.deinit();
+
+    try insertNodeOwned(graph, node);
+}
+
+fn insertEdgeOwned(
+    graph: *SelfSimilarRelationalGraph,
+    edge: Edge,
+) !void {
+    const source = graph.nodes.getPtr(edge.source) orelse
+        return error.SourceNodeNotFound;
+
+    const target = graph.nodes.getPtr(edge.target) orelse
+        return error.TargetNodeNotFound;
+
+    const key = nsir.EdgeKey{
+        .source = source.id,
+        .target = target.id,
+    };
+
+    if (graph.edges.getPtr(key)) |list| {
+        try list.append(edge);
+    } else {
+        var list = ArrayList(Edge).init(graph.allocator);
+        errdefer list.deinit();
+
+        try list.append(edge);
+        try graph.edges.put(key, list);
+    }
+
+    graph.topology_hash_dirty = true;
+}
+
+fn insertRelation(
+    graph: *SelfSimilarRelationalGraph,
+    source: []const u8,
+    target: []const u8,
+    quality: EdgeQuality,
+    weight: f64,
+    correlation: Complex(f64),
+    dimension: f64,
+) !void {
+    if (!std.math.isFinite(weight) or
+        !std.math.isFinite(correlation.re) or
+        !std.math.isFinite(correlation.im) or
+        !std.math.isFinite(dimension) or
+        dimension < 0.0)
+    {
+        return error.InvalidEdge;
+    }
+
+    if (graph.getEdgesConst(source, target)) |edges| {
+        for (edges) |edge| {
+            if (edge.quality == quality) {
+                return;
+            }
+        }
+    }
+
+    var edge = try Edge.init(
+        graph.allocator,
+        source,
+        target,
+        quality,
+        weight,
+        correlation,
+        dimension,
+    );
+    errdefer edge.deinit();
+
+    try insertEdgeOwned(graph, edge);
+}
+
+fn mergeGraph(
+    destination: *SelfSimilarRelationalGraph,
+    source: *const SelfSimilarRelationalGraph,
+) !void {
+    if (destination == source) return;
+
+    var node_iterator = source.nodes.iterator();
+
+    while (node_iterator.next()) |entry| {
+        try importNode(destination, entry.value_ptr);
+    }
+
+    var edge_iterator = source.edges.iterator();
+
+    while (edge_iterator.next()) |entry| {
+        for (entry.value_ptr.items) |*source_edge| {
+            var edge = try source_edge.clone(destination.allocator);
+            errdefer edge.deinit();
+
+            try insertEdgeOwned(destination, edge);
+        }
+    }
+
+    var entanglement_iterator = source.entanglements.iterator();
+
+    while (entanglement_iterator.next()) |entry| {
+        const a = destination.nodes.getPtr(entry.key_ptr.a) orelse
+            return error.InvalidGraph;
+
+        const b = destination.nodes.getPtr(entry.key_ptr.b) orelse
+            return error.InvalidGraph;
+
+        const key = nsir.PairKey{
+            .a = a.id,
+            .b = b.id,
+        };
+
+        try destination.entanglements.put(key, entry.value_ptr.*);
+    }
+
+    destination.topology_hash_dirty = true;
+}
+
+fn cloneGraph(
+    allocator: Allocator,
+    source: *const SelfSimilarRelationalGraph,
+) !*SelfSimilarRelationalGraph {
+    const graph = try createGraph(allocator);
+    errdefer destroyGraph(allocator, graph);
+
+    try mergeGraph(graph, source);
+
+    return graph;
+}
+
+fn cloneLogic(
+    allocator: Allocator,
+    source: *const RelationalQuantumLogic,
+) !*RelationalQuantumLogic {
+    const logic = try createLogic(allocator);
+    errdefer destroyLogic(allocator, logic);
+
+    logic.coherence_threshold = source.coherence_threshold;
+    logic.max_entanglement_depth = source.max_entanglement_depth;
+    logic.max_states = source.max_states;
+
+    try logic.states.appendSlice(source.states.items);
+
+    for (source.gate_history.items) |entry| {
+        var indices = ArrayList(usize).init(allocator);
+        errdefer indices.deinit();
+
+        try indices.appendSlice(entry.indices.items);
+
+        var params: ?ArrayList(f64) = null;
+
+        errdefer {
+            if (params) |*values| {
+                values.deinit();
+            }
+        }
+
+        if (entry.params) |values| {
+            params = ArrayList(f64).init(allocator);
+            try params.?.appendSlice(values.items);
+        }
+
+        try logic.gate_history.append(.{
+            .gate = entry.gate,
+            .indices = indices,
+            .params = params,
+            .timestamp = entry.timestamp,
+        });
+    }
+
+    return logic;
+}
+
+fn validateGate(
+    logic: *const RelationalQuantumLogic,
+    gate: LogicGate,
+    indices: []const usize,
+    params: ?[]const f64,
+) !void {
+    if (indices.len != gate.requiredQubits()) {
+        return error.InvalidGateArity;
+    }
+
+    for (indices, 0..) |index, position| {
+        if (index >= logic.states.items.len) {
+            return error.InvalidQubitIndex;
+        }
+
+        for (indices[0..position]) |previous| {
+            if (previous == index) {
+                return error.DuplicateQubitIndex;
+            }
+        }
+
+        try validateState(logic.states.items[index]);
+    }
+
+    if (params) |values| {
+        for (values) |value| {
+            if (!std.math.isFinite(value)) {
+                return error.InvalidGateParameter;
+            }
+        }
+
+        switch (gate) {
+            .PHASE => {
+                if (values.len != 1) {
+                    return error.InvalidGateParameterCount;
+                }
+            },
+            .FRACTAL_TRANSFORM => {
+                if (values.len != 1) {
+                    return error.InvalidGateParameterCount;
+                }
+
+                const depth = values[0];
+
+                if (depth < 0.0 or
+                    depth > 100.0 or
+                    @floor(depth) != depth)
+                {
+                    return error.InvalidFractalDepth;
+                }
+            },
+            else => {
+                if (values.len != 0) {
+                    return error.UnexpectedGateParameters;
+                }
+            },
+        }
+    }
+}
+
+fn executeGate(
+    logic: *RelationalQuantumLogic,
+    gate: LogicGate,
+    indices: []const usize,
+    params: ?[]const f64,
+) !void {
+    try validateGate(logic, gate, indices, params);
+
+    var arena = std.heap.ArenaAllocator.init(logic.allocator);
+    defer arena.deinit();
+
+    const scratch = try cloneLogic(arena.allocator(), logic);
+
+    try scratch.applyGate(gate, indices, params);
+
+    for (scratch.states.items) |*state| {
+        try normalizeState(state);
+    }
+
+    const replacement = try cloneLogic(logic.allocator, scratch);
+
+    std.mem.swap(RelationalQuantumLogic, logic, replacement);
+
+    destroyLogic(logic.allocator, replacement);
+}
+
+fn appendQuantumState(
+    logic: *RelationalQuantumLogic,
+    state: QuantumState,
+) !usize {
+    try validateState(state);
+
+    if (logic.states.items.len >= logic.max_states) {
+        return error.TooManyStates;
+    }
+
+    try logic.states.append(state);
+
+    return logic.states.items.len - 1;
+}
+
+fn synchronizeNode(
+    graph: *SelfSimilarRelationalGraph,
+    node_id: []const u8,
+    state: QuantumState,
+) !void {
+    try validateState(state);
+
+    const node = graph.nodes.getPtr(node_id) orelse
+        return error.NodeNotFound;
+
+    const registered = graph.quantum_register.getPtr(node_id) orelse
+        return error.MissingQuantumRegisterEntry;
+
+    const qubit = stateToQubit(state);
+
+    node.qubit = qubit;
+    node.phase = state.phase;
+    registered.* = qubit;
+
+    graph.topology_hash_dirty = true;
+}
+
+fn stateCorrelation(a: QuantumState, b: QuantumState) Complex(f64) {
+    return a.amplitudes[0].mul(b.amplitudes[0].conjugate()).add(
+        a.amplitudes[1].mul(b.amplitudes[1].conjugate()),
+    );
+}
+
+fn correlationWeight(correlation: Complex(f64)) f64 {
+    return std.math.clamp(
+        correlation.re * correlation.re +
+            correlation.im * correlation.im,
+        0.0,
+        1.0,
+    );
+}
+
+fn allocateNodeId(
+    allocator: Allocator,
+    name: []const u8,
+    value: []const u8,
+    sequence: u64,
+    identity: u128,
+) ![]const u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+
+    var buffer: [16]u8 = undefined;
+
+    std.mem.writeInt(u128, &buffer, identity, .little);
+    hash.update(&buffer);
+
+    std.mem.writeInt(u128, &buffer, @intCast(name.len), .little);
+    hash.update(&buffer);
+    hash.update(name);
+
+    std.mem.writeInt(u128, &buffer, sequence, .little);
+    hash.update(&buffer);
+
+    std.mem.writeInt(u128, &buffer, @intCast(value.len), .little);
+    hash.update(&buffer);
+    hash.update(value);
+
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}",
+        .{std.fmt.fmtSliceHexLower(&digest)},
+    );
+}
+
+fn randomIdentity() u128 {
+    return std.crypto.random.int(u128);
+}
+
+fn formatGate(
+    allocator: Allocator,
+    gate: LogicGate,
+    indices: []const usize,
+    params: ?[]const f64,
+) ![]const u8 {
+    var output = ArrayList(u8).init(allocator);
+    errdefer output.deinit();
+
+    const writer = output.writer();
+
+    try writer.print("{{\"gate\":\"{s}\",\"indices\":[", .{gate.toString()});
+
+    for (indices, 0..) |index, position| {
+        if (position != 0) try writer.writeByte(',');
+        try writer.print("{d}", .{index});
+    }
+
+    try writer.writeAll("],\"params\":");
+
+    if (params) |values| {
+        try writer.writeByte('[');
+
+        for (values, 0..) |value, position| {
+            if (position != 0) try writer.writeByte(',');
+            try writer.print("{e}", .{value});
+        }
+
+        try writer.writeByte(']');
+    } else {
+        try writer.writeAll("null");
+    }
+
+    try writer.writeByte('}');
+
+    return output.toOwnedSlice();
+}
+
 pub const HistoryEntryType = enum(u8) {
     assign = 0,
     transform = 1,
@@ -25,13 +664,7 @@ pub const HistoryEntryType = enum(u8) {
     entangle = 4,
 
     pub fn toString(self: HistoryEntryType) []const u8 {
-        return switch (self) {
-            .assign => "assign",
-            .transform => "transform",
-            .relate => "relate",
-            .measure => "measure",
-            .entangle => "entangle",
-        };
+        return @tagName(self);
     }
 };
 
@@ -40,29 +673,43 @@ pub const HistoryEntry = struct {
     value: []const u8,
     timestamp: i128,
     allocator: Allocator,
+    active: bool = true,
 
     const Self = @This();
 
-    pub fn init(allocator: Allocator, entry_type: HistoryEntryType, value: []const u8) !Self {
-        return Self{
+    pub fn init(
+        allocator: Allocator,
+        entry_type: HistoryEntryType,
+        value: []const u8,
+    ) !Self {
+        return .{
             .entry_type = entry_type,
             .value = try allocator.dupe(u8, value),
-            .timestamp = @truncate(std.time.nanoTimestamp()),
+            .timestamp = std.time.nanoTimestamp(),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *Self) void {
+        if (!self.active) return;
+
         self.allocator.free(self.value);
+        self.value = "";
+        self.active = false;
     }
 
     pub fn clone(self: *const Self, allocator: Allocator) !Self {
-        return Self{
-            .entry_type = self.entry_type,
-            .value = try allocator.dupe(u8, self.value),
-            .timestamp = self.timestamp,
-            .allocator = allocator,
-        };
+        if (!self.active) return error.DestroyedHistoryEntry;
+
+        var result = try Self.init(
+            allocator,
+            self.entry_type,
+            self.value,
+        );
+
+        result.timestamp = self.timestamp;
+
+        return result;
     }
 };
 
@@ -76,19 +723,12 @@ pub const ExecutionAction = enum(u8) {
     measure = 6,
     quantum_circuit = 7,
     relational_expression = 8,
+    global_gate = 9,
+    global_initialize = 10,
+    global_measure = 11,
 
     pub fn toString(self: ExecutionAction) []const u8 {
-        return switch (self) {
-            .create_variable => "create_variable",
-            .delete_variable => "delete_variable",
-            .relational_operation => "relational_operation",
-            .entangle_variables => "entangle_variables",
-            .propagate_information => "propagate_information",
-            .fractal_transform => "fractal_transform",
-            .measure => "measure",
-            .quantum_circuit => "quantum_circuit",
-            .relational_expression => "relational_expression",
-        };
+        return @tagName(self);
     }
 };
 
@@ -100,13 +740,19 @@ pub const ExecutionHistoryEntry = struct {
     result_value: ?[]const u8,
     result_int: ?i32,
     result_float: ?f64,
+    measurement: ?MeasurementResult,
     timestamp: i128,
     allocator: Allocator,
+    active: bool = true,
 
     const Self = @This();
 
-    pub fn init(allocator: Allocator, action: ExecutionAction, primary_target: []const u8) !Self {
-        return Self{
+    pub fn init(
+        allocator: Allocator,
+        action: ExecutionAction,
+        primary_target: []const u8,
+    ) !Self {
+        return .{
             .action = action,
             .primary_target = try allocator.dupe(u8, primary_target),
             .secondary_targets = ArrayList([]const u8).init(allocator),
@@ -114,91 +760,116 @@ pub const ExecutionHistoryEntry = struct {
             .result_value = null,
             .result_int = null,
             .result_float = null,
-            .timestamp = @truncate(std.time.nanoTimestamp()),
+            .measurement = null,
+            .timestamp = std.time.nanoTimestamp(),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *Self) void {
+        if (!self.active) return;
+
         self.allocator.free(self.primary_target);
-        for (self.secondary_targets.items) |target| {
-            self.allocator.free(target);
+        freeStrings(&self.secondary_targets, self.allocator);
+
+        if (self.operation_type) |value| {
+            self.allocator.free(value);
         }
-        self.secondary_targets.deinit();
-        if (self.operation_type) |op| {
-            self.allocator.free(op);
+
+        if (self.result_value) |value| {
+            self.allocator.free(value);
         }
-        if (self.result_value) |rv| {
-            self.allocator.free(rv);
-        }
+
+        self.primary_target = "";
+        self.operation_type = null;
+        self.result_value = null;
+        self.result_int = null;
+        self.result_float = null;
+        self.measurement = null;
+        self.active = false;
     }
 
     pub fn addSecondaryTarget(self: *Self, target: []const u8) !void {
-        const target_copy = try self.allocator.dupe(u8, target);
-        errdefer self.allocator.free(target_copy);
-        try self.secondary_targets.append(target_copy);
+        if (!self.active) return error.DestroyedHistoryEntry;
+
+        try appendString(
+            &self.secondary_targets,
+            self.allocator,
+            target,
+        );
     }
 
-    pub fn setOperationType(self: *Self, op_type: []const u8) !void {
-        if (self.operation_type) |existing| {
-            self.allocator.free(existing);
-        }
-        self.operation_type = try self.allocator.dupe(u8, op_type);
+    pub fn setOperationType(self: *Self, value: []const u8) !void {
+        if (!self.active) return error.DestroyedHistoryEntry;
+
+        try replaceString(
+            self.allocator,
+            &self.operation_type,
+            value,
+        );
     }
 
     pub fn setResultValue(self: *Self, value: []const u8) !void {
-        if (self.result_value) |existing| {
-            self.allocator.free(existing);
-        }
-        self.result_value = try self.allocator.dupe(u8, value);
+        if (!self.active) return error.DestroyedHistoryEntry;
+
+        try replaceString(
+            self.allocator,
+            &self.result_value,
+            value,
+        );
     }
 
     pub fn setResultInt(self: *Self, value: i32) void {
+        std.debug.assert(self.active);
         self.result_int = value;
     }
 
     pub fn setResultFloat(self: *Self, value: f64) void {
+        std.debug.assert(self.active);
         self.result_float = value;
     }
 
-    pub fn clone(self: *const Self, allocator: Allocator) !Self {
-        const primary_target_copy = try allocator.dupe(u8, self.primary_target);
-        errdefer allocator.free(primary_target_copy);
+    pub fn setMeasurement(self: *Self, value: MeasurementResult) !void {
+        if (!self.active) return error.DestroyedHistoryEntry;
 
-        var new_entry = Self{
-            .action = self.action,
-            .primary_target = primary_target_copy,
-            .secondary_targets = ArrayList([]const u8).init(allocator),
-            .operation_type = null,
-            .result_value = null,
-            .result_int = self.result_int,
-            .result_float = self.result_float,
-            .timestamp = self.timestamp,
-            .allocator = allocator,
-        };
-        errdefer {
-            for (new_entry.secondary_targets.items) |t| {
-                allocator.free(t);
-            }
-            new_entry.secondary_targets.deinit();
-        }
+        const encoded = try serializeMeasurement(self.allocator, value);
+        defer self.allocator.free(encoded);
+
+        try self.setResultValue(encoded);
+
+        self.result_int = value.result;
+        self.result_float = value.probability_zero;
+        self.measurement = value;
+    }
+
+    pub fn clone(self: *const Self, allocator: Allocator) !Self {
+        if (!self.active) return error.DestroyedHistoryEntry;
+
+        var result = try Self.init(
+            allocator,
+            self.action,
+            self.primary_target,
+        );
+        errdefer result.deinit();
+
+        result.timestamp = self.timestamp;
+        result.result_int = self.result_int;
+        result.result_float = self.result_float;
+        result.measurement = self.measurement;
 
         for (self.secondary_targets.items) |target| {
-            try new_entry.addSecondaryTarget(target);
+            try result.addSecondaryTarget(target);
         }
 
-        if (self.operation_type) |op| {
-            new_entry.operation_type = try allocator.dupe(u8, op);
-        }
-        errdefer if (new_entry.operation_type) |op2| {
-            allocator.free(op2);
-        };
-
-        if (self.result_value) |rv| {
-            new_entry.result_value = try allocator.dupe(u8, rv);
+        if (self.operation_type) |value| {
+            try result.setOperationType(value);
         }
 
-        return new_entry;
+        if (self.result_value) |value| {
+            try result.setResultValue(value);
+        }
+
+        return result;
     }
 };
 
@@ -208,217 +879,525 @@ pub const ZVariable = struct {
     logic: *RelationalQuantumLogic,
     history: ArrayList(HistoryEntry),
     creation_order: ArrayList([]const u8),
+    state_nodes: ArrayList(?[]const u8),
     allocator: Allocator,
-    owns_graph: bool,
-    owns_logic: bool,
+    identity: u128,
+    sequence: u64,
+    current_state_index: ?usize,
 
     const Self = @This();
 
     pub fn init(allocator: Allocator, name: []const u8) !*Self {
+        if (name.len == 0) return error.InvalidVariableName;
+
         const self = try allocator.create(Self);
         errdefer allocator.destroy(self);
 
-        const graph = try allocator.create(SelfSimilarRelationalGraph);
-        errdefer allocator.destroy(graph);
-        graph.* = try SelfSimilarRelationalGraph.init(allocator);
-        errdefer graph.deinit();
+        const graph = try createGraph(allocator);
+        errdefer destroyGraph(allocator, graph);
 
-        const logic = try allocator.create(RelationalQuantumLogic);
-        errdefer allocator.destroy(logic);
-        logic.* = RelationalQuantumLogic.init(allocator);
-        errdefer logic.deinit();
+        const logic = try createLogic(allocator);
+        errdefer destroyLogic(allocator, logic);
 
         const name_copy = try allocator.dupe(u8, name);
         errdefer allocator.free(name_copy);
 
-        self.* = Self{
+        self.* = .{
             .name = name_copy,
             .graph = graph,
             .logic = logic,
             .history = ArrayList(HistoryEntry).init(allocator),
             .creation_order = ArrayList([]const u8).init(allocator),
+            .state_nodes = ArrayList(?[]const u8).init(allocator),
             .allocator = allocator,
-            .owns_graph = true,
-            .owns_logic = true,
+            .identity = randomIdentity(),
+            .sequence = 0,
+            .current_state_index = null,
         };
 
         return self;
     }
 
-    pub fn initWithValue(allocator: Allocator, name: []const u8, initial_value: []const u8) !*Self {
+    pub fn initWithValue(
+        allocator: Allocator,
+        name: []const u8,
+        value: []const u8,
+    ) !*Self {
         const self = try Self.init(allocator, name);
         errdefer self.deinit();
-        try self.assign(initial_value);
+
+        try self.assign(value);
+
         return self;
     }
 
     pub fn deinit(self: *Self) void {
-        self.allocator.free(self.name);
+        const allocator = self.allocator;
 
-        for (self.history.items) |*entry| {
-            entry.deinit();
-        }
+        self.clearHistory();
         self.history.deinit();
 
-        for (self.creation_order.items) |order_id| {
-            self.allocator.free(order_id);
-        }
-        self.creation_order.deinit();
-
-        if (self.owns_graph) {
-            self.graph.deinit();
-            self.allocator.destroy(self.graph);
+        for (self.state_nodes.items) |node_id| {
+            if (node_id) |id| allocator.free(id);
         }
 
-        if (self.owns_logic) {
-            self.logic.deinit();
-            self.allocator.destroy(self.logic);
+        self.state_nodes.deinit();
+
+        freeStrings(&self.creation_order, allocator);
+
+        destroyGraph(allocator, self.graph);
+        destroyLogic(allocator, self.logic);
+
+        allocator.free(self.name);
+        allocator.destroy(self);
+    }
+
+    pub fn clone(self: *const Self, allocator: Allocator) !*Self {
+        const result = try Self.init(allocator, self.name);
+        errdefer result.deinit();
+
+        const graph = try cloneGraph(allocator, self.graph);
+        destroyGraph(allocator, result.graph);
+        result.graph = graph;
+
+        const logic = try cloneLogic(allocator, self.logic);
+        destroyLogic(allocator, result.logic);
+        result.logic = logic;
+
+        result.identity = self.identity;
+        result.sequence = self.sequence;
+        result.current_state_index = self.current_state_index;
+
+        for (self.creation_order.items) |id| {
+            try appendString(&result.creation_order, allocator, id);
         }
 
-        self.allocator.destroy(self);
+        for (self.state_nodes.items) |node_id| {
+            const copy = if (node_id) |id|
+                try allocator.dupe(u8, id)
+            else
+                null;
+
+            errdefer {
+                if (copy) |id| allocator.free(id);
+            }
+
+            try result.state_nodes.append(copy);
+        }
+
+        for (self.history.items) |*entry| {
+            var copy = try entry.clone(allocator);
+            errdefer copy.deinit();
+
+            try result.history.append(copy);
+        }
+
+        return result;
+    }
+
+    fn commit(self: *Self, replacement: *Self) void {
+        std.mem.swap(Self, self, replacement);
+        replacement.deinit();
+    }
+
+    fn addHistory(
+        self: *Self,
+        entry_type: HistoryEntryType,
+        value: []const u8,
+    ) !void {
+        var entry = try HistoryEntry.init(
+            self.allocator,
+            entry_type,
+            value,
+        );
+        errdefer entry.deinit();
+
+        try self.history.append(entry);
+    }
+
+    fn bindState(
+        self: *Self,
+        index: usize,
+        node_id: []const u8,
+    ) !void {
+        if (index >= self.logic.stateCount()) {
+            return error.InvalidQubitIndex;
+        }
+
+        while (self.state_nodes.items.len <= index) {
+            try self.state_nodes.append(null);
+        }
+
+        const copy = try self.allocator.dupe(u8, node_id);
+
+        if (self.state_nodes.items[index]) |previous| {
+            self.allocator.free(previous);
+        }
+
+        self.state_nodes.items[index] = copy;
+    }
+
+    fn addValueNode(
+        self: *Self,
+        value: []const u8,
+        state: QuantumState,
+        state_index: usize,
+    ) !void {
+        try validateState(state);
+
+        if (self.sequence == std.math.maxInt(u64)) {
+            return error.SequenceOverflow;
+        }
+
+        const id = try allocateNodeId(
+            self.allocator,
+            self.name,
+            value,
+            self.sequence,
+            self.identity,
+        );
+        defer self.allocator.free(id);
+
+        const previous = self.getLatestNodeId();
+
+        var node = try Node.init(
+            self.allocator,
+            id,
+            value,
+            stateToQubit(state),
+            state.phase,
+        );
+
+        {
+            errdefer node.deinit();
+
+            try insertNodeOwned(self.graph, node);
+        }
+
+        if (previous) |previous_id| {
+            const previous_qubit = self.graph.getQuantumState(previous_id) orelse
+                return error.MissingQuantumState;
+
+            const previous_state = qubitToState(previous_qubit, 0.0);
+            const correlation = stateCorrelation(state, previous_state);
+
+            try insertRelation(
+                self.graph,
+                id,
+                previous_id,
+                .coherent,
+                correlationWeight(correlation),
+                correlation,
+                0.0,
+            );
+        }
+
+        try appendString(&self.creation_order, self.allocator, id);
+        try self.bindState(state_index, id);
+
+        self.current_state_index = state_index;
+        self.sequence += 1;
+    }
+
+    fn assignInternal(self: *Self, value: []const u8) !void {
+        const state = encodeState(value);
+        const index = try appendQuantumState(self.logic, state);
+
+        try self.addValueNode(value, state, index);
+        try self.addHistory(.assign, value);
     }
 
     pub fn assign(self: *Self, value: []const u8) !void {
-        const node_id = try self.graph.encodeInformation(value);
+        const replacement = try self.clone(self.allocator);
+        errdefer replacement.deinit();
 
-        const node_id_copy = try self.allocator.dupe(u8, node_id);
-        errdefer self.allocator.free(node_id_copy);
-        try self.creation_order.append(node_id_copy);
+        try replacement.assignInternal(value);
 
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(value);
-        const hash_val = hasher.final();
-        const hash_f = @as(f64, @floatFromInt(hash_val % 10000)) * 0.001;
-        const amp_real = @cos(hash_f);
-        const amp_imag = @sin(hash_f);
-
-        _ = try self.logic.initializeState(amp_real, amp_imag, 0.0, 0.0, 0.0);
-
-        var history_entry = try HistoryEntry.init(self.allocator, .assign, value);
-        errdefer history_entry.deinit();
-        try self.history.append(history_entry);
+        self.commit(replacement);
     }
 
     pub fn getValue(self: *const Self) ?[]const u8 {
-        if (self.creation_order.items.len == 0) {
-            return null;
-        }
+        const id = self.getLatestNodeId() orelse return null;
 
-        const latest_node_id = self.creation_order.items[self.creation_order.items.len - 1];
-        return self.graph.decodeInformation(latest_node_id);
+        return self.graph.decodeInformation(id);
+    }
+
+    pub fn getValueOwned(
+        self: *const Self,
+        allocator: Allocator,
+    ) !?[]const u8 {
+        const value = self.getValue() orelse return null;
+
+        return try allocator.dupe(u8, value);
     }
 
     pub fn getLatestNodeId(self: *const Self) ?[]const u8 {
-        if (self.creation_order.items.len == 0) {
-            return null;
-        }
+        if (self.creation_order.items.len == 0) return null;
 
-        return self.creation_order.items[self.creation_order.items.len - 1];
+        return self.creation_order.items[
+            self.creation_order.items.len - 1
+        ];
     }
 
-    pub fn relateTo(self: *Self, other: *const Self, relationship_type: EdgeQuality) !void {
-        if (self.graph.nodeCount() == 0 or other.graph.nodeCount() == 0) {
-            return;
-        }
+    pub fn getLatestNodeIdOwned(
+        self: *const Self,
+        allocator: Allocator,
+    ) !?[]const u8 {
+        const id = self.getLatestNodeId() orelse return null;
 
-        const self_node_id_ref = self.getLatestNodeId() orelse return;
-        const other_node_id_ref = other.getLatestNodeId() orelse return;
+        return try allocator.dupe(u8, id);
+    }
 
-        const self_node_id = try self.allocator.dupe(u8, self_node_id_ref);
-        defer self.allocator.free(self_node_id);
+    pub fn getCurrentState(self: *const Self) ?QuantumState {
+        const index = self.current_state_index orelse return null;
 
-        const other_node_id = try self.allocator.dupe(u8, other_node_id_ref);
-        defer self.allocator.free(other_node_id);
+        return self.logic.getState(index);
+    }
 
-        const self_qubit = self.graph.getQuantumState(self_node_id) orelse Qubit.initBasis0();
-        const other_qubit = other.graph.getQuantumState(other_node_id) orelse Qubit.initBasis0();
-        const self_state = self_qubit.a;
-        const other_state = other_qubit.a;
-        const other_conj = other_state.conjugate();
-        const correlation = self_state.mul(other_conj);
+    fn addRelatedNode(
+        self: *Self,
+        other: *const Self,
+        relationship_type: EdgeQuality,
+    ) !void {
+        const source_id = self.getLatestNodeId() orelse
+            return error.UninitializedVariable;
 
-        const weight = correlation.magnitude();
-        const fractal_dim = if (self.graph.edgeCount() > 0 and self.graph.nodeCount() > 0) blk: {
-            var sum_dim: f64 = 0.0;
-            var count: usize = 0;
-            var eit = self.graph.edges.iterator();
-            while (eit.next()) |entry| {
-                for (entry.value_ptr.items) |e| {
-                    sum_dim += e.fractal_dimension;
-                    count += 1;
-                }
-            }
-            break :blk if (count > 0) sum_dim / @as(f64, @floatFromInt(count)) else 1.0;
-        } else 1.0;
+        const target_id = other.getLatestNodeId() orelse
+            return error.UninitializedVariable;
 
-        if (self.graph.getNodeConst(other_node_id) == null) {
-            if (other.graph.getNodeConst(other_node_id)) |other_node| {
-                const cloned = try other_node.clone(self.allocator);
-                try self.graph.addNode(cloned);
-            }
-        }
+        const source_state = self.getCurrentState() orelse
+            return error.MissingQuantumState;
 
-        const edge = try Edge.init(
-            self.allocator,
-            self_node_id,
-            other_node_id,
+        const target_state = other.getCurrentState() orelse
+            return error.MissingQuantumState;
+
+        const target_node = other.graph.nodes.getPtr(target_id) orelse
+            return error.NodeNotFound;
+
+        try importNode(self.graph, target_node);
+
+        const correlation = stateCorrelation(source_state, target_state);
+
+        try insertRelation(
+            self.graph,
+            source_id,
+            target_id,
             relationship_type,
-            weight,
+            correlationWeight(correlation),
             correlation,
-            fractal_dim,
+            self.getFractalDimension(),
         );
-        try self.graph.addEdge(self_node_id, other_node_id, edge);
 
-        if (self.logic.stateCount() > 0 and other.logic.stateCount() > 0) {
-            const other_states_start = self.logic.stateCount();
-            for (other.logic.states.items) |state| {
-                try self.logic.states.append(state.clone());
+        if (relationship_type == .entangled) {
+            if (std.mem.eql(u8, source_id, target_id)) {
+                return error.SelfEntanglement;
             }
-            if (other_states_start > 0 and other_states_start < self.logic.stateCount()) {
-                try self.logic.entangle(other_states_start - 1, other_states_start);
-            }
-        }
 
-        var buf: [128]u8 = undefined;
-        const relate_str = std.fmt.bufPrint(&buf, "relate:{s}:{s}", .{ self_node_id, other_node_id }) catch "relate";
-        var history_entry = try HistoryEntry.init(self.allocator, .relate, relate_str);
-        errdefer history_entry.deinit();
-        try self.history.append(history_entry);
-    }
+            const source_node = self.graph.nodes.getPtr(source_id).?;
+            const target_graph_node = self.graph.nodes.getPtr(target_id).?;
 
-    pub fn transform(self: *Self, gate: LogicGate, params: ?[]const f64) !void {
-        if (self.logic.stateCount() > 0) {
-            const indices = [_]usize{self.logic.stateCount() - 1};
-            try self.logic.applyGate(gate, &indices, params);
-        }
+            const ordered = std.mem.lessThan(
+                u8,
+                source_node.id,
+                target_graph_node.id,
+            );
 
-        var history_entry = try HistoryEntry.init(self.allocator, .transform, gate.toString());
-        errdefer history_entry.deinit();
-        try self.history.append(history_entry);
-    }
-
-    pub fn measure(self: *Self) MeasurementResult {
-        if (self.logic.stateCount() > 0) {
-            const result = self.logic.measure(self.logic.stateCount() - 1);
-
-            var buf: [64]u8 = undefined;
-            const measure_str = std.fmt.bufPrint(&buf, "result:{d}:prob0:{d:.6}", .{ result.result, result.probability_zero }) catch "measure";
-            var history_entry = HistoryEntry.init(self.allocator, .measure, measure_str) catch {
-                return result;
-            };
-            self.history.append(history_entry) catch {
-                history_entry.deinit();
+            const pair = nsir.PairKey{
+                .a = if (ordered) source_node.id else target_graph_node.id,
+                .b = if (ordered) target_graph_node.id else source_node.id,
             };
 
-            return result;
+            try self.graph.entanglements.put(
+                pair,
+                nsir.TwoQubit.initBellPhiPlus(),
+            );
+
+            self.graph.topology_hash_dirty = true;
+
+            const source_index = self.current_state_index.?;
+
+            const target_index = blk: {
+                for (self.state_nodes.items, 0..) |bound, index| {
+                    if (bound) |bound_id| {
+                        if (std.mem.eql(u8, bound_id, target_id)) {
+                            break :blk index;
+                        }
+                    }
+                }
+
+                const index = try appendQuantumState(
+                    self.logic,
+                    target_state,
+                );
+
+                try self.bindState(index, target_id);
+
+                break :blk index;
+            };
+
+            try self.logic.entangle(source_index, target_index);
+
+            try validateState(self.logic.states.items[source_index]);
+            try validateState(self.logic.states.items[target_index]);
+
+            try synchronizeNode(
+                self.graph,
+                source_id,
+                self.logic.states.items[source_index],
+            );
+
+            try synchronizeNode(
+                self.graph,
+                target_id,
+                self.logic.states.items[target_index],
+            );
         }
 
-        return MeasurementResult{
-            .result = 0,
-            .probability_zero = 1.0,
-            .probability_one = 0.0,
-            .collapsed_state = QuantumState.init(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-        };
+        const description = try std.fmt.allocPrint(
+            self.allocator,
+            "{s}:{s}:{s}",
+            .{
+                relationship_type.toString(),
+                source_id,
+                target_id,
+            },
+        );
+        defer self.allocator.free(description);
+
+        try self.addHistory(
+            if (relationship_type == .entangled) .entangle else .relate,
+            description,
+        );
+    }
+
+    pub fn relateTo(
+        self: *Self,
+        other: *const Self,
+        relationship_type: EdgeQuality,
+    ) !void {
+        if (self == other and relationship_type == .entangled) {
+            return error.SelfEntanglement;
+        }
+
+        const replacement = try self.clone(self.allocator);
+        errdefer replacement.deinit();
+
+        try replacement.addRelatedNode(other, relationship_type);
+
+        self.commit(replacement);
+    }
+
+    fn transformIndicesInternal(
+        self: *Self,
+        gate: LogicGate,
+        indices: []const usize,
+        params: ?[]const f64,
+    ) !void {
+        const previous_count = self.logic.stateCount();
+
+        try executeGate(self.logic, gate, indices, params);
+
+        for (self.state_nodes.items, 0..) |node_id, index| {
+            if (node_id) |id| {
+                const state = self.logic.getState(index) orelse
+                    return error.InvalidStateBinding;
+
+                try synchronizeNode(self.graph, id, state);
+            }
+        }
+
+        if (self.logic.stateCount() > previous_count) {
+            const index = self.logic.stateCount() - 1;
+            const state = self.logic.states.items[index];
+
+            const value = try serializeState(self.allocator, state);
+            defer self.allocator.free(value);
+
+            try self.addValueNode(value, state, index);
+        }
+
+        const description = try formatGate(
+            self.allocator,
+            gate,
+            indices,
+            params,
+        );
+        defer self.allocator.free(description);
+
+        try self.addHistory(.transform, description);
+    }
+
+    pub fn transformIndices(
+        self: *Self,
+        gate: LogicGate,
+        indices: []const usize,
+        params: ?[]const f64,
+    ) !void {
+        const replacement = try self.clone(self.allocator);
+        errdefer replacement.deinit();
+
+        try replacement.transformIndicesInternal(gate, indices, params);
+
+        self.commit(replacement);
+    }
+
+    pub fn transform(
+        self: *Self,
+        gate: LogicGate,
+        params: ?[]const f64,
+    ) !void {
+        const current = self.current_state_index orelse
+            return error.UninitializedVariable;
+
+        const count = gate.requiredQubits();
+
+        if (count != 1) {
+            return error.ExplicitQubitIndicesRequired;
+        }
+
+        const indices = [_]usize{current};
+
+        try self.transformIndices(gate, &indices, params);
+    }
+
+    fn measureInternal(self: *Self) !MeasurementResult {
+        const index = self.current_state_index orelse
+            return error.UninitializedVariable;
+
+        const state = self.logic.getState(index) orelse
+            return error.InvalidQubitIndex;
+
+        try validateState(state);
+
+        const result = self.logic.measure(index);
+
+        try validateState(result.collapsed_state);
+
+        const id = self.getLatestNodeId() orelse
+            return error.NodeNotFound;
+
+        try synchronizeNode(self.graph, id, result.collapsed_state);
+
+        const description = try serializeMeasurement(
+            self.allocator,
+            result,
+        );
+        defer self.allocator.free(description);
+
+        try self.addHistory(.measure, description);
+
+        return result;
+    }
+
+    pub fn measure(self: *Self) !MeasurementResult {
+        const replacement = try self.clone(self.allocator);
+        errdefer replacement.deinit();
+
+        const result = try replacement.measureInternal();
+
+        self.commit(replacement);
+
+        return result;
     }
 
     pub fn getTopologySignature(self: *const Self) ![]const u8 {
@@ -426,48 +1405,75 @@ pub const ZVariable = struct {
     }
 
     pub fn getFractalDimension(self: *const Self) f64 {
-        const node_count = self.graph.nodeCount();
-        const edge_count = self.graph.edgeCount();
-        if (node_count == 0) return 0.0;
-        if (edge_count == 0) return @max(1.0, @as(f64, @floatFromInt(node_count)) / @as(f64, @floatFromInt(@max(node_count, 1))));
-        var total_fractal_dim: f64 = 0.0;
-        var edge_iter = self.graph.edges.iterator();
-        while (edge_iter.next()) |entry| {
+        var mean: f64 = 0.0;
+        var count: usize = 0;
+
+        var iterator = self.graph.edges.iterator();
+
+        while (iterator.next()) |entry| {
             for (entry.value_ptr.items) |edge| {
-                total_fractal_dim += edge.fractal_dimension;
+                const value = edge.fractal_dimension;
+
+                if (!std.math.isFinite(value) or value <= 0.0) {
+                    continue;
+                }
+
+                count += 1;
+
+                mean += (value - mean) /
+                    @as(f64, @floatFromInt(count));
             }
         }
-        if (total_fractal_dim > 0.0 and edge_count > 0) {
-            return total_fractal_dim / @as(f64, @floatFromInt(edge_count));
-        }
-        const ratio = @as(f64, @floatFromInt(edge_count)) / @as(f64, @floatFromInt(node_count));
-        if (ratio <= 1.0) return 1.0;
-        const dim = std.math.log2(ratio) + 1.0;
-        return @max(1.0, dim);
+
+        return if (count == 0) 0.0 else mean;
     }
 
     pub fn historyCount(self: *const Self) usize {
         return self.history.items.len;
     }
 
-    pub fn getHistoryEntry(self: *const Self, index: usize) ?HistoryEntry {
-        if (index >= self.history.items.len) {
-            return null;
-        }
-        return self.history.items[index];
+    pub fn getHistoryEntry(
+        self: *const Self,
+        index: usize,
+    ) !?HistoryEntry {
+        if (index >= self.history.items.len) return null;
+
+        return try self.history.items[index].clone(self.allocator);
     }
 
     pub fn clearHistory(self: *Self) void {
         for (self.history.items) |*entry| {
             entry.deinit();
         }
+
         self.history.clearRetainingCapacity();
     }
 
     pub fn copyStatesFrom(self: *Self, other: *const Self) !void {
-        for (other.logic.states.items) |state| {
-            try self.logic.states.append(state.clone());
+        const replacement = try self.clone(self.allocator);
+        errdefer replacement.deinit();
+
+        const source_states = other.logic.states.items;
+
+        if (source_states.len >
+            replacement.logic.max_states -| replacement.logic.stateCount())
+        {
+            return error.TooManyStates;
         }
+
+        try replacement.logic.states.ensureUnusedCapacity(source_states.len);
+        try replacement.state_nodes.ensureUnusedCapacity(source_states.len);
+
+        for (source_states) |state| {
+            try validateState(state);
+        }
+
+        for (source_states) |state| {
+            replacement.logic.states.appendAssumeCapacity(state);
+            replacement.state_nodes.appendAssumeCapacity(null);
+        }
+
+        self.commit(replacement);
     }
 };
 
@@ -486,11 +1492,17 @@ pub const RelationalOperationType = enum(u8) {
         };
     }
 
-    pub fn fromString(s: []const u8) ?RelationalOperationType {
-        if (std.ascii.eqlIgnoreCase(s, "and")) return .op_and;
-        if (std.ascii.eqlIgnoreCase(s, "or")) return .op_or;
-        if (std.ascii.eqlIgnoreCase(s, "xor")) return .op_xor;
-        if (std.ascii.eqlIgnoreCase(s, "entangle")) return .op_entangle;
+    pub fn fromString(value: []const u8) ?RelationalOperationType {
+        inline for (std.meta.fields(RelationalOperationType)) |field| {
+            const operation: RelationalOperationType = @enumFromInt(
+                field.value,
+            );
+
+            if (std.ascii.eqlIgnoreCase(value, operation.toString())) {
+                return operation;
+            }
+        }
+
         return null;
     }
 
@@ -504,6 +1516,58 @@ pub const RelationalOperationType = enum(u8) {
     }
 };
 
+fn basisBoolean(state: QuantumState) ?bool {
+    if (state.prob1() <= 1e-15) return false;
+    if (state.prob0() <= 1e-15) return true;
+
+    return null;
+}
+
+fn evaluateStates(
+    allocator: Allocator,
+    left: QuantumState,
+    right: QuantumState,
+    operation: RelationalOperationType,
+) !QuantumState {
+    try validateState(left);
+    try validateState(right);
+
+    if (operation != .op_entangle) {
+        if (basisBoolean(left)) |a| {
+            if (basisBoolean(right)) |b| {
+                const value = switch (operation) {
+                    .op_and => a and b,
+                    .op_or => a or b,
+                    .op_xor => a != b,
+                    .op_entangle => unreachable,
+                };
+
+                return QuantumState.initBasis(value, 0.0, 0.0);
+            }
+        }
+    }
+
+    const logic = try createLogic(allocator);
+    defer destroyLogic(allocator, logic);
+
+    _ = try appendQuantumState(logic, left);
+    _ = try appendQuantumState(logic, right);
+
+    if (operation.toGate()) |gate| {
+        const indices = [_]usize{ 0, 1 };
+
+        try executeGate(logic, gate, &indices, null);
+
+        if (logic.stateCount() != 3) {
+            return error.MissingRelationalResult;
+        }
+
+        return logic.states.items[2];
+    }
+
+    return error.EntanglementRequiresNamedVariables;
+}
+
 pub const VariableState = struct {
     name: []const u8,
     value: ?[]const u8,
@@ -513,6 +1577,7 @@ pub const VariableState = struct {
     topology_hash: []const u8,
     state_count: usize,
     history_count: usize,
+    quantum_state: ?QuantumState,
 };
 
 pub const SystemState = struct {
@@ -521,32 +1586,46 @@ pub const SystemState = struct {
     total_edges: usize,
     average_fractal_dimension: f64,
     execution_history_length: usize,
+    global_node_count: usize,
+    global_edge_count: usize,
+    global_qubit_count: usize,
     variables: ArrayList(VariableState),
     allocator: Allocator,
+    active: bool = true,
 
     const Self = @This();
 
     pub fn init(allocator: Allocator) Self {
-        return Self{
+        return .{
             .variable_count = 0,
             .total_nodes = 0,
             .total_edges = 0,
             .average_fractal_dimension = 0.0,
             .execution_history_length = 0,
+            .global_node_count = 0,
+            .global_edge_count = 0,
+            .global_qubit_count = 0,
             .variables = ArrayList(VariableState).init(allocator),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *Self) void {
-        for (self.variables.items) |vs| {
-            self.allocator.free(vs.name);
-            if (vs.value) |v| {
-                self.allocator.free(v);
+        if (!self.active) return;
+
+        for (self.variables.items) |state| {
+            self.allocator.free(state.name);
+
+            if (state.value) |value| {
+                self.allocator.free(value);
             }
-            self.allocator.free(vs.topology_hash);
+
+            self.allocator.free(state.topology_hash);
         }
+
         self.variables.deinit();
+        self.variables = ArrayList(VariableState).init(self.allocator);
+        self.active = false;
     }
 };
 
@@ -556,13 +1635,143 @@ pub const GateSpec = struct {
     params: ?[]const f64,
 };
 
+const ExpressionOperator = enum {
+    logical_not,
+    logical_and,
+    logical_xor,
+    logical_or,
+    entangle,
+    left_parenthesis,
+
+    fn precedence(self: ExpressionOperator) u8 {
+        return switch (self) {
+            .logical_not => 4,
+            .logical_and => 3,
+            .logical_xor => 2,
+            .logical_or => 1,
+            .entangle => 0,
+            .left_parenthesis => 0,
+        };
+    }
+
+    fn fromString(value: []const u8) ?ExpressionOperator {
+        if (std.ascii.eqlIgnoreCase(value, "not")) {
+            return .logical_not;
+        }
+
+        const operation = RelationalOperationType.fromString(value) orelse
+            return null;
+
+        return switch (operation) {
+            .op_and => .logical_and,
+            .op_or => .logical_or,
+            .op_xor => .logical_xor,
+            .op_entangle => .entangle,
+        };
+    }
+};
+
+const ExpressionValue = struct {
+    state: QuantumState,
+    name: ?[]const u8,
+};
+
+const EntanglementRequest = struct {
+    left: []const u8,
+    right: []const u8,
+};
+
+fn applyExpressionOperator(
+    allocator: Allocator,
+    values: *ArrayList(ExpressionValue),
+    requests: *ArrayList(EntanglementRequest),
+    operator: ExpressionOperator,
+) !void {
+    if (operator == .logical_not) {
+        if (values.items.len == 0) {
+            return error.MissingOperand;
+        }
+
+        const operand = &values.items[values.items.len - 1];
+
+        std.mem.swap(
+            Complex(f64),
+            &operand.state.amplitudes[0],
+            &operand.state.amplitudes[1],
+        );
+
+        operand.name = null;
+
+        try validateState(operand.state);
+
+        return;
+    }
+
+    if (operator == .left_parenthesis) {
+        return error.UnbalancedParentheses;
+    }
+
+    if (values.items.len < 2) {
+        return error.MissingOperand;
+    }
+
+    const right = values.items[values.items.len - 1];
+    const left = values.items[values.items.len - 2];
+
+    const state = switch (operator) {
+        .logical_and => try evaluateStates(
+            allocator,
+            left.state,
+            right.state,
+            .op_and,
+        ),
+        .logical_or => try evaluateStates(
+            allocator,
+            left.state,
+            right.state,
+            .op_or,
+        ),
+        .logical_xor => try evaluateStates(
+            allocator,
+            left.state,
+            right.state,
+            .op_xor,
+        ),
+        .entangle => blk: {
+            const left_name = left.name orelse
+                return error.EntanglementRequiresNamedVariables;
+
+            const right_name = right.name orelse
+                return error.EntanglementRequiresNamedVariables;
+
+            if (std.mem.eql(u8, left_name, right_name)) {
+                return error.SelfEntanglement;
+            }
+
+            try requests.append(.{
+                .left = left_name,
+                .right = right_name,
+            });
+
+            break :blk QuantumState.initBasis(true, 0.0, 0.0);
+        },
+        else => return error.InvalidOperator,
+    };
+
+    values.items.len -= 2;
+
+    values.appendAssumeCapacity(.{
+        .state = state,
+        .name = null,
+    });
+}
+
 pub const ZRuntime = struct {
     variables: StringHashMap(*ZVariable),
     global_graph: *SelfSimilarRelationalGraph,
     global_logic: *RelationalQuantumLogic,
     execution_history: ArrayList(ExecutionHistoryEntry),
     allocator: Allocator,
-    variable_name_storage: ArrayList([]const u8),
 
     const Self = @This();
 
@@ -570,273 +1779,656 @@ pub const ZRuntime = struct {
         const self = try allocator.create(Self);
         errdefer allocator.destroy(self);
 
-        const global_graph = try allocator.create(SelfSimilarRelationalGraph);
-        errdefer allocator.destroy(global_graph);
-        global_graph.* = try SelfSimilarRelationalGraph.init(allocator);
-        errdefer global_graph.deinit();
+        const graph = try createGraph(allocator);
+        errdefer destroyGraph(allocator, graph);
 
-        const global_logic = try allocator.create(RelationalQuantumLogic);
-        errdefer allocator.destroy(global_logic);
-        global_logic.* = RelationalQuantumLogic.init(allocator);
-        errdefer global_logic.deinit();
+        const logic = try createLogic(allocator);
+        errdefer destroyLogic(allocator, logic);
 
-        self.* = Self{
+        self.* = .{
             .variables = StringHashMap(*ZVariable).init(allocator),
-            .global_graph = global_graph,
-            .global_logic = global_logic,
-            .execution_history = ArrayList(ExecutionHistoryEntry).init(allocator),
+            .global_graph = graph,
+            .global_logic = logic,
+            .execution_history = ArrayList(ExecutionHistoryEntry).init(
+                allocator,
+            ),
             .allocator = allocator,
-            .variable_name_storage = ArrayList([]const u8).init(allocator),
         };
 
         return self;
     }
 
     pub fn deinit(self: *Self) void {
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
-        }
+        const allocator = self.allocator;
+
+        self.destroyVariables();
         self.variables.deinit();
 
-        for (self.variable_name_storage.items) |name| {
-            self.allocator.free(name);
-        }
-        self.variable_name_storage.deinit();
-
-        for (self.execution_history.items) |*entry| {
-            entry.deinit();
-        }
+        self.clearExecutionHistory();
         self.execution_history.deinit();
 
-        self.global_graph.deinit();
-        self.allocator.destroy(self.global_graph);
+        destroyGraph(allocator, self.global_graph);
+        destroyLogic(allocator, self.global_logic);
 
-        self.global_logic.deinit();
-        self.allocator.destroy(self.global_logic);
-
-        self.allocator.destroy(self);
+        allocator.destroy(self);
     }
 
-    pub fn createVariable(self: *Self, name: []const u8, initial_value: ?[]const u8) !*ZVariable {
-        if (self.variables.contains(name)) {
-            const existing = self.variables.get(name).?;
-            existing.deinit();
-            _ = self.variables.remove(name);
-            var i: usize = 0;
-            while (i < self.variable_name_storage.items.len) {
-                if (std.mem.eql(u8, self.variable_name_storage.items[i], name)) {
-                    self.allocator.free(self.variable_name_storage.items[i]);
-                    _ = self.variable_name_storage.swapRemove(i);
-                    break;
-                }
-                i += 1;
+    fn destroyVariables(self: *Self) void {
+        var iterator = self.variables.iterator();
+
+        while (iterator.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.deinit();
+        }
+
+        self.variables.clearRetainingCapacity();
+    }
+
+    fn clone(self: *const Self) !*Self {
+        const replacement = try Self.init(self.allocator);
+        errdefer replacement.deinit();
+
+        const graph = try cloneGraph(self.allocator, self.global_graph);
+        destroyGraph(self.allocator, replacement.global_graph);
+        replacement.global_graph = graph;
+
+        const logic = try cloneLogic(self.allocator, self.global_logic);
+        destroyLogic(self.allocator, replacement.global_logic);
+        replacement.global_logic = logic;
+
+        var iterator = self.variables.iterator();
+
+        while (iterator.next()) |entry| {
+            const variable = try entry.value_ptr.*.clone(self.allocator);
+            errdefer variable.deinit();
+
+            const name = try self.allocator.dupe(u8, entry.key_ptr.*);
+            errdefer self.allocator.free(name);
+
+            try replacement.variables.put(name, variable);
+        }
+
+        for (self.execution_history.items) |*entry| {
+            var copy = try entry.clone(self.allocator);
+            errdefer copy.deinit();
+
+            try replacement.execution_history.append(copy);
+        }
+
+        return replacement;
+    }
+
+    fn refreshGraph(self: *Self) !void {
+        const replacement = try createGraph(self.allocator);
+        errdefer destroyGraph(self.allocator, replacement);
+
+        var names = try self.getAllVariableNames(self.allocator);
+        defer freeStrings(&names, self.allocator);
+
+        for (names.items) |name| {
+            const variable = self.variables.get(name) orelse
+                return error.VariableNotFound;
+
+            try mergeGraph(replacement, variable.graph);
+        }
+
+        for (names.items) |name| {
+            const variable = self.variables.get(name).?;
+
+            const id = variable.getLatestNodeId() orelse continue;
+            const state = variable.getCurrentState() orelse continue;
+
+            try synchronizeNode(replacement, id, state);
+        }
+
+        destroyGraph(self.allocator, self.global_graph);
+        self.global_graph = replacement;
+    }
+
+    fn commit(self: *Self, replacement: *Self) void {
+        var iterator = replacement.variables.iterator();
+
+        while (iterator.next()) |entry| {
+            if (self.variables.get(entry.key_ptr.*)) |existing| {
+                const staged = entry.value_ptr.*;
+
+                std.mem.swap(ZVariable, existing, staged);
+
+                entry.value_ptr.* = existing;
+
+                const old_entry = self.variables.getPtr(entry.key_ptr.*).?;
+                old_entry.* = staged;
             }
         }
 
-        const var_ptr = if (initial_value) |val|
-            try ZVariable.initWithValue(self.allocator, name, val)
+        std.mem.swap(Self, self, replacement);
+        replacement.deinit();
+    }
+
+    fn appendHistory(
+        self: *Self,
+        entry: ExecutionHistoryEntry,
+    ) !void {
+        try self.execution_history.append(entry);
+    }
+
+    fn createVariableInternal(
+        self: *Self,
+        name: []const u8,
+        initial_value: ?[]const u8,
+    ) !*ZVariable {
+        if (name.len == 0) return error.InvalidVariableName;
+
+        const variable = if (initial_value) |value|
+            try ZVariable.initWithValue(self.allocator, name, value)
         else
             try ZVariable.init(self.allocator, name);
-        errdefer var_ptr.deinit();
 
-        const name_copy = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(name_copy);
+        errdefer variable.deinit();
 
-        try self.variable_name_storage.append(name_copy);
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
 
-        try self.variables.put(name_copy, var_ptr);
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .create_variable,
+            name,
+        );
+        errdefer history.deinit();
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .create_variable, name);
-        errdefer history_entry.deinit();
-        if (initial_value) |val| {
-            try history_entry.setResultValue(val);
+        if (initial_value) |value| {
+            try history.setResultValue(value);
         }
-        try self.execution_history.append(history_entry);
 
-        return var_ptr;
+        try self.variables.ensureUnusedCapacity(1);
+        try self.execution_history.ensureUnusedCapacity(1);
+
+        if (self.variables.fetchRemove(name)) |previous| {
+            self.allocator.free(previous.key);
+            previous.value.deinit();
+        }
+
+        self.variables.putAssumeCapacity(key, variable);
+        self.execution_history.appendAssumeCapacity(history);
+
+        return variable;
+    }
+
+    pub fn createVariable(
+        self: *Self,
+        name: []const u8,
+        initial_value: ?[]const u8,
+    ) !*ZVariable {
+        const stable_name = try self.allocator.dupe(u8, name);
+        defer self.allocator.free(stable_name);
+
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        _ = try replacement.createVariableInternal(
+            stable_name,
+            initial_value,
+        );
+
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
+
+        return self.variables.get(stable_name).?;
     }
 
     pub fn getVariable(self: *Self, name: []const u8) ?*ZVariable {
         return self.variables.get(name);
     }
 
-    pub fn getVariableConst(self: *const Self, name: []const u8) ?*const ZVariable {
-        if (self.variables.get(name)) |v| {
-            return v;
-        }
-        return null;
+    pub fn getVariableConst(
+        self: *const Self,
+        name: []const u8,
+    ) ?*const ZVariable {
+        return self.variables.get(name);
     }
 
-    pub fn deleteVariable(self: *Self, name: []const u8) bool {
-        if (self.variables.fetchRemove(name)) |kv| {
-            kv.value.deinit();
+    pub fn deleteVariable(self: *Self, name: []const u8) !bool {
+        if (!self.variables.contains(name)) return false;
 
-            var i: usize = 0;
-            while (i < self.variable_name_storage.items.len) {
-                if (std.mem.eql(u8, self.variable_name_storage.items[i], name)) {
-                    self.allocator.free(self.variable_name_storage.items[i]);
-                    _ = self.variable_name_storage.swapRemove(i);
-                    break;
+        const stable_name = try self.allocator.dupe(u8, name);
+        defer self.allocator.free(stable_name);
+
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .delete_variable,
+            stable_name,
+        );
+
+        {
+            errdefer history.deinit();
+
+            try replacement.appendHistory(history);
+        }
+
+        const removed = replacement.variables.fetchRemove(
+            stable_name,
+        ) orelse return error.VariableNotFound;
+
+        defer {
+            replacement.allocator.free(removed.key);
+            removed.value.deinit();
+        }
+
+        var iterator = replacement.variables.iterator();
+
+        while (iterator.next()) |entry| {
+            const variable = entry.value_ptr.*;
+
+            for (removed.value.creation_order.items) |id| {
+                if (variable.graph.nodes.contains(id)) {
+                    try variable.graph.removeNode(id);
                 }
-                i += 1;
-            }
 
-            var history_entry = ExecutionHistoryEntry.init(self.allocator, .delete_variable, name) catch {
-                return true;
-            };
-            self.execution_history.append(history_entry) catch {
-                history_entry.deinit();
-            };
-
-            return true;
-        }
-        return false;
-    }
-
-    pub fn relationalOperation(
-        self: *Self,
-        var1_name: []const u8,
-        var2_name: []const u8,
-        operation: RelationalOperationType,
-    ) !?*ZVariable {
-        const var1 = self.getVariable(var1_name) orelse return null;
-        const var2 = self.getVariable(var2_name) orelse return null;
-
-        var result_name_buf: [256]u8 = undefined;
-        const result_name = std.fmt.bufPrint(&result_name_buf, "{s}_{s}_{s}", .{
-            var1_name,
-            operation.toString(),
-            var2_name,
-        }) catch return null;
-
-        const result = try self.createVariable(result_name, null);
-
-        if (operation.toGate()) |gate| {
-            if (var1.logic.stateCount() > 0 and var2.logic.stateCount() > 0) {
-                try result.copyStatesFrom(var1);
-                try result.copyStatesFrom(var2);
-
-                if (result.logic.stateCount() >= 2) {
-                    const indices = [_]usize{ 0, 1 };
-                    try result.logic.applyGate(gate, &indices, null);
+                for (variable.state_nodes.items) |*bound| {
+                    if (bound.*) |bound_id| {
+                        if (std.mem.eql(u8, bound_id, id)) {
+                            variable.allocator.free(bound_id);
+                            bound.* = null;
+                        }
+                    }
                 }
             }
         }
 
-        try result.relateTo(var1, .coherent);
-        try result.relateTo(var2, .coherent);
+        try replacement.refreshGraph();
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .relational_operation, result_name);
-        errdefer history_entry.deinit();
-        try history_entry.setOperationType(operation.toString());
-        try history_entry.addSecondaryTarget(var1_name);
-        try history_entry.addSecondaryTarget(var2_name);
-        try self.execution_history.append(history_entry);
-
-        return result;
-    }
-
-    pub fn entangleVariables(self: *Self, var1_name: []const u8, var2_name: []const u8) !bool {
-        const var1 = self.getVariable(var1_name) orelse return false;
-        const var2 = self.getVariable(var2_name) orelse return false;
-
-        try var1.relateTo(var2, .entangled);
-
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .entangle_variables, var1_name);
-        errdefer history_entry.deinit();
-        try history_entry.addSecondaryTarget(var2_name);
-        try self.execution_history.append(history_entry);
+        self.commit(replacement);
 
         return true;
     }
 
-    pub fn propagateInformation(self: *Self, source_var_name: []const u8, depth: usize) !ArrayList([]const u8) {
-        var affected_vars = ArrayList([]const u8).init(self.allocator);
-        errdefer {
-            for (affected_vars.items) |av| {
-                self.allocator.free(av);
-            }
-            affected_vars.deinit();
+    fn allocateResultName(
+        self: *const Self,
+        left: []const u8,
+        operation: RelationalOperationType,
+        right: []const u8,
+    ) ![]const u8 {
+        const base = try std.fmt.allocPrint(
+            self.allocator,
+            "{d}:{s}:{s}:{d}:{s}",
+            .{
+                left.len,
+                left,
+                operation.toString(),
+                right.len,
+                right,
+            },
+        );
+
+        if (!self.variables.contains(base)) {
+            return base;
         }
 
-        const source_var = self.getVariable(source_var_name) orelse return affected_vars;
+        defer self.allocator.free(base);
 
-        const source_node_id = source_var.getLatestNodeId() orelse return affected_vars;
+        var suffix: usize = 1;
 
-        var affected_nodes = try source_var.graph.propagateInformation(source_node_id, depth);
+        while (true) {
+            const candidate = try std.fmt.allocPrint(
+                self.allocator,
+                "{s}#{d}",
+                .{ base, suffix },
+            );
+
+            if (!self.variables.contains(candidate)) {
+                return candidate;
+            }
+
+            self.allocator.free(candidate);
+
+            suffix = std.math.add(usize, suffix, 1) catch
+                return error.IdentifierOverflow;
+        }
+    }
+
+    fn entangleInternal(
+        self: *Self,
+        left_name: []const u8,
+        right_name: []const u8,
+    ) !void {
+        const left = self.variables.get(left_name) orelse
+            return error.VariableNotFound;
+
+        const right = self.variables.get(right_name) orelse
+            return error.VariableNotFound;
+
+        if (left == right) return error.SelfEntanglement;
+
+        const left_original = try left.clone(self.allocator);
+        defer left_original.deinit();
+
+        const right_original = try right.clone(self.allocator);
+        defer right_original.deinit();
+
+        try left.addRelatedNode(right_original, .entangled);
+        try right.addRelatedNode(left_original, .entangled);
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .entangle_variables,
+            left_name,
+        );
+        errdefer history.deinit();
+
+        try history.addSecondaryTarget(right_name);
+        try history.setResultValue("true");
+        try self.appendHistory(history);
+    }
+
+    pub fn relationalOperation(
+        self: *Self,
+        left_name: []const u8,
+        right_name: []const u8,
+        operation: RelationalOperationType,
+    ) !?*ZVariable {
+        if (!self.variables.contains(left_name) or
+            !self.variables.contains(right_name))
+        {
+            return null;
+        }
+
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        const left = replacement.variables.get(left_name).?;
+        const right = replacement.variables.get(right_name).?;
+
+        const left_state = left.getCurrentState() orelse
+            return error.UninitializedVariable;
+
+        const right_state = right.getCurrentState() orelse
+            return error.UninitializedVariable;
+
+        const result_name = try replacement.allocateResultName(
+            left_name,
+            operation,
+            right_name,
+        );
+        defer self.allocator.free(result_name);
+
+        const state = if (operation == .op_entangle) blk: {
+            try replacement.entangleInternal(left_name, right_name);
+
+            break :blk QuantumState.initBasis(true, 0.0, 0.0);
+        } else try evaluateStates(
+            self.allocator,
+            left_state,
+            right_state,
+            operation,
+        );
+
+        const value = try serializeState(self.allocator, state);
+        defer self.allocator.free(value);
+
+        const result = try replacement.createVariableInternal(
+            result_name,
+            null,
+        );
+
+        const index = try appendQuantumState(result.logic, state);
+
+        try result.addValueNode(value, state, index);
+        try result.addHistory(.assign, value);
+
+        try result.addRelatedNode(left, .coherent);
+        try result.addRelatedNode(right, .coherent);
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .relational_operation,
+            result_name,
+        );
+
+        {
+            errdefer history.deinit();
+
+            try history.setOperationType(operation.toString());
+            try history.addSecondaryTarget(left_name);
+            try history.addSecondaryTarget(right_name);
+            try history.setResultValue(value);
+            try replacement.appendHistory(history);
+        }
+
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
+
+        return self.variables.get(result_name).?;
+    }
+
+    pub fn entangleVariables(
+        self: *Self,
+        left_name: []const u8,
+        right_name: []const u8,
+    ) !bool {
+        if (!self.variables.contains(left_name) or
+            !self.variables.contains(right_name))
+        {
+            return false;
+        }
+
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        try replacement.entangleInternal(left_name, right_name);
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
+
+        return true;
+    }
+
+    pub fn propagateInformation(
+        self: *Self,
+        source_var_name: []const u8,
+        depth: usize,
+    ) !ArrayList([]const u8) {
+        if (!self.variables.contains(source_var_name)) {
+            return error.VariableNotFound;
+        }
+
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        try replacement.refreshGraph();
+
+        const source = replacement.variables.get(source_var_name).?;
+
+        const source_id = source.getLatestNodeId() orelse
+            return error.UninitializedVariable;
+
+        const source_state = source.getCurrentState() orelse
+            return error.MissingQuantumState;
+
+        var affected = ArrayList([]const u8).init(self.allocator);
+        errdefer freeStrings(&affected, self.allocator);
+
+        var reached = try replacement.global_graph.propagateInformation(
+            source_id,
+            depth,
+        );
+
         defer {
-            for (affected_nodes.items) |node_id| {
-                self.allocator.free(node_id);
+            for (reached.items) |id| {
+                replacement.global_graph.allocator.free(id);
             }
-            affected_nodes.deinit();
+
+            reached.deinit();
         }
 
-        var affected_set = StringHashMap(void).init(self.allocator);
-        defer affected_set.deinit();
-        for (affected_nodes.items) |affected_id| {
-            try affected_set.put(affected_id, {});
+        var reached_set = StringHashMap(void).init(self.allocator);
+        defer reached_set.deinit();
+
+        for (reached.items) |id| {
+            try reached_set.put(id, {});
         }
 
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |var_entry| {
-            const var_name = var_entry.key_ptr.*;
-            const variable = var_entry.value_ptr.*;
+        var iterator = replacement.variables.iterator();
 
-            if (std.mem.eql(u8, var_name, source_var_name)) {
+        while (iterator.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const variable = entry.value_ptr.*;
+
+            if (std.mem.eql(u8, name, source_var_name)) {
                 continue;
             }
 
-            var node_iter = variable.graph.nodes.iterator();
             var found = false;
-            while (node_iter.next()) |node_entry| {
-                const node_id = node_entry.key_ptr.*;
-                if (affected_set.contains(node_id)) {
+
+            for (variable.creation_order.items) |id| {
+                if (reached_set.contains(id)) {
                     found = true;
                     break;
                 }
             }
 
-            if (found) {
-                const var_name_copy = try self.allocator.dupe(u8, var_name);
-                try affected_vars.append(var_name_copy);
+            if (!found) continue;
+
+            const target_id = variable.getLatestNodeId() orelse continue;
+            const target_state = variable.getCurrentState() orelse continue;
+
+            const source_node = source.graph.nodes.getPtr(source_id) orelse
+                return error.NodeNotFound;
+
+            try importNode(variable.graph, source_node);
+
+            const correlation = stateCorrelation(
+                target_state,
+                source_state,
+            );
+
+            try insertRelation(
+                variable.graph,
+                target_id,
+                source_id,
+                .coherent,
+                correlationWeight(correlation),
+                correlation,
+                0.0,
+            );
+
+            try appendString(&affected, self.allocator, name);
+        }
+
+        std.mem.sort([]const u8, affected.items, {}, lessString);
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .propagate_information,
+            source_var_name,
+        );
+
+        {
+            errdefer history.deinit();
+
+            for (affected.items) |name| {
+                try history.addSecondaryTarget(name);
             }
+
+            const depth_string = try std.fmt.allocPrint(
+                self.allocator,
+                "{d}",
+                .{depth},
+            );
+            defer self.allocator.free(depth_string);
+
+            try history.setOperationType(depth_string);
+            try replacement.appendHistory(history);
         }
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .propagate_information, source_var_name);
-        errdefer history_entry.deinit();
-        for (affected_vars.items) |affected_name| {
-            try history_entry.addSecondaryTarget(affected_name);
-        }
-        try self.execution_history.append(history_entry);
+        try replacement.refreshGraph();
 
-        return affected_vars;
+        self.commit(replacement);
+
+        return affected;
     }
 
-    pub fn applyFractalTransform(self: *Self, var_name: []const u8, depth: i32) !bool {
-        const variable = self.getVariable(var_name) orelse return false;
+    pub fn applyFractalTransform(
+        self: *Self,
+        var_name: []const u8,
+        depth: i32,
+    ) !bool {
+        if (depth < 0 or depth > 100) {
+            return error.InvalidFractalDepth;
+        }
 
-        const params = [_]f64{@as(f64, @floatFromInt(depth))};
-        try variable.transform(.FRACTAL_TRANSFORM, &params);
+        if (!self.variables.contains(var_name)) return false;
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .fractal_transform, var_name);
-        errdefer history_entry.deinit();
-        history_entry.setResultInt(depth);
-        try self.execution_history.append(history_entry);
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        const variable = replacement.variables.get(var_name).?;
+
+        const index = variable.current_state_index orelse
+            return error.UninitializedVariable;
+
+        const indices = [_]usize{index};
+        const params = [_]f64{@floatFromInt(depth)};
+
+        try variable.transformIndicesInternal(
+            .FRACTAL_TRANSFORM,
+            &indices,
+            &params,
+        );
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .fractal_transform,
+            var_name,
+        );
+
+        {
+            errdefer history.deinit();
+
+            history.setResultInt(depth);
+            try replacement.appendHistory(history);
+        }
+
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
 
         return true;
     }
 
-    pub fn measureVariable(self: *Self, var_name: []const u8) !?MeasurementResult {
-        const variable = self.getVariable(var_name) orelse return null;
+    pub fn measureVariable(
+        self: *Self,
+        var_name: []const u8,
+    ) !?MeasurementResult {
+        if (!self.variables.contains(var_name)) return null;
 
-        const result = variable.measure();
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .measure, var_name);
-        errdefer history_entry.deinit();
-        history_entry.setResultInt(result.result);
-        history_entry.setResultFloat(result.probability_zero);
-        try self.execution_history.append(history_entry);
+        const variable = replacement.variables.get(var_name).?;
+
+        const result = try variable.measureInternal();
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .measure,
+            var_name,
+        );
+
+        {
+            errdefer history.deinit();
+
+            try history.setMeasurement(result);
+            try replacement.appendHistory(history);
+        }
+
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
 
         return result;
     }
@@ -845,214 +2437,340 @@ pub const ZRuntime = struct {
         var state = SystemState.init(self.allocator);
         errdefer state.deinit();
 
-        state.variable_count = self.variables.count();
-        state.execution_history_length = self.execution_history.items.len;
+        const graph = try createGraph(self.allocator);
+        defer destroyGraph(self.allocator, graph);
 
-        var total_fractal: f64 = 0.0;
+        var names = try self.getAllVariableNames(self.allocator);
+        defer freeStrings(&names, self.allocator);
 
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |entry| {
-            const var_name = entry.key_ptr.*;
-            const variable = entry.value_ptr.*;
+        var total_dimension: f64 = 0.0;
+        var dimension_count: usize = 0;
 
-            const node_count = variable.graph.nodeCount();
-            const edge_count = variable.graph.edgeCount();
-            const fractal_dim = variable.getFractalDimension();
-            const topo_hash = try variable.getTopologySignature();
-            const current_value = variable.getValue();
+        for (names.items) |name| {
+            const variable = self.variables.get(name).?;
 
-            const name_duped = try self.allocator.dupe(u8, var_name);
-            errdefer self.allocator.free(name_duped);
+            try mergeGraph(graph, variable.graph);
 
-            const value_duped = if (current_value) |v| try self.allocator.dupe(u8, v) else null;
-            errdefer if (value_duped) |vd| {
-                self.allocator.free(vd);
-            };
+            const name_copy = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(name_copy);
 
-            const topo_duped = try self.allocator.dupe(u8, topo_hash);
-            errdefer self.allocator.free(topo_duped);
+            const value = try variable.getValueOwned(self.allocator);
+            errdefer {
+                if (value) |owned| self.allocator.free(owned);
+            }
 
-            const var_state = VariableState{
-                .name = name_duped,
-                .value = value_duped,
-                .node_count = node_count,
-                .edge_count = edge_count,
-                .fractal_dimension = fractal_dim,
-                .topology_hash = topo_duped,
+            const topology = try variable.getTopologySignature();
+
+            const topology_copy = try self.allocator.dupe(
+                u8,
+                topology,
+            );
+            errdefer self.allocator.free(topology_copy);
+
+            const dimension = variable.getFractalDimension();
+
+            try state.variables.append(.{
+                .name = name_copy,
+                .value = value,
+                .node_count = variable.graph.nodeCount(),
+                .edge_count = variable.graph.edgeCount(),
+                .fractal_dimension = dimension,
+                .topology_hash = topology_copy,
                 .state_count = variable.logic.stateCount(),
                 .history_count = variable.historyCount(),
-            };
+                .quantum_state = variable.getCurrentState(),
+            });
 
-            try state.variables.append(var_state);
-
-            state.total_nodes += node_count;
-            state.total_edges += edge_count;
-            total_fractal += fractal_dim;
+            if (dimension > 0.0 and std.math.isFinite(dimension)) {
+                total_dimension += dimension;
+                dimension_count += 1;
+            }
         }
 
-        if (state.variable_count > 0) {
-            state.average_fractal_dimension = total_fractal / @as(f64, @floatFromInt(state.variable_count));
+        state.variable_count = state.variables.items.len;
+        state.total_nodes = graph.nodeCount();
+        state.total_edges = graph.edgeCount();
+
+        state.global_node_count = graph.nodeCount();
+        state.global_edge_count = graph.edgeCount();
+        state.global_qubit_count = self.global_logic.stateCount();
+
+        state.execution_history_length = self.execution_history.items.len;
+
+        if (dimension_count != 0) {
+            state.average_fractal_dimension = total_dimension /
+                @as(f64, @floatFromInt(dimension_count));
         }
 
         return state;
     }
 
-    pub fn executeQuantumCircuit(self: *Self, var_name: []const u8, circuit: []const GateSpec) !bool {
-        const variable = self.getVariable(var_name) orelse return false;
+    pub fn executeQuantumCircuit(
+        self: *Self,
+        var_name: []const u8,
+        circuit: []const GateSpec,
+    ) !bool {
+        if (!self.variables.contains(var_name)) return false;
 
-        for (circuit) |spec| {
-            const gate = LogicGate.fromString(spec.gate_name) orelse continue;
-            try variable.logic.applyGate(gate, spec.indices, spec.params);
+        if (circuit.len > std.math.maxInt(i32)) {
+            return error.CircuitLengthOverflow;
         }
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .quantum_circuit, var_name);
-        errdefer history_entry.deinit();
-        if (circuit.len <= std.math.maxInt(i32)) {
-            history_entry.setResultInt(@intCast(circuit.len));
-        } else {
-            history_entry.setResultInt(std.math.maxInt(i32));
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
+
+        const variable = replacement.variables.get(var_name).?;
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .quantum_circuit,
+            var_name,
+        );
+
+        {
+            errdefer history.deinit();
+
+            for (circuit) |spec| {
+                const gate = LogicGate.fromString(spec.gate_name) orelse
+                    return error.UnknownGate;
+
+                try variable.transformIndicesInternal(
+                    gate,
+                    spec.indices,
+                    spec.params,
+                );
+
+                const description = try formatGate(
+                    self.allocator,
+                    gate,
+                    spec.indices,
+                    spec.params,
+                );
+                defer self.allocator.free(description);
+
+                try history.addSecondaryTarget(description);
+            }
+
+            history.setResultInt(@intCast(circuit.len));
+
+            try replacement.appendHistory(history);
         }
-        try self.execution_history.append(history_entry);
+
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
 
         return true;
     }
 
-    pub fn computeRelationalExpression(self: *Self, expression: []const u8) !?[]const u8 {
-        return self.parseExpression(expression);
-    }
+    pub fn computeRelationalExpression(
+        self: *Self,
+        expression: []const u8,
+    ) !?[]const u8 {
+        const replacement = try self.clone();
+        errdefer replacement.deinit();
 
-    fn parseExpression(self: *Self, expression: []const u8) !?[]const u8 {
-        var tokens = ArrayList([]const u8).init(self.allocator);
-        defer tokens.deinit();
+        var operators = ArrayList(ExpressionOperator).init(self.allocator);
+        defer operators.deinit();
 
-        var paren_depth: usize = 0;
-        var token_start: usize = 0;
-        var i: usize = 0;
-        while (i < expression.len) : (i += 1) {
-            const ch = expression[i];
-            if (ch == '(') {
-                paren_depth += 1;
-            } else if (ch == ')') {
-                if (paren_depth > 0) paren_depth -= 1;
-            } else if (ch == ' ' and paren_depth == 0) {
-                if (i > token_start) {
-                    try tokens.append(expression[token_start..i]);
+        var values = ArrayList(ExpressionValue).init(self.allocator);
+        defer values.deinit();
+
+        var requests = ArrayList(EntanglementRequest).init(self.allocator);
+        defer requests.deinit();
+
+        var position: usize = 0;
+        var expecting_operand = true;
+        var consumed_token = false;
+
+        while (position < expression.len) {
+            const byte = expression[position];
+
+            if (std.ascii.isWhitespace(byte)) {
+                position += 1;
+                continue;
+            }
+
+            consumed_token = true;
+
+            if (byte == '(') {
+                if (!expecting_operand) {
+                    return error.MissingOperator;
                 }
-                token_start = i + 1;
+
+                try operators.append(.left_parenthesis);
+                position += 1;
+                continue;
             }
-        }
-        if (token_start < expression.len) {
-            try tokens.append(expression[token_start..]);
-        }
 
-        if (tokens.items.len == 0) return null;
+            if (byte == ')') {
+                if (expecting_operand) {
+                    return error.MissingOperand;
+                }
 
-        if (std.mem.eql(u8, tokens.items[0], "not") or std.mem.eql(u8, tokens.items[0], "NOT")) {
-            if (tokens.items.len < 2) return null;
-            const inner = try self.parseSubExpression(tokens.items[1..]);
-            if (inner == null) return null;
-            const result = try self.allocator.dupe(u8, inner.?);
-            self.allocator.free(inner.?);
-            return result;
-        }
+                var matched = false;
 
-        return self.parseBinaryExpression(tokens.items);
-    }
+                while (operators.items.len != 0) {
+                    const operator = operators.pop().?;
 
-    fn parseSubExpression(self: *Self, tokens: []const []const u8) !?[]const u8 {
-        if (tokens.len == 0) return null;
+                    if (operator == .left_parenthesis) {
+                        matched = true;
+                        break;
+                    }
 
-        if (tokens.len >= 3) {
-            const op_type = RelationalOperationType.fromString(tokens[1]);
-            if (op_type != null) {
-                return self.evaluateBinaryOp(tokens[0], op_type.?, tokens[2]);
+                    try applyExpressionOperator(
+                        self.allocator,
+                        &values,
+                        &requests,
+                        operator,
+                    );
+                }
+
+                if (!matched) {
+                    return error.UnbalancedParentheses;
+                }
+
+                expecting_operand = false;
+                position += 1;
+                continue;
             }
-        }
 
-        if (tokens.len == 1) {
-            const var_name = tokens[0];
-            const variable = self.getVariable(var_name) orelse return null;
-            if (variable.getValue()) |val| {
-                return try self.allocator.dupe(u8, val);
-            }
-        }
+            const start = position;
 
-        return self.parseBinaryExpression(tokens);
-    }
+            while (position < expression.len) : (position += 1) {
+                const current = expression[position];
 
-    fn evaluateBinaryOp(self: *Self, var1_name: []const u8, op_type: RelationalOperationType, var2_name: []const u8) !?[]const u8 {
-        if (op_type == .op_entangle) {
-            _ = try self.entangleVariables(var1_name, var2_name);
-            return try self.allocator.dupe(u8, "true");
-        }
-
-        const result_var = try self.relationalOperation(var1_name, var2_name, op_type);
-        if (result_var) |rv| {
-            if (rv.getValue()) |val| {
-                return try self.allocator.dupe(u8, val);
-            }
-        }
-
-        return null;
-    }
-
-    fn parseBinaryExpression(self: *Self, tokens: []const []const u8) !?[]const u8 {
-        if (tokens.len < 3) {
-            if (tokens.len == 1) {
-                const var_name = tokens[0];
-                const variable = self.getVariable(var_name) orelse return null;
-                if (variable.getValue()) |val| {
-                    return try self.allocator.dupe(u8, val);
+                if (std.ascii.isWhitespace(current) or
+                    current == '(' or current == ')')
+                {
+                    break;
                 }
             }
-            return null;
+
+            const token = expression[start..position];
+
+            if (ExpressionOperator.fromString(token)) |operator| {
+                if (operator == .logical_not) {
+                    if (!expecting_operand) {
+                        return error.UnexpectedUnaryOperator;
+                    }
+
+                    try operators.append(operator);
+                    continue;
+                }
+
+                if (expecting_operand) {
+                    return error.MissingOperand;
+                }
+
+                while (operators.items.len != 0) {
+                    const top = operators.items[
+                        operators.items.len - 1
+                    ];
+
+                    if (top == .left_parenthesis or
+                        top.precedence() < operator.precedence())
+                    {
+                        break;
+                    }
+
+                    _ = operators.pop();
+
+                    try applyExpressionOperator(
+                        self.allocator,
+                        &values,
+                        &requests,
+                        top,
+                    );
+                }
+
+                try operators.append(operator);
+                expecting_operand = true;
+                continue;
+            }
+
+            if (!expecting_operand) {
+                return error.MissingOperator;
+            }
+
+            if (replacement.variables.get(token)) |variable| {
+                const state = variable.getCurrentState() orelse
+                    return error.UninitializedVariable;
+
+                try validateState(state);
+
+                try values.append(.{
+                    .state = state,
+                    .name = variable.name,
+                });
+            } else if (parseBoolean(token)) |boolean| {
+                try values.append(.{
+                    .state = QuantumState.initBasis(
+                        boolean,
+                        0.0,
+                        0.0,
+                    ),
+                    .name = null,
+                });
+            } else {
+                return error.VariableNotFound;
+            }
+
+            expecting_operand = false;
         }
 
-        var best_op_idx: ?usize = null;
-        var best_precedence: u8 = 0;
-        for (tokens, 0..) |token, idx| {
-            if (idx == 0) continue;
-            const op = RelationalOperationType.fromString(token) orelse continue;
-            const precedence: u8 = switch (op) {
-                .op_and => 3,
-                .op_xor => 2,
-                .op_or => 1,
-                .op_entangle => 0,
-            };
-            if (best_op_idx == null or precedence > best_precedence) {
-                best_op_idx = idx;
-                best_precedence = precedence;
-            }
+        if (!consumed_token) return null;
+
+        if (expecting_operand) {
+            return error.MissingOperand;
         }
 
-        if (best_op_idx) |op_idx| {
-            const op_type = RelationalOperationType.fromString(tokens[op_idx]) orelse return null;
-            var left_result: ?[]const u8 = null;
-            var right_result: ?[]const u8 = null;
+        while (operators.items.len != 0) {
+            const operator = operators.pop().?;
 
-            if (op_idx > 1) {
-                left_result = try self.parseBinaryExpression(tokens[0..op_idx]);
-            }
-            if (tokens.len > op_idx + 2) {
-                right_result = try self.parseBinaryExpression(tokens[op_idx + 1 ..]);
-            }
-
-            const left_name = if (left_result) |lr| lr else tokens[op_idx - 1];
-            const right_name = if (right_result) |rr| rr else tokens[op_idx + 1];
-
-            const result = try self.evaluateBinaryOp(left_name, op_type, right_name);
-
-            if (left_result) |lr| self.allocator.free(lr);
-            if (right_result) |rr| self.allocator.free(rr);
-
-            return result;
+            try applyExpressionOperator(
+                self.allocator,
+                &values,
+                &requests,
+                operator,
+            );
         }
 
-        const var1_name = tokens[0];
-        const operator = tokens[1];
-        const var2_name = tokens[2];
-        const op_type = RelationalOperationType.fromString(operator) orelse return null;
-        return self.evaluateBinaryOp(var1_name, op_type, var2_name);
+        if (values.items.len != 1) {
+            return error.InvalidExpression;
+        }
+
+        const result = try serializeState(
+            self.allocator,
+            values.items[0].state,
+        );
+        errdefer self.allocator.free(result);
+
+        for (requests.items) |request| {
+            try replacement.entangleInternal(
+                request.left,
+                request.right,
+            );
+        }
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .relational_expression,
+            expression,
+        );
+
+        {
+            errdefer history.deinit();
+
+            try history.setResultValue(result);
+            try replacement.appendHistory(history);
+        }
+
+        try replacement.refreshGraph();
+
+        self.commit(replacement);
+
+        return result;
     }
 
     pub fn variableCount(self: *const Self) usize {
@@ -1063,72 +2781,260 @@ pub const ZRuntime = struct {
         return self.execution_history.items.len;
     }
 
-    pub fn getExecutionHistoryEntry(self: *const Self, index: usize) ?ExecutionHistoryEntry {
+    pub fn getExecutionHistoryEntry(
+        self: *const Self,
+        index: usize,
+    ) !?ExecutionHistoryEntry {
         if (index >= self.execution_history.items.len) {
             return null;
         }
-        return self.execution_history.items[index];
+
+        return try self.execution_history.items[index].clone(
+            self.allocator,
+        );
     }
 
     pub fn clearExecutionHistory(self: *Self) void {
         for (self.execution_history.items) |*entry| {
             entry.deinit();
         }
+
         self.execution_history.clearRetainingCapacity();
     }
 
     pub fn reset(self: *Self) !void {
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
-        }
-        self.variables.clearRetainingCapacity();
+        const replacement = try Self.init(self.allocator);
 
-        for (self.variable_name_storage.items) |name| {
-            self.allocator.free(name);
-        }
-        self.variable_name_storage.clearRetainingCapacity();
-
-        self.clearExecutionHistory();
-
-        try self.global_graph.clear();
-        self.global_logic.reset();
+        self.commit(replacement);
     }
 
-    pub fn getAllVariableNames(self: *const Self, allocator: Allocator) !ArrayList([]const u8) {
+    pub fn getAllVariableNames(
+        self: *const Self,
+        allocator: Allocator,
+    ) !ArrayList([]const u8) {
         var names = ArrayList([]const u8).init(allocator);
-        errdefer {
-            for (names.items) |n| {
-                allocator.free(n);
-            }
-            names.deinit();
+        errdefer freeStrings(&names, allocator);
+
+        try names.ensureTotalCapacity(self.variables.count());
+
+        var iterator = self.variables.iterator();
+
+        while (iterator.next()) |entry| {
+            try appendString(
+                &names,
+                allocator,
+                entry.key_ptr.*,
+            );
         }
-        var iter = self.variables.iterator();
-        while (iter.next()) |entry| {
-            const name_copy = try allocator.dupe(u8, entry.key_ptr.*);
-            errdefer allocator.free(name_copy);
-            try names.append(name_copy);
-        }
+
+        std.mem.sort([]const u8, names.items, {}, lessString);
+
         return names;
+    }
+
+    pub fn freeVariableNames(
+        names: *ArrayList([]const u8),
+        allocator: Allocator,
+    ) void {
+        freeStrings(names, allocator);
     }
 
     pub fn hasVariable(self: *const Self, name: []const u8) bool {
         return self.variables.contains(name);
     }
 
-    pub fn applyGlobalQuantumGate(self: *Self, gate: LogicGate, qubit_indices: []const usize, params: ?[]const f64) !void {
-        try self.global_logic.applyGate(gate, qubit_indices, params);
+    pub fn applyGlobalQuantumGate(
+        self: *Self,
+        gate: LogicGate,
+        qubit_indices: []const usize,
+        params: ?[]const f64,
+    ) !void {
+        const replacement = try cloneLogic(
+            self.allocator,
+            self.global_logic,
+        );
+        errdefer destroyLogic(self.allocator, replacement);
+
+        try executeGate(
+            replacement,
+            gate,
+            qubit_indices,
+            params,
+        );
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .global_gate,
+            "global",
+        );
+        errdefer history.deinit();
+
+        const description = try formatGate(
+            self.allocator,
+            gate,
+            qubit_indices,
+            params,
+        );
+        defer self.allocator.free(description);
+
+        try history.setOperationType(gate.toString());
+        try history.setResultValue(description);
+
+        try self.execution_history.ensureUnusedCapacity(1);
+
+        const previous = self.global_logic;
+        self.global_logic = replacement;
+
+        self.execution_history.appendAssumeCapacity(history);
+
+        destroyLogic(self.allocator, previous);
     }
 
-    pub fn initializeGlobalQubit(self: *Self, amp_real: f64, amp_imag: f64, phase: f64) !usize {
-        return self.global_logic.initializeState(amp_real, amp_imag, 0.0, 0.0, phase);
+    pub fn initializeGlobalQubit(
+        self: *Self,
+        amp_real: f64,
+        amp_imag: f64,
+        phase: f64,
+    ) !usize {
+        if (!std.math.isFinite(amp_real) or
+            !std.math.isFinite(amp_imag) or
+            !std.math.isFinite(phase))
+        {
+            return error.InvalidQuantumState;
+        }
+
+        const probability = amp_real * amp_real +
+            amp_imag * amp_imag;
+
+        if (!std.math.isFinite(probability) or probability > 1.0) {
+            return error.InvalidQuantumState;
+        }
+
+        const beta = @sqrt(1.0 - probability);
+
+        return self.initializeGlobalState(
+            amp_real,
+            amp_imag,
+            beta * @cos(phase),
+            beta * @sin(phase),
+            phase,
+        );
     }
 
-    pub fn measureGlobalQubit(self: *Self, qubit_index: usize) MeasurementResult {
-        return self.global_logic.measure(qubit_index);
+    pub fn initializeGlobalState(
+        self: *Self,
+        alpha_real: f64,
+        alpha_imag: f64,
+        beta_real: f64,
+        beta_imag: f64,
+        phase: f64,
+    ) !usize {
+        var state = QuantumState.init(
+            alpha_real,
+            alpha_imag,
+            beta_real,
+            beta_imag,
+            phase,
+            0.0,
+        );
+
+        try normalizeState(&state);
+
+        const replacement = try cloneLogic(
+            self.allocator,
+            self.global_logic,
+        );
+        errdefer destroyLogic(self.allocator, replacement);
+
+        const index = try appendQuantumState(replacement, state);
+
+        const index_string = try std.fmt.allocPrint(
+            self.allocator,
+            "{d}",
+            .{index},
+        );
+        defer self.allocator.free(index_string);
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .global_initialize,
+            index_string,
+        );
+        errdefer history.deinit();
+
+        const value = try serializeState(self.allocator, state);
+        defer self.allocator.free(value);
+
+        try history.setResultValue(value);
+
+        try self.execution_history.ensureUnusedCapacity(1);
+
+        const previous = self.global_logic;
+        self.global_logic = replacement;
+
+        self.execution_history.appendAssumeCapacity(history);
+
+        destroyLogic(self.allocator, previous);
+
+        return index;
+    }
+
+    pub fn measureGlobalQubit(
+        self: *Self,
+        qubit_index: usize,
+    ) !MeasurementResult {
+        const state = self.global_logic.getState(qubit_index) orelse
+            return error.InvalidQubitIndex;
+
+        try validateState(state);
+
+        const replacement = try cloneLogic(
+            self.allocator,
+            self.global_logic,
+        );
+        errdefer destroyLogic(self.allocator, replacement);
+
+        const result = replacement.measure(qubit_index);
+
+        try validateState(result.collapsed_state);
+
+        const index_string = try std.fmt.allocPrint(
+            self.allocator,
+            "{d}",
+            .{qubit_index},
+        );
+        defer self.allocator.free(index_string);
+
+        var history = try ExecutionHistoryEntry.init(
+            self.allocator,
+            .global_measure,
+            index_string,
+        );
+        errdefer history.deinit();
+
+        try history.setMeasurement(result);
+
+        try self.execution_history.ensureUnusedCapacity(1);
+
+        const previous = self.global_logic;
+        self.global_logic = replacement;
+
+        self.execution_history.appendAssumeCapacity(history);
+
+        destroyLogic(self.allocator, previous);
+
+        return result;
     }
 
     pub fn globalQubitCount(self: *const Self) usize {
         return self.global_logic.stateCount();
+    }
+
+    pub fn synchronizeGlobalGraph(self: *Self) !void {
+        try self.refreshGraph();
+    }
+
+    pub fn freeReturnedString(self: *const Self, value: []const u8) void {
+        self.allocator.free(value);
     }
 };
