@@ -1,1134 +1,3102 @@
 const std = @import("std");
-const ArrayList = std.ArrayList;
 const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
 const StringHashMap = std.StringHashMap;
 const Complex = std.math.Complex;
 
 const nsir = @import("nsir_core.zig");
+const chaos = @import("chaos_core.zig");
+
 const SelfSimilarRelationalGraph = nsir.SelfSimilarRelationalGraph;
 const Node = nsir.Node;
-const Edge = nsir.Edge;
-const EdgeQuality = nsir.EdgeQuality;
-const Qubit = nsir.Qubit;
+const DataFlowAnalyzer = chaos.DataFlowAnalyzer;
 
-const quantum = @import("quantum_logic.zig");
-const RelationalQuantumLogic = quantum.RelationalQuantumLogic;
-const LogicGate = quantum.LogicGate;
-const QuantumState = quantum.QuantumState;
-const MeasurementResult = quantum.MeasurementResult;
+const TAU: f64 = 2.0 * std.math.pi;
+const NORMALIZATION_TOLERANCE: f64 = 1.0e-12;
 
-pub const HistoryEntryType = enum(u8) {
-    assign = 0,
-    transform = 1,
-    relate = 2,
-    measure = 3,
-    entangle = 4,
+fn safeTimestampI64(timestamp: i128) i64 {
+    const minimum: i128 = std.math.minInt(i64);
+    const maximum: i128 = std.math.maxInt(i64);
 
-    pub fn toString(self: HistoryEntryType) []const u8 {
-        return switch (self) {
-            .assign => "assign",
-            .transform => "transform",
-            .relate => "relate",
-            .measure => "measure",
-            .entangle => "entangle",
+    return @intCast(std.math.clamp(timestamp, minimum, maximum));
+}
+
+fn checkedAdd(a: usize, b: usize) !usize {
+    const result = @addWithOverflow(a, b);
+
+    if (result[1] != 0) {
+        return error.CounterOverflow;
+    }
+
+    return result[0];
+}
+
+fn checkedFloat(value: f128) !f64 {
+    const maximum: f128 = std.math.floatMax(f64);
+
+    if (!std.math.isFinite(value)) {
+        return error.NumericalOverflow;
+    }
+
+    if (value > maximum or value < -maximum) {
+        return error.NumericalOverflow;
+    }
+
+    return @floatCast(value);
+}
+
+fn wrapPhase(phase: f64) f64 {
+    const wrapped = @mod(phase, TAU);
+
+    if (wrapped == 0.0 or wrapped >= TAU) {
+        return 0.0;
+    }
+
+    return wrapped;
+}
+
+fn stringLessThan(
+    _: void,
+    left: []const u8,
+    right: []const u8,
+) bool {
+    return std.mem.order(u8, left, right) == .lt;
+}
+
+pub const SignalState = struct {
+    amplitude: f64,
+    phase: f64,
+    frequency: f64,
+    timestamp: i128,
+
+    const Self = @This();
+
+    pub fn init(
+        amplitude: f64,
+        phase: f64,
+        frequency: f64,
+    ) !Self {
+        return initAt(
+            amplitude,
+            phase,
+            frequency,
+            std.time.nanoTimestamp(),
+        );
+    }
+
+    pub fn initAt(
+        amplitude: f64,
+        phase: f64,
+        frequency: f64,
+        timestamp: i128,
+    ) !Self {
+        const signal = Self{
+            .amplitude = amplitude,
+            .phase = phase,
+            .frequency = frequency,
+            .timestamp = timestamp,
         };
+
+        return signal.canonicalized();
+    }
+
+    pub fn validate(self: *const Self) !void {
+        if (!std.math.isFinite(self.amplitude)) {
+            return error.InvalidAmplitude;
+        }
+
+        if (self.amplitude < 0.0) {
+            return error.InvalidAmplitude;
+        }
+
+        if (!std.math.isFinite(self.phase)) {
+            return error.InvalidPhase;
+        }
+
+        if (!std.math.isFinite(self.frequency)) {
+            return error.InvalidFrequency;
+        }
+    }
+
+    pub fn canonicalized(self: Self) !Self {
+        try self.validate();
+
+        var result = self;
+
+        result.phase = wrapPhase(result.phase);
+
+        if (result.amplitude == 0.0) {
+            result.amplitude = 0.0;
+        }
+
+        if (result.frequency == 0.0) {
+            result.frequency = 0.0;
+        }
+
+        return result;
+    }
+
+    fn advancePhase(
+        self: *Self,
+        delta_time: f128,
+    ) !void {
+        try self.validate();
+
+        if (!std.math.isFinite(delta_time) or delta_time < 0.0) {
+            return error.InvalidTimeInterval;
+        }
+
+        const cycles = @as(f128, self.frequency) * delta_time;
+
+        if (!std.math.isFinite(cycles)) {
+            return error.NumericalOverflow;
+        }
+
+        const fractional_cycles: f64 = @floatCast(
+            @mod(cycles, @as(f128, 1.0)),
+        );
+
+        const next_phase =
+            wrapPhase(self.phase) + TAU * fractional_cycles;
+
+        if (!std.math.isFinite(next_phase)) {
+            return error.NumericalOverflow;
+        }
+
+        self.phase = wrapPhase(next_phase);
+    }
+
+    pub fn advance(
+        self: *Self,
+        delta_time: f64,
+    ) !void {
+        try self.advancePhase(@as(f128, delta_time));
+
+        self.timestamp = std.time.nanoTimestamp();
+    }
+
+    pub fn timestampI64(self: *const Self) i64 {
+        return safeTimestampI64(self.timestamp);
+    }
+
+    pub fn combine(
+        self: *const Self,
+        other: *const Self,
+    ) !Self {
+        const left = try self.*.canonicalized();
+        const right = try other.*.canonicalized();
+
+        if (left.frequency != right.frequency) {
+            return error.IncompatibleFrequencies;
+        }
+
+        var sum = Phasor{};
+
+        sum.add(left);
+        sum.add(right);
+
+        return sum.toSignal(
+            left.frequency,
+            @max(left.timestamp, right.timestamp),
+        );
+    }
+
+    pub fn getComplexRepresentation(
+        self: *const Self,
+    ) Complex(f64) {
+        return Complex(f64).init(
+            self.amplitude * @cos(self.phase),
+            self.amplitude * @sin(self.phase),
+        );
     }
 };
 
-pub const HistoryEntry = struct {
-    entry_type: HistoryEntryType,
-    value: []const u8,
-    timestamp: i128,
+const Phasor = struct {
+    real: f128 = 0.0,
+    imaginary: f128 = 0.0,
+
+    const Self = @This();
+
+    fn add(
+        self: *Self,
+        signal: SignalState,
+    ) void {
+        const amplitude: f128 = signal.amplitude;
+
+        self.real += amplitude * @as(f128, @cos(signal.phase));
+        self.imaginary += amplitude * @as(f128, @sin(signal.phase));
+    }
+
+    fn scale(self: *const Self) f128 {
+        return @max(
+            @abs(self.real),
+            @abs(self.imaginary),
+        );
+    }
+
+    fn phase(self: *const Self) f64 {
+        const magnitude_scale = self.scale();
+
+        if (magnitude_scale == 0.0) {
+            return 0.0;
+        }
+
+        const real: f64 = @floatCast(
+            self.real / magnitude_scale,
+        );
+
+        const imaginary: f64 = @floatCast(
+            self.imaginary / magnitude_scale,
+        );
+
+        return wrapPhase(
+            std.math.atan2(imaginary, real),
+        );
+    }
+
+    fn magnitude(self: *const Self) !f64 {
+        if (!std.math.isFinite(self.real) or
+            !std.math.isFinite(self.imaginary))
+        {
+            return error.NumericalOverflow;
+        }
+
+        const magnitude_scale = self.scale();
+
+        if (magnitude_scale == 0.0) {
+            return 0.0;
+        }
+
+        const real: f64 = @floatCast(
+            self.real / magnitude_scale,
+        );
+
+        const imaginary: f64 = @floatCast(
+            self.imaginary / magnitude_scale,
+        );
+
+        const normalized_magnitude = @sqrt(
+            real * real + imaginary * imaginary,
+        );
+
+        return checkedFloat(
+            magnitude_scale *
+                @as(f128, normalized_magnitude),
+        );
+    }
+
+    fn toSignal(
+        self: *const Self,
+        frequency: f64,
+        timestamp: i128,
+    ) !SignalState {
+        return SignalState.initAt(
+            try self.magnitude(),
+            self.phase(),
+            frequency,
+            timestamp,
+        );
+    }
+};
+
+pub const ActivationTraceSummary = struct {
+    activation_count: usize,
+    retained_signal_count: usize,
+    first_activation_time: i128,
+    last_activation_time: i128,
+    average_amplitude: f64,
+    average_frequency: f64,
+    duration: i128,
+
+    const Self = @This();
+
+    pub fn getAverageAmplitude(self: *const Self) f64 {
+        return self.average_amplitude;
+    }
+
+    pub fn getAverageFrequency(self: *const Self) f64 {
+        return self.average_frequency;
+    }
+
+    pub fn getDuration(self: *const Self) i128 {
+        return self.duration;
+    }
+};
+
+pub const ActivationTrace = struct {
+    node_id: []const u8,
+    signal_history: ArrayList(SignalState),
+    activation_count: usize,
+    first_activation_time: i128,
+    last_activation_time: i128,
+    amplitude_sum: f128,
+    frequency_sum: f128,
+    history_limit: ?usize,
+    history_start: usize,
     allocator: Allocator,
 
     const Self = @This();
 
-    pub fn init(allocator: Allocator, entry_type: HistoryEntryType, value: []const u8) !Self {
-        return Self{
-            .entry_type = entry_type,
-            .value = try allocator.dupe(u8, value),
-            .timestamp = @truncate(std.time.nanoTimestamp()),
-            .allocator = allocator,
-        };
+    pub fn init(
+        allocator: Allocator,
+        node_id: []const u8,
+    ) !Self {
+        return initWithLimit(allocator, node_id, null);
     }
 
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.value);
-    }
-
-    pub fn clone(self: *const Self, allocator: Allocator) !Self {
-        return Self{
-            .entry_type = self.entry_type,
-            .value = try allocator.dupe(u8, self.value),
-            .timestamp = self.timestamp,
-            .allocator = allocator,
-        };
-    }
-};
-
-pub const ExecutionAction = enum(u8) {
-    create_variable = 0,
-    delete_variable = 1,
-    relational_operation = 2,
-    entangle_variables = 3,
-    propagate_information = 4,
-    fractal_transform = 5,
-    measure = 6,
-    quantum_circuit = 7,
-    relational_expression = 8,
-
-    pub fn toString(self: ExecutionAction) []const u8 {
-        return switch (self) {
-            .create_variable => "create_variable",
-            .delete_variable => "delete_variable",
-            .relational_operation => "relational_operation",
-            .entangle_variables => "entangle_variables",
-            .propagate_information => "propagate_information",
-            .fractal_transform => "fractal_transform",
-            .measure => "measure",
-            .quantum_circuit => "quantum_circuit",
-            .relational_expression => "relational_expression",
-        };
-    }
-};
-
-pub const ExecutionHistoryEntry = struct {
-    action: ExecutionAction,
-    primary_target: []const u8,
-    secondary_targets: ArrayList([]const u8),
-    operation_type: ?[]const u8,
-    result_value: ?[]const u8,
-    result_int: ?i32,
-    result_float: ?f64,
-    timestamp: i128,
-    allocator: Allocator,
-
-    const Self = @This();
-
-    pub fn init(allocator: Allocator, action: ExecutionAction, primary_target: []const u8) !Self {
-        return Self{
-            .action = action,
-            .primary_target = try allocator.dupe(u8, primary_target),
-            .secondary_targets = ArrayList([]const u8).init(allocator),
-            .operation_type = null,
-            .result_value = null,
-            .result_int = null,
-            .result_float = null,
-            .timestamp = @truncate(std.time.nanoTimestamp()),
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.primary_target);
-        for (self.secondary_targets.items) |target| {
-            self.allocator.free(target);
-        }
-        self.secondary_targets.deinit();
-        if (self.operation_type) |op| {
-            self.allocator.free(op);
-        }
-        if (self.result_value) |rv| {
-            self.allocator.free(rv);
-        }
-    }
-
-    pub fn addSecondaryTarget(self: *Self, target: []const u8) !void {
-        const target_copy = try self.allocator.dupe(u8, target);
-        errdefer self.allocator.free(target_copy);
-        try self.secondary_targets.append(target_copy);
-    }
-
-    pub fn setOperationType(self: *Self, op_type: []const u8) !void {
-        if (self.operation_type) |existing| {
-            self.allocator.free(existing);
-        }
-        self.operation_type = try self.allocator.dupe(u8, op_type);
-    }
-
-    pub fn setResultValue(self: *Self, value: []const u8) !void {
-        if (self.result_value) |existing| {
-            self.allocator.free(existing);
-        }
-        self.result_value = try self.allocator.dupe(u8, value);
-    }
-
-    pub fn setResultInt(self: *Self, value: i32) void {
-        self.result_int = value;
-    }
-
-    pub fn setResultFloat(self: *Self, value: f64) void {
-        self.result_float = value;
-    }
-
-    pub fn clone(self: *const Self, allocator: Allocator) !Self {
-        const primary_target_copy = try allocator.dupe(u8, self.primary_target);
-        errdefer allocator.free(primary_target_copy);
-
-        var new_entry = Self{
-            .action = self.action,
-            .primary_target = primary_target_copy,
-            .secondary_targets = ArrayList([]const u8).init(allocator),
-            .operation_type = null,
-            .result_value = null,
-            .result_int = self.result_int,
-            .result_float = self.result_float,
-            .timestamp = self.timestamp,
-            .allocator = allocator,
-        };
-        errdefer {
-            for (new_entry.secondary_targets.items) |t| {
-                allocator.free(t);
+    pub fn initWithLimit(
+        allocator: Allocator,
+        node_id: []const u8,
+        history_limit: ?usize,
+    ) !Self {
+        if (history_limit) |limit| {
+            if (limit == 0) {
+                return error.InvalidHistoryLimit;
             }
-            new_entry.secondary_targets.deinit();
         }
 
-        for (self.secondary_targets.items) |target| {
-            try new_entry.addSecondaryTarget(target);
-        }
+        const owned_node_id = try allocator.dupe(u8, node_id);
 
-        if (self.operation_type) |op| {
-            new_entry.operation_type = try allocator.dupe(u8, op);
-        }
-        errdefer if (new_entry.operation_type) |op2| {
-            allocator.free(op2);
-        };
-
-        if (self.result_value) |rv| {
-            new_entry.result_value = try allocator.dupe(u8, rv);
-        }
-
-        return new_entry;
-    }
-};
-
-pub const ZVariable = struct {
-    name: []const u8,
-    graph: *SelfSimilarRelationalGraph,
-    logic: *RelationalQuantumLogic,
-    history: ArrayList(HistoryEntry),
-    creation_order: ArrayList([]const u8),
-    allocator: Allocator,
-    owns_graph: bool,
-    owns_logic: bool,
-
-    const Self = @This();
-
-    pub fn init(allocator: Allocator, name: []const u8) !*Self {
-        const self = try allocator.create(Self);
-        errdefer allocator.destroy(self);
-
-        const graph = try allocator.create(SelfSimilarRelationalGraph);
-        errdefer allocator.destroy(graph);
-        graph.* = try SelfSimilarRelationalGraph.init(allocator);
-        errdefer graph.deinit();
-
-        const logic = try allocator.create(RelationalQuantumLogic);
-        errdefer allocator.destroy(logic);
-        logic.* = RelationalQuantumLogic.init(allocator);
-        errdefer logic.deinit();
-
-        const name_copy = try allocator.dupe(u8, name);
-        errdefer allocator.free(name_copy);
-
-        self.* = Self{
-            .name = name_copy,
-            .graph = graph,
-            .logic = logic,
-            .history = ArrayList(HistoryEntry).init(allocator),
-            .creation_order = ArrayList([]const u8).init(allocator),
+        return Self{
+            .node_id = owned_node_id,
+            .signal_history = ArrayList(SignalState).init(allocator),
+            .activation_count = 0,
+            .first_activation_time = 0,
+            .last_activation_time = 0,
+            .amplitude_sum = 0.0,
+            .frequency_sum = 0.0,
+            .history_limit = history_limit,
+            .history_start = 0,
             .allocator = allocator,
-            .owns_graph = true,
-            .owns_logic = true,
         };
-
-        return self;
-    }
-
-    pub fn initWithValue(allocator: Allocator, name: []const u8, initial_value: []const u8) !*Self {
-        const self = try Self.init(allocator, name);
-        errdefer self.deinit();
-        try self.assign(initial_value);
-        return self;
     }
 
     pub fn deinit(self: *Self) void {
-        self.allocator.free(self.name);
+        self.signal_history.deinit();
+        self.allocator.free(self.node_id);
 
-        for (self.history.items) |*entry| {
-            entry.deinit();
-        }
-        self.history.deinit();
-
-        for (self.creation_order.items) |order_id| {
-            self.allocator.free(order_id);
-        }
-        self.creation_order.deinit();
-
-        if (self.owns_graph) {
-            self.graph.deinit();
-            self.allocator.destroy(self.graph);
-        }
-
-        if (self.owns_logic) {
-            self.logic.deinit();
-            self.allocator.destroy(self.logic);
-        }
-
-        self.allocator.destroy(self);
+        self.* = undefined;
     }
 
-    pub fn assign(self: *Self, value: []const u8) !void {
-        const node_id = try self.graph.encodeInformation(value);
+    fn prepareAdditional(
+        self: *Self,
+        additional: usize,
+    ) !void {
+        _ = try checkedAdd(
+            self.activation_count,
+            additional,
+        );
 
-        const node_id_copy = try self.allocator.dupe(u8, node_id);
-        errdefer self.allocator.free(node_id_copy);
-        try self.creation_order.append(node_id_copy);
+        const required_capacity = if (self.history_limit) |limit|
+            try checkedAdd(
+                self.signal_history.items.len,
+                @min(
+                    additional,
+                    limit - self.signal_history.items.len,
+                ),
+            )
+        else
+            try checkedAdd(
+                self.signal_history.items.len,
+                additional,
+            );
 
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(value);
-        const hash_val = hasher.final();
-        const hash_f = @as(f64, @floatFromInt(hash_val % 10000)) * 0.001;
-        const amp_real = @cos(hash_f);
-        const amp_imag = @sin(hash_f);
-
-        _ = try self.logic.initializeState(amp_real, amp_imag, 0.0, 0.0, 0.0);
-
-        var history_entry = try HistoryEntry.init(self.allocator, .assign, value);
-        errdefer history_entry.deinit();
-        try self.history.append(history_entry);
+        try self.signal_history.ensureTotalCapacity(
+            required_capacity,
+        );
     }
 
-    pub fn getValue(self: *const Self) ?[]const u8 {
-        if (self.creation_order.items.len == 0) {
-            return null;
+    fn recordPrepared(
+        self: *Self,
+        signal: SignalState,
+    ) void {
+        if (self.activation_count == 0) {
+            self.first_activation_time = signal.timestamp;
+            self.last_activation_time = signal.timestamp;
+        } else {
+            self.first_activation_time = @min(
+                self.first_activation_time,
+                signal.timestamp,
+            );
+
+            self.last_activation_time = @max(
+                self.last_activation_time,
+                signal.timestamp,
+            );
         }
 
-        const latest_node_id = self.creation_order.items[self.creation_order.items.len - 1];
-        return self.graph.decodeInformation(latest_node_id);
-    }
+        if (self.history_limit) |limit| {
+            if (self.signal_history.items.len == limit) {
+                self.signal_history.items[self.history_start] =
+                    signal;
 
-    pub fn getLatestNodeId(self: *const Self) ?[]const u8 {
-        if (self.creation_order.items.len == 0) {
-            return null;
+                self.history_start =
+                    if (self.history_start + 1 == limit)
+                        0
+                    else
+                        self.history_start + 1;
+            } else {
+                self.signal_history.appendAssumeCapacity(signal);
+            }
+        } else {
+            self.signal_history.appendAssumeCapacity(signal);
         }
 
-        return self.creation_order.items[self.creation_order.items.len - 1];
+        self.activation_count += 1;
+        self.amplitude_sum += @as(f128, signal.amplitude);
+        self.frequency_sum += @as(f128, signal.frequency);
     }
 
-    pub fn relateTo(self: *Self, other: *const Self, relationship_type: EdgeQuality) !void {
-        if (self.graph.nodeCount() == 0 or other.graph.nodeCount() == 0) {
+    pub fn recordSignal(
+        self: *Self,
+        signal: SignalState,
+    ) !void {
+        const validated = try signal.canonicalized();
+
+        try self.prepareAdditional(1);
+
+        self.recordPrepared(validated);
+    }
+
+    pub fn getAverageAmplitude(self: *const Self) f64 {
+        if (self.activation_count == 0) {
+            return 0.0;
+        }
+
+        return @floatCast(
+            self.amplitude_sum /
+                @as(f128, @floatFromInt(self.activation_count)),
+        );
+    }
+
+    pub fn getAverageFrequency(self: *const Self) f64 {
+        if (self.activation_count == 0) {
+            return 0.0;
+        }
+
+        return @floatCast(
+            self.frequency_sum /
+                @as(f128, @floatFromInt(self.activation_count)),
+        );
+    }
+
+    pub fn getDuration(self: *const Self) i128 {
+        if (self.activation_count == 0) {
+            return 0;
+        }
+
+        return self.last_activation_time -|
+            self.first_activation_time;
+    }
+
+    pub fn getSummary(self: *const Self) ActivationTraceSummary {
+        return .{
+            .activation_count = self.activation_count,
+            .retained_signal_count = self.signal_history.items.len,
+            .first_activation_time = self.first_activation_time,
+            .last_activation_time = self.last_activation_time,
+            .average_amplitude = self.getAverageAmplitude(),
+            .average_frequency = self.getAverageFrequency(),
+            .duration = self.getDuration(),
+        };
+    }
+
+    pub fn copyHistory(
+        self: *const Self,
+        allocator: Allocator,
+    ) ![]SignalState {
+        const length = self.signal_history.items.len;
+        const result = try allocator.alloc(SignalState, length);
+
+        if (length == 0) {
+            return result;
+        }
+
+        const tail_length = length - self.history_start;
+
+        for (result, 0..) |*destination, index| {
+            const source_index = if (index < tail_length)
+                self.history_start + index
+            else
+                index - tail_length;
+
+            destination.* =
+                self.signal_history.items[source_index];
+        }
+
+        return result;
+    }
+
+    pub fn clone(
+        self: *const Self,
+        allocator: Allocator,
+    ) !Self {
+        var result = try Self.initWithLimit(
+            allocator,
+            self.node_id,
+            self.history_limit,
+        );
+
+        errdefer result.deinit();
+
+        try result.signal_history.appendSlice(
+            self.signal_history.items,
+        );
+
+        result.activation_count = self.activation_count;
+        result.first_activation_time = self.first_activation_time;
+        result.last_activation_time = self.last_activation_time;
+        result.amplitude_sum = self.amplitude_sum;
+        result.frequency_sum = self.frequency_sum;
+        result.history_start = self.history_start;
+
+        return result;
+    }
+};
+
+pub const PropagationStatistics = struct {
+    total_steps: usize,
+    total_activations: usize,
+    unique_nodes_activated: usize,
+    delivered_transmissions: usize,
+    pending_transmissions: usize,
+    active_signal_components: usize,
+    average_signal_amplitude: f64,
+    average_propagation_speed: f64,
+    total_propagation_time: i128,
+    total_simulation_time: f128,
+    total_traversed_hops: usize,
+    total_transmission_time: f128,
+
+    pub fn init() PropagationStatistics {
+        return .{
+            .total_steps = 0,
+            .total_activations = 0,
+            .unique_nodes_activated = 0,
+            .delivered_transmissions = 0,
+            .pending_transmissions = 0,
+            .active_signal_components = 0,
+            .average_signal_amplitude = 0.0,
+            .average_propagation_speed = 0.0,
+            .total_propagation_time = 0,
+            .total_simulation_time = 0.0,
+            .total_traversed_hops = 0,
+            .total_transmission_time = 0.0,
+        };
+    }
+};
+
+pub const InferenceMode = enum {
+    independent,
+    cumulative,
+};
+
+const QuantumState = struct {
+    a_real: f64,
+    a_imaginary: f64,
+    b_real: f64,
+    b_imaginary: f64,
+    phase: f64,
+
+    const Self = @This();
+
+    fn capture(node: *const Node) Self {
+        return .{
+            .a_real = node.qubit.a.re,
+            .a_imaginary = node.qubit.a.im,
+            .b_real = node.qubit.b.re,
+            .b_imaginary = node.qubit.b.im,
+            .phase = node.phase,
+        };
+    }
+
+    fn isFinite(self: *const Self) bool {
+        return std.math.isFinite(self.a_real) and
+            std.math.isFinite(self.a_imaginary) and
+            std.math.isFinite(self.b_real) and
+            std.math.isFinite(self.b_imaginary) and
+            std.math.isFinite(self.phase);
+    }
+
+    fn componentScale(self: *const Self) f64 {
+        return @max(
+            @max(
+                @abs(self.a_real),
+                @abs(self.a_imaginary),
+            ),
+            @max(
+                @abs(self.b_real),
+                @abs(self.b_imaginary),
+            ),
+        );
+    }
+
+    fn normalized(self: Self) !Self {
+        if (!self.isFinite()) {
+            return error.InvalidQuantumState;
+        }
+
+        const scale = self.componentScale();
+
+        if (scale == 0.0) {
+            return error.ZeroQuantumNorm;
+        }
+
+        var result = self;
+
+        result.a_real /= scale;
+        result.a_imaginary /= scale;
+        result.b_real /= scale;
+        result.b_imaginary /= scale;
+
+        const norm = @sqrt(
+            result.a_real * result.a_real +
+                result.a_imaginary * result.a_imaginary +
+                result.b_real * result.b_real +
+                result.b_imaginary * result.b_imaginary,
+        );
+
+        if (!std.math.isFinite(norm) or norm == 0.0) {
+            return error.InvalidQuantumState;
+        }
+
+        result.a_real /= norm;
+        result.a_imaginary /= norm;
+        result.b_real /= norm;
+        result.b_imaginary /= norm;
+        result.phase = wrapPhase(result.phase);
+
+        return result;
+    }
+
+    fn rotatedTo(
+        self: Self,
+        target_phase: f64,
+    ) !Self {
+        if (!std.math.isFinite(target_phase)) {
+            return error.InvalidPhase;
+        }
+
+        var result = try self.normalized();
+
+        const normalized_target = wrapPhase(target_phase);
+        const delta = normalized_target - result.phase;
+
+        const cosine = @cos(delta);
+        const sine = @sin(delta);
+
+        const a_real = result.a_real;
+        const a_imaginary = result.a_imaginary;
+        const b_real = result.b_real;
+        const b_imaginary = result.b_imaginary;
+
+        result.a_real =
+            a_real * cosine - a_imaginary * sine;
+
+        result.a_imaginary =
+            a_real * sine + a_imaginary * cosine;
+
+        result.b_real =
+            b_real * cosine - b_imaginary * sine;
+
+        result.b_imaginary =
+            b_real * sine + b_imaginary * cosine;
+
+        result.phase = normalized_target;
+
+        return result.normalized();
+    }
+
+    fn isNormalized(
+        self: *const Self,
+        tolerance: f64,
+    ) bool {
+        if (!self.isFinite()) {
+            return false;
+        }
+
+        const scale = self.componentScale();
+
+        if (scale == 0.0 or scale > 1.0 + tolerance) {
+            return false;
+        }
+
+        const a_real = self.a_real / scale;
+        const a_imaginary = self.a_imaginary / scale;
+        const b_real = self.b_real / scale;
+        const b_imaginary = self.b_imaginary / scale;
+
+        const norm = scale * @sqrt(
+            a_real * a_real +
+                a_imaginary * a_imaginary +
+                b_real * b_real +
+                b_imaginary * b_imaginary,
+        );
+
+        return std.math.isFinite(norm) and
+            @abs(norm - 1.0) <= tolerance;
+    }
+
+    fn apply(
+        self: *const Self,
+        node: *Node,
+    ) void {
+        node.qubit.a.re = self.a_real;
+        node.qubit.a.im = self.a_imaginary;
+        node.qubit.b.re = self.b_real;
+        node.qubit.b.im = self.b_imaginary;
+        node.phase = self.phase;
+    }
+};
+
+const NodeTrace = struct {
+    trace: ActivationTrace,
+    original_state: QuantumState,
+};
+
+const Emission = struct {
+    node_id: []const u8,
+    signal: SignalState,
+};
+
+const Transmission = struct {
+    node_id: []const u8,
+    signal: SignalState,
+    sent_at: f128,
+    arrival_at: f128,
+    travel_duration: f128,
+};
+
+const PreparedUpdate = struct {
+    node_id: []const u8,
+    node: *Node,
+    state: QuantumState,
+    first_signal: usize,
+    end_signal: usize,
+    new_trace: ?NodeTrace,
+};
+
+fn emissionLessThan(
+    _: void,
+    left: Emission,
+    right: Emission,
+) bool {
+    const order = std.mem.order(
+        u8,
+        left.node_id,
+        right.node_id,
+    );
+
+    if (order != .eq) {
+        return order == .lt;
+    }
+
+    if (left.signal.frequency != right.signal.frequency) {
+        return left.signal.frequency < right.signal.frequency;
+    }
+
+    if (left.signal.phase != right.signal.phase) {
+        return left.signal.phase < right.signal.phase;
+    }
+
+    if (left.signal.amplitude != right.signal.amplitude) {
+        return left.signal.amplitude < right.signal.amplitude;
+    }
+
+    return left.signal.timestamp < right.signal.timestamp;
+}
+
+fn clearEmissions(
+    allocator: Allocator,
+    emissions: *ArrayList(Emission),
+) void {
+    for (emissions.items) |emission| {
+        allocator.free(emission.node_id);
+    }
+
+    emissions.clearRetainingCapacity();
+}
+
+fn deinitEmissions(
+    allocator: Allocator,
+    emissions: *ArrayList(Emission),
+) void {
+    clearEmissions(allocator, emissions);
+    emissions.deinit();
+}
+
+fn clearTransmissions(
+    allocator: Allocator,
+    transmissions: *ArrayList(Transmission),
+) void {
+    for (transmissions.items) |transmission| {
+        allocator.free(transmission.node_id);
+    }
+
+    transmissions.clearRetainingCapacity();
+}
+
+fn deinitTransmissions(
+    allocator: Allocator,
+    transmissions: *ArrayList(Transmission),
+) void {
+    clearTransmissions(allocator, transmissions);
+    transmissions.deinit();
+}
+
+fn deinitPreparedUpdates(
+    updates: *ArrayList(PreparedUpdate),
+) void {
+    for (updates.items) |*update| {
+        if (update.new_trace) |*new_trace| {
+            new_trace.trace.deinit();
+        }
+    }
+
+    updates.deinit();
+}
+
+fn analyzerIdentifier(node_id: []const u8) [16]u8 {
+    var identifier = [_]u8{0} ** 16;
+
+    std.mem.writeInt(
+        u64,
+        identifier[0..8],
+        std.hash_map.hashString(node_id),
+        .little,
+    );
+
+    return identifier;
+}
+
+pub const SignalPropagationEngine = struct {
+    graph: *SelfSimilarRelationalGraph,
+    flow_analyzer: *DataFlowAnalyzer,
+    activation_traces: StringHashMap(NodeTrace),
+    active_signals: ArrayList(Emission),
+    pending_transmissions: ArrayList(Transmission),
+    analyzer_queue: ArrayList([16]u8),
+    analyzer_head: usize,
+    analyzer_uncertain: bool,
+    time_step: f64,
+    current_time: f128,
+    propagation_speed: f64,
+    statistics: PropagationStatistics,
+    amplitude_sum: f128,
+    history_limit: ?usize,
+    inference_mode: InferenceMode,
+    default_inference_steps: usize,
+    busy: bool,
+    allocator: Allocator,
+
+    const Self = @This();
+
+    pub const DEFAULT_TIME_STEP: f64 = 0.01;
+    pub const DEFAULT_PROPAGATION_SPEED: f64 = 1.0;
+    pub const DEFAULT_INFERENCE_STEPS: usize = 5;
+
+    pub fn init(
+        allocator: Allocator,
+        graph: *SelfSimilarRelationalGraph,
+        analyzer: *DataFlowAnalyzer,
+    ) Self {
+        return .{
+            .graph = graph,
+            .flow_analyzer = analyzer,
+            .activation_traces = StringHashMap(NodeTrace).init(
+                allocator,
+            ),
+            .active_signals = ArrayList(Emission).init(allocator),
+            .pending_transmissions =
+                ArrayList(Transmission).init(allocator),
+            .analyzer_queue = ArrayList([16]u8).init(allocator),
+            .analyzer_head = 0,
+            .analyzer_uncertain = false,
+            .time_step = DEFAULT_TIME_STEP,
+            .current_time = 0.0,
+            .propagation_speed = DEFAULT_PROPAGATION_SPEED,
+            .statistics = PropagationStatistics.init(),
+            .amplitude_sum = 0.0,
+            .history_limit = null,
+            .inference_mode = .independent,
+            .default_inference_steps = DEFAULT_INFERENCE_STEPS,
+            .busy = false,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *Self) void {
+        if (self.busy) {
+            @panic("Cannot destroy an active propagation engine");
+        }
+
+        self.clearActivationTraces();
+
+        self.activation_traces.deinit();
+
+        deinitEmissions(
+            self.allocator,
+            &self.active_signals,
+        );
+
+        deinitTransmissions(
+            self.allocator,
+            &self.pending_transmissions,
+        );
+
+        self.analyzer_queue.deinit();
+
+        self.* = undefined;
+    }
+
+    fn enter(self: *Self) !void {
+        if (self.busy) {
+            return error.ReentrantOperation;
+        }
+
+        self.busy = true;
+    }
+
+    fn leave(self: *Self) void {
+        self.busy = false;
+    }
+
+    fn clearActivationTraces(self: *Self) void {
+        var iterator = self.activation_traces.iterator();
+
+        while (iterator.next()) |entry| {
+            entry.value_ptr.trace.deinit();
+        }
+
+        self.activation_traces.clearRetainingCapacity();
+    }
+
+    pub fn setTimeStep(
+        self: *Self,
+        delta_time: f64,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        if (!std.math.isFinite(delta_time) or delta_time <= 0.0) {
+            return error.InvalidTimeStep;
+        }
+
+        self.time_step = delta_time;
+    }
+
+    pub fn setPropagationSpeed(
+        self: *Self,
+        speed: f64,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        if (!std.math.isFinite(speed) or speed <= 0.0) {
+            return error.InvalidPropagationSpeed;
+        }
+
+        self.propagation_speed = speed;
+    }
+
+    pub fn setHistoryLimit(
+        self: *Self,
+        limit: ?usize,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        if (limit) |value| {
+            if (value == 0) {
+                return error.InvalidHistoryLimit;
+            }
+        }
+
+        if (self.activation_traces.count() != 0) {
+            return error.HistoryAlreadyInitialized;
+        }
+
+        self.history_limit = limit;
+    }
+
+    pub fn setInferenceMode(
+        self: *Self,
+        mode: InferenceMode,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        self.inference_mode = mode;
+    }
+
+    pub fn setDefaultInferenceSteps(
+        self: *Self,
+        steps: usize,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        self.default_inference_steps = steps;
+    }
+
+    pub fn getPendingAnalyzerCount(self: *const Self) usize {
+        return self.analyzer_queue.items.len -
+            self.analyzer_head;
+    }
+
+    pub fn hasUncertainAnalyzerDelivery(
+        self: *const Self,
+    ) bool {
+        return self.analyzer_uncertain;
+    }
+
+    fn drainAnalyzerLocked(self: *Self) !void {
+        if (self.analyzer_uncertain) {
+            return error.AnalyzerDeliveryUncertain;
+        }
+
+        while (self.analyzer_head < self.analyzer_queue.items.len) {
+            const identifier =
+                self.analyzer_queue.items[self.analyzer_head];
+
+            self.flow_analyzer.recordAccess(
+                identifier,
+                0,
+            ) catch |err| {
+                self.analyzer_uncertain = true;
+
+                return err;
+            };
+
+            self.analyzer_head += 1;
+        }
+
+        self.analyzer_queue.clearRetainingCapacity();
+        self.analyzer_head = 0;
+    }
+
+    pub fn flushAnalyzer(self: *Self) !void {
+        try self.enter();
+        defer self.leave();
+
+        try self.drainAnalyzerLocked();
+    }
+
+    pub fn resolveAnalyzerFailure(
+        self: *Self,
+        access_was_recorded: bool,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        if (!self.analyzer_uncertain) {
+            return error.NoUncertainAnalyzerDelivery;
+        }
+
+        if (self.analyzer_head >= self.analyzer_queue.items.len) {
+            return error.InvalidAnalyzerQueueState;
+        }
+
+        if (access_was_recorded) {
+            self.analyzer_head += 1;
+        }
+
+        self.analyzer_uncertain = false;
+
+        try self.drainAnalyzerLocked();
+    }
+
+    fn prepareUpdates(
+        self: *Self,
+        emissions: []const Emission,
+        updates: *ArrayList(PreparedUpdate),
+    ) !void {
+        _ = try checkedAdd(
+            self.statistics.total_activations,
+            emissions.len,
+        );
+
+        try updates.ensureTotalCapacity(emissions.len);
+
+        try self.analyzer_queue.ensureUnusedCapacity(
+            emissions.len,
+        );
+
+        var new_trace_count: usize = 0;
+        var index: usize = 0;
+
+        while (index < emissions.len) {
+            const node_id = emissions[index].node_id;
+
+            if (!self.activation_traces.contains(node_id)) {
+                new_trace_count = try checkedAdd(
+                    new_trace_count,
+                    1,
+                );
+            }
+
+            index += 1;
+
+            while (index < emissions.len and
+                std.mem.eql(
+                    u8,
+                    node_id,
+                    emissions[index].node_id,
+                ))
+            {
+                index += 1;
+            }
+        }
+
+        const additional_capacity = std.math.cast(
+            u32,
+            new_trace_count,
+        ) orelse return error.CapacityOverflow;
+
+        if (additional_capacity >
+            std.math.maxInt(u32) -
+                self.activation_traces.count())
+        {
+            return error.CapacityOverflow;
+        }
+
+        try self.activation_traces.ensureUnusedCapacity(
+            additional_capacity,
+        );
+
+        index = 0;
+
+        while (index < emissions.len) {
+            const first = index;
+            const node_id = emissions[first].node_id;
+
+            var combined = Phasor{};
+
+            while (index < emissions.len and
+                std.mem.eql(
+                    u8,
+                    node_id,
+                    emissions[index].node_id,
+                ))
+            {
+                combined.add(emissions[index].signal);
+                index += 1;
+            }
+
+            const node = self.graph.getNode(node_id) orelse
+                return error.NodeNotFound;
+
+            const original_state = QuantumState.capture(node);
+
+            const target_phase =
+                if (combined.scale() == 0.0)
+                    original_state.phase
+                else
+                    combined.phase();
+
+            const next_state = try original_state.rotatedTo(
+                target_phase,
+            );
+
+            var update = PreparedUpdate{
+                .node_id = node_id,
+                .node = node,
+                .state = next_state,
+                .first_signal = first,
+                .end_signal = index,
+                .new_trace = null,
+            };
+
+            errdefer {
+                if (update.new_trace) |*new_trace| {
+                    new_trace.trace.deinit();
+                }
+            }
+
+            const additional_signals = index - first;
+
+            if (self.activation_traces.getPtr(node_id)) |existing| {
+                try existing.trace.prepareAdditional(
+                    additional_signals,
+                );
+            } else {
+                update.new_trace = .{
+                    .trace = try ActivationTrace.initWithLimit(
+                        self.allocator,
+                        node_id,
+                        self.history_limit,
+                    ),
+                    .original_state = original_state,
+                };
+
+                if (update.new_trace) |*new_trace| {
+                    try new_trace.trace.prepareAdditional(
+                        additional_signals,
+                    );
+                }
+            }
+
+            updates.appendAssumeCapacity(update);
+        }
+    }
+
+    fn commitUpdates(
+        self: *Self,
+        emissions: []const Emission,
+        updates: []PreparedUpdate,
+    ) void {
+        for (updates) |*update| {
+            if (update.new_trace) |new_trace| {
+                self.activation_traces.putAssumeCapacityNoClobber(
+                    new_trace.trace.node_id,
+                    new_trace,
+                );
+
+                update.new_trace = null;
+            }
+
+            const node_trace = self.activation_traces.getPtr(
+                update.node_id,
+            ).?;
+
+            for (
+                emissions[update.first_signal..update.end_signal]
+            ) |emission| {
+                node_trace.trace.recordPrepared(
+                    emission.signal,
+                );
+
+                self.amplitude_sum +=
+                    @as(f128, emission.signal.amplitude);
+
+                self.statistics.total_activations += 1;
+
+                self.analyzer_queue.appendAssumeCapacity(
+                    analyzerIdentifier(update.node_id),
+                );
+            }
+
+            update.state.apply(update.node);
+        }
+
+        self.refreshStatistics();
+    }
+
+    fn refreshStatistics(self: *Self) void {
+        self.statistics.unique_nodes_activated =
+            self.activation_traces.count();
+
+        self.statistics.pending_transmissions =
+            self.pending_transmissions.items.len;
+
+        self.statistics.active_signal_components =
+            self.active_signals.items.len;
+
+        self.statistics.total_simulation_time =
+            self.current_time;
+
+        self.statistics.average_signal_amplitude =
+            if (self.statistics.total_activations == 0)
+                0.0
+            else
+                @floatCast(
+                    self.amplitude_sum /
+                        @as(
+                            f128,
+                            @floatFromInt(
+                                self.statistics.total_activations,
+                            ),
+                        ),
+                );
+    }
+
+    fn initiateLocked(
+        self: *Self,
+        source_node_id: []const u8,
+        initial_signal: SignalState,
+    ) !void {
+        try self.drainAnalyzerLocked();
+
+        const signal = try initial_signal.canonicalized();
+
+        _ = self.graph.getNode(source_node_id) orelse
+            return error.NodeNotFound;
+
+        if (signal.amplitude == 0.0) {
             return;
         }
 
-        const self_node_id_ref = self.getLatestNodeId() orelse return;
-        const other_node_id_ref = other.getLatestNodeId() orelse return;
+        var emissions = ArrayList(Emission).init(self.allocator);
 
-        const self_node_id = try self.allocator.dupe(u8, self_node_id_ref);
-        defer self.allocator.free(self_node_id);
-
-        const other_node_id = try self.allocator.dupe(u8, other_node_id_ref);
-        defer self.allocator.free(other_node_id);
-
-        const self_qubit = self.graph.getQuantumState(self_node_id) orelse Qubit.initBasis0();
-        const other_qubit = other.graph.getQuantumState(other_node_id) orelse Qubit.initBasis0();
-        const self_state = self_qubit.a;
-        const other_state = other_qubit.a;
-        const other_conj = other_state.conjugate();
-        const correlation = self_state.mul(other_conj);
-
-        const weight = correlation.magnitude();
-        const fractal_dim = if (self.graph.edgeCount() > 0 and self.graph.nodeCount() > 0) blk: {
-            var sum_dim: f64 = 0.0;
-            var count: usize = 0;
-            var eit = self.graph.edges.iterator();
-            while (eit.next()) |entry| {
-                for (entry.value_ptr.items) |e| {
-                    sum_dim += e.fractal_dimension;
-                    count += 1;
-                }
-            }
-            break :blk if (count > 0) sum_dim / @as(f64, @floatFromInt(count)) else 1.0;
-        } else 1.0;
-
-        if (self.graph.getNodeConst(other_node_id) == null) {
-            if (other.graph.getNodeConst(other_node_id)) |other_node| {
-                const cloned = try other_node.clone(self.allocator);
-                try self.graph.addNode(cloned);
-            }
-        }
-
-        const edge = try Edge.init(
+        defer deinitEmissions(
             self.allocator,
-            self_node_id,
-            other_node_id,
-            relationship_type,
-            weight,
-            correlation,
-            fractal_dim,
+            &emissions,
         );
-        try self.graph.addEdge(self_node_id, other_node_id, edge);
 
-        if (self.logic.stateCount() > 0 and other.logic.stateCount() > 0) {
-            const other_states_start = self.logic.stateCount();
-            for (other.logic.states.items) |state| {
-                try self.logic.states.append(state.clone());
-            }
-            if (other_states_start > 0 and other_states_start < self.logic.stateCount()) {
-                try self.logic.entangle(other_states_start - 1, other_states_start);
-            }
-        }
+        try emissions.ensureTotalCapacity(1);
 
-        var buf: [128]u8 = undefined;
-        const relate_str = std.fmt.bufPrint(&buf, "relate:{s}:{s}", .{ self_node_id, other_node_id }) catch "relate";
-        var history_entry = try HistoryEntry.init(self.allocator, .relate, relate_str);
-        errdefer history_entry.deinit();
-        try self.history.append(history_entry);
+        const owned_node_id = try self.allocator.dupe(
+            u8,
+            source_node_id,
+        );
+
+        emissions.appendAssumeCapacity(.{
+            .node_id = owned_node_id,
+            .signal = signal,
+        });
+
+        try self.active_signals.ensureUnusedCapacity(1);
+
+        var updates = ArrayList(PreparedUpdate).init(
+            self.allocator,
+        );
+
+        defer deinitPreparedUpdates(&updates);
+
+        try self.prepareUpdates(
+            emissions.items,
+            &updates,
+        );
+
+        self.commitUpdates(
+            emissions.items,
+            updates.items,
+        );
+
+        self.active_signals.appendAssumeCapacity(
+            emissions.items[0],
+        );
+
+        emissions.clearRetainingCapacity();
+
+        self.refreshStatistics();
+
+        try self.drainAnalyzerLocked();
     }
 
-    pub fn transform(self: *Self, gate: LogicGate, params: ?[]const f64) !void {
-        if (self.logic.stateCount() > 0) {
-            const indices = [_]usize{self.logic.stateCount() - 1};
-            try self.logic.applyGate(gate, &indices, params);
-        }
-
-        var history_entry = try HistoryEntry.init(self.allocator, .transform, gate.toString());
-        errdefer history_entry.deinit();
-        try self.history.append(history_entry);
-    }
-
-    pub fn measure(self: *Self) MeasurementResult {
-        if (self.logic.stateCount() > 0) {
-            const result = self.logic.measure(self.logic.stateCount() - 1);
-
-            var buf: [64]u8 = undefined;
-            const measure_str = std.fmt.bufPrint(&buf, "result:{d}:prob0:{d:.6}", .{ result.result, result.probability_zero }) catch "measure";
-            var history_entry = HistoryEntry.init(self.allocator, .measure, measure_str) catch {
-                return result;
-            };
-            self.history.append(history_entry) catch {
-                history_entry.deinit();
-            };
-
-            return result;
-        }
-
-        return MeasurementResult{
-            .result = 0,
-            .probability_zero = 1.0,
-            .probability_one = 0.0,
-            .collapsed_state = QuantumState.init(1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-        };
-    }
-
-    pub fn getTopologySignature(self: *const Self) ![]const u8 {
-        return self.graph.getTopologyHashHex();
-    }
-
-    pub fn getFractalDimension(self: *const Self) f64 {
-        const node_count = self.graph.nodeCount();
-        const edge_count = self.graph.edgeCount();
-        if (node_count == 0) return 0.0;
-        if (edge_count == 0) return @max(1.0, @as(f64, @floatFromInt(node_count)) / @as(f64, @floatFromInt(@max(node_count, 1))));
-        var total_fractal_dim: f64 = 0.0;
-        var edge_iter = self.graph.edges.iterator();
-        while (edge_iter.next()) |entry| {
-            for (entry.value_ptr.items) |edge| {
-                total_fractal_dim += edge.fractal_dimension;
-            }
-        }
-        if (total_fractal_dim > 0.0 and edge_count > 0) {
-            return total_fractal_dim / @as(f64, @floatFromInt(edge_count));
-        }
-        const ratio = @as(f64, @floatFromInt(edge_count)) / @as(f64, @floatFromInt(node_count));
-        if (ratio <= 1.0) return 1.0;
-        const dim = std.math.log2(ratio) + 1.0;
-        return @max(1.0, dim);
-    }
-
-    pub fn historyCount(self: *const Self) usize {
-        return self.history.items.len;
-    }
-
-    pub fn getHistoryEntry(self: *const Self, index: usize) ?HistoryEntry {
-        if (index >= self.history.items.len) {
-            return null;
-        }
-        return self.history.items[index];
-    }
-
-    pub fn clearHistory(self: *Self) void {
-        for (self.history.items) |*entry| {
-            entry.deinit();
-        }
-        self.history.clearRetainingCapacity();
-    }
-
-    pub fn copyStatesFrom(self: *Self, other: *const Self) !void {
-        for (other.logic.states.items) |state| {
-            try self.logic.states.append(state.clone());
-        }
-    }
-};
-
-pub const RelationalOperationType = enum(u8) {
-    op_and = 0,
-    op_or = 1,
-    op_xor = 2,
-    op_entangle = 3,
-
-    pub fn toString(self: RelationalOperationType) []const u8 {
-        return switch (self) {
-            .op_and => "and",
-            .op_or => "or",
-            .op_xor => "xor",
-            .op_entangle => "entangle",
-        };
-    }
-
-    pub fn fromString(s: []const u8) ?RelationalOperationType {
-        if (std.ascii.eqlIgnoreCase(s, "and")) return .op_and;
-        if (std.ascii.eqlIgnoreCase(s, "or")) return .op_or;
-        if (std.ascii.eqlIgnoreCase(s, "xor")) return .op_xor;
-        if (std.ascii.eqlIgnoreCase(s, "entangle")) return .op_entangle;
-        return null;
-    }
-
-    pub fn toGate(self: RelationalOperationType) ?LogicGate {
-        return switch (self) {
-            .op_and => .RELATIONAL_AND,
-            .op_or => .RELATIONAL_OR,
-            .op_xor => .RELATIONAL_XOR,
-            .op_entangle => null,
-        };
-    }
-};
-
-pub const VariableState = struct {
-    name: []const u8,
-    value: ?[]const u8,
-    node_count: usize,
-    edge_count: usize,
-    fractal_dimension: f64,
-    topology_hash: []const u8,
-    state_count: usize,
-    history_count: usize,
-};
-
-pub const SystemState = struct {
-    variable_count: usize,
-    total_nodes: usize,
-    total_edges: usize,
-    average_fractal_dimension: f64,
-    execution_history_length: usize,
-    variables: ArrayList(VariableState),
-    allocator: Allocator,
-
-    const Self = @This();
-
-    pub fn init(allocator: Allocator) Self {
-        return Self{
-            .variable_count = 0,
-            .total_nodes = 0,
-            .total_edges = 0,
-            .average_fractal_dimension = 0.0,
-            .execution_history_length = 0,
-            .variables = ArrayList(VariableState).init(allocator),
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *Self) void {
-        for (self.variables.items) |vs| {
-            self.allocator.free(vs.name);
-            if (vs.value) |v| {
-                self.allocator.free(v);
-            }
-            self.allocator.free(vs.topology_hash);
-        }
-        self.variables.deinit();
-    }
-};
-
-pub const GateSpec = struct {
-    gate_name: []const u8,
-    indices: []const usize,
-    params: ?[]const f64,
-};
-
-pub const ZRuntime = struct {
-    variables: StringHashMap(*ZVariable),
-    global_graph: *SelfSimilarRelationalGraph,
-    global_logic: *RelationalQuantumLogic,
-    execution_history: ArrayList(ExecutionHistoryEntry),
-    allocator: Allocator,
-    variable_name_storage: ArrayList([]const u8),
-
-    const Self = @This();
-
-    pub fn init(allocator: Allocator) !*Self {
-        const self = try allocator.create(Self);
-        errdefer allocator.destroy(self);
-
-        const global_graph = try allocator.create(SelfSimilarRelationalGraph);
-        errdefer allocator.destroy(global_graph);
-        global_graph.* = try SelfSimilarRelationalGraph.init(allocator);
-        errdefer global_graph.deinit();
-
-        const global_logic = try allocator.create(RelationalQuantumLogic);
-        errdefer allocator.destroy(global_logic);
-        global_logic.* = RelationalQuantumLogic.init(allocator);
-        errdefer global_logic.deinit();
-
-        self.* = Self{
-            .variables = StringHashMap(*ZVariable).init(allocator),
-            .global_graph = global_graph,
-            .global_logic = global_logic,
-            .execution_history = ArrayList(ExecutionHistoryEntry).init(allocator),
-            .allocator = allocator,
-            .variable_name_storage = ArrayList([]const u8).init(allocator),
-        };
-
-        return self;
-    }
-
-    pub fn deinit(self: *Self) void {
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
-        }
-        self.variables.deinit();
-
-        for (self.variable_name_storage.items) |name| {
-            self.allocator.free(name);
-        }
-        self.variable_name_storage.deinit();
-
-        for (self.execution_history.items) |*entry| {
-            entry.deinit();
-        }
-        self.execution_history.deinit();
-
-        self.global_graph.deinit();
-        self.allocator.destroy(self.global_graph);
-
-        self.global_logic.deinit();
-        self.allocator.destroy(self.global_logic);
-
-        self.allocator.destroy(self);
-    }
-
-    pub fn createVariable(self: *Self, name: []const u8, initial_value: ?[]const u8) !*ZVariable {
-        if (self.variables.contains(name)) {
-            const existing = self.variables.get(name).?;
-            existing.deinit();
-            _ = self.variables.remove(name);
-            var i: usize = 0;
-            while (i < self.variable_name_storage.items.len) {
-                if (std.mem.eql(u8, self.variable_name_storage.items[i], name)) {
-                    self.allocator.free(self.variable_name_storage.items[i]);
-                    _ = self.variable_name_storage.swapRemove(i);
-                    break;
-                }
-                i += 1;
-            }
-        }
-
-        const var_ptr = if (initial_value) |val|
-            try ZVariable.initWithValue(self.allocator, name, val)
-        else
-            try ZVariable.init(self.allocator, name);
-        errdefer var_ptr.deinit();
-
-        const name_copy = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(name_copy);
-
-        try self.variable_name_storage.append(name_copy);
-
-        try self.variables.put(name_copy, var_ptr);
-
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .create_variable, name);
-        errdefer history_entry.deinit();
-        if (initial_value) |val| {
-            try history_entry.setResultValue(val);
-        }
-        try self.execution_history.append(history_entry);
-
-        return var_ptr;
-    }
-
-    pub fn getVariable(self: *Self, name: []const u8) ?*ZVariable {
-        return self.variables.get(name);
-    }
-
-    pub fn getVariableConst(self: *const Self, name: []const u8) ?*const ZVariable {
-        if (self.variables.get(name)) |v| {
-            return v;
-        }
-        return null;
-    }
-
-    pub fn deleteVariable(self: *Self, name: []const u8) bool {
-        if (self.variables.fetchRemove(name)) |kv| {
-            kv.value.deinit();
-
-            var i: usize = 0;
-            while (i < self.variable_name_storage.items.len) {
-                if (std.mem.eql(u8, self.variable_name_storage.items[i], name)) {
-                    self.allocator.free(self.variable_name_storage.items[i]);
-                    _ = self.variable_name_storage.swapRemove(i);
-                    break;
-                }
-                i += 1;
-            }
-
-            var history_entry = ExecutionHistoryEntry.init(self.allocator, .delete_variable, name) catch {
-                return true;
-            };
-            self.execution_history.append(history_entry) catch {
-                history_entry.deinit();
-            };
-
-            return true;
-        }
-        return false;
-    }
-
-    pub fn relationalOperation(
+    pub fn initiateSignal(
         self: *Self,
-        var1_name: []const u8,
-        var2_name: []const u8,
-        operation: RelationalOperationType,
-    ) !?*ZVariable {
-        const var1 = self.getVariable(var1_name) orelse return null;
-        const var2 = self.getVariable(var2_name) orelse return null;
+        source_node_id: []const u8,
+        initial_signal: SignalState,
+    ) !void {
+        try self.enter();
+        defer self.leave();
 
-        var result_name_buf: [256]u8 = undefined;
-        const result_name = std.fmt.bufPrint(&result_name_buf, "{s}_{s}_{s}", .{
-            var1_name,
-            operation.toString(),
-            var2_name,
-        }) catch return null;
-
-        const result = try self.createVariable(result_name, null);
-
-        if (operation.toGate()) |gate| {
-            if (var1.logic.stateCount() > 0 and var2.logic.stateCount() > 0) {
-                try result.copyStatesFrom(var1);
-                try result.copyStatesFrom(var2);
-
-                if (result.logic.stateCount() >= 2) {
-                    const indices = [_]usize{ 0, 1 };
-                    try result.logic.applyGate(gate, &indices, null);
-                }
-            }
-        }
-
-        try result.relateTo(var1, .coherent);
-        try result.relateTo(var2, .coherent);
-
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .relational_operation, result_name);
-        errdefer history_entry.deinit();
-        try history_entry.setOperationType(operation.toString());
-        try history_entry.addSecondaryTarget(var1_name);
-        try history_entry.addSecondaryTarget(var2_name);
-        try self.execution_history.append(history_entry);
-
-        return result;
+        try self.initiateLocked(
+            source_node_id,
+            initial_signal,
+        );
     }
 
-    pub fn entangleVariables(self: *Self, var1_name: []const u8, var2_name: []const u8) !bool {
-        const var1 = self.getVariable(var1_name) orelse return false;
-        const var2 = self.getVariable(var2_name) orelse return false;
+    fn lowerBound(
+        emissions: []const Emission,
+        node_id: []const u8,
+    ) usize {
+        var lower: usize = 0;
+        var upper: usize = emissions.len;
 
-        try var1.relateTo(var2, .entangled);
+        while (lower < upper) {
+            const midpoint = lower + (upper - lower) / 2;
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .entangle_variables, var1_name);
-        errdefer history_entry.deinit();
-        try history_entry.addSecondaryTarget(var2_name);
-        try self.execution_history.append(history_entry);
+            if (std.mem.order(
+                u8,
+                emissions[midpoint].node_id,
+                node_id,
+            ) == .lt) {
+                lower = midpoint + 1;
+            } else {
+                upper = midpoint;
+            }
+        }
 
-        return true;
+        return lower;
     }
 
-    pub fn propagateInformation(self: *Self, source_var_name: []const u8, depth: usize) !ArrayList([]const u8) {
-        var affected_vars = ArrayList([]const u8).init(self.allocator);
-        errdefer {
-            for (affected_vars.items) |av| {
-                self.allocator.free(av);
-            }
-            affected_vars.deinit();
+    fn scheduleTransmissions(
+        self: *Self,
+        destination: *ArrayList(Transmission),
+    ) !void {
+        if (self.active_signals.items.len == 0) {
+            return;
         }
 
-        const source_var = self.getVariable(source_var_name) orelse return affected_vars;
-
-        const source_node_id = source_var.getLatestNodeId() orelse return affected_vars;
-
-        var affected_nodes = try source_var.graph.propagateInformation(source_node_id, depth);
-        defer {
-            for (affected_nodes.items) |node_id| {
-                self.allocator.free(node_id);
-            }
-            affected_nodes.deinit();
+        if (!std.math.isFinite(self.propagation_speed) or
+            self.propagation_speed <= 0.0)
+        {
+            return error.InvalidPropagationSpeed;
         }
 
-        var affected_set = StringHashMap(void).init(self.allocator);
-        defer affected_set.deinit();
-        for (affected_nodes.items) |affected_id| {
-            try affected_set.put(affected_id, {});
+        const travel_duration =
+            @as(f128, 1.0) /
+            @as(f128, self.propagation_speed);
+
+        const arrival_time =
+            self.current_time + travel_duration;
+
+        if (!std.math.isFinite(travel_duration) or
+            !std.math.isFinite(arrival_time) or
+            arrival_time <= self.current_time)
+        {
+            return error.InvalidTransmissionTime;
         }
 
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |var_entry| {
-            const var_name = var_entry.key_ptr.*;
-            const variable = var_entry.value_ptr.*;
+        const ordered = try self.allocator.dupe(
+            Emission,
+            self.active_signals.items,
+        );
 
-            if (std.mem.eql(u8, var_name, source_var_name)) {
+        defer self.allocator.free(ordered);
+
+        std.mem.sort(
+            Emission,
+            ordered,
+            {},
+            emissionLessThan,
+        );
+
+        for (ordered) |emission| {
+            _ = self.graph.getNodeConst(
+                emission.node_id,
+            ) orelse return error.NodeNotFound;
+
+            try emission.signal.validate();
+        }
+
+        var edge_iterator = self.graph.edges.iterator();
+
+        while (edge_iterator.next()) |entry| {
+            const source_id = entry.key_ptr.source;
+
+            const first = lowerBound(
+                ordered,
+                source_id,
+            );
+
+            if (first == ordered.len) {
                 continue;
             }
 
-            var node_iter = variable.graph.nodes.iterator();
-            var found = false;
-            while (node_iter.next()) |node_entry| {
-                const node_id = node_entry.key_ptr.*;
-                if (affected_set.contains(node_id)) {
-                    found = true;
-                    break;
+            if (!std.mem.eql(
+                u8,
+                ordered[first].node_id,
+                source_id,
+            )) {
+                continue;
+            }
+
+            var end = first;
+
+            while (end < ordered.len and
+                std.mem.eql(
+                    u8,
+                    ordered[end].node_id,
+                    source_id,
+                ))
+            {
+                end += 1;
+            }
+
+            for (entry.value_ptr.items) |edge| {
+                const weight = edge.weight;
+
+                if (!std.math.isFinite(weight) or
+                    weight < 0.0 or
+                    weight > 1.0)
+                {
+                    return error.InvalidEdgeWeight;
+                }
+
+                if (!std.math.isFinite(
+                    edge.quantum_correlation.re,
+                ) or !std.math.isFinite(
+                    edge.quantum_correlation.im,
+                )) {
+                    return error.InvalidQuantumCorrelation;
+                }
+
+                if (weight == 0.0) {
+                    continue;
+                }
+
+                _ = self.graph.getNodeConst(
+                    edge.target,
+                ) orelse return error.NodeNotFound;
+
+                const phase_shift =
+                    if (edge.quantum_correlation.re == 0.0 and
+                        edge.quantum_correlation.im == 0.0)
+                        0.0
+                    else
+                        std.math.atan2(
+                            edge.quantum_correlation.im,
+                            edge.quantum_correlation.re,
+                        );
+
+                for (ordered[first..end]) |emission| {
+                    var signal = emission.signal;
+
+                    signal.amplitude = try checkedFloat(
+                        @as(f128, signal.amplitude) *
+                            @as(f128, weight),
+                    );
+
+                    if (signal.amplitude == 0.0) {
+                        continue;
+                    }
+
+                    signal.phase = wrapPhase(
+                        signal.phase + phase_shift,
+                    );
+
+                    const target_id = try self.allocator.dupe(
+                        u8,
+                        edge.target,
+                    );
+
+                    errdefer self.allocator.free(target_id);
+
+                    try destination.append(.{
+                        .node_id = target_id,
+                        .signal = signal,
+                        .sent_at = self.current_time,
+                        .arrival_at = arrival_time,
+                        .travel_duration = travel_duration,
+                    });
+                }
+            }
+        }
+    }
+
+    fn collectArrivals(
+        self: *Self,
+        transmissions: []const Transmission,
+        end_time: f128,
+        timestamp: i128,
+        arrivals: *ArrayList(Emission),
+        delivered_count: *usize,
+        transmission_time: *f128,
+    ) !void {
+        for (transmissions) |transmission| {
+            if (transmission.arrival_at > end_time) {
+                continue;
+            }
+
+            _ = self.graph.getNodeConst(
+                transmission.node_id,
+            ) orelse return error.NodeNotFound;
+
+            var signal = transmission.signal;
+
+            const elapsed = end_time - transmission.sent_at;
+
+            try signal.advancePhase(elapsed);
+
+            signal.timestamp = timestamp;
+
+            try arrivals.append(.{
+                .node_id = transmission.node_id,
+                .signal = signal,
+            });
+
+            delivered_count.* = try checkedAdd(
+                delivered_count.*,
+                1,
+            );
+
+            transmission_time.* += transmission.travel_duration;
+
+            if (!std.math.isFinite(transmission_time.*)) {
+                return error.NumericalOverflow;
+            }
+        }
+    }
+
+    fn aggregateArrivals(
+        self: *Self,
+        arrivals: []Emission,
+        destination: *ArrayList(Emission),
+        timestamp: i128,
+    ) !void {
+        std.mem.sort(
+            Emission,
+            arrivals,
+            {},
+            emissionLessThan,
+        );
+
+        try destination.ensureTotalCapacity(arrivals.len);
+
+        var index: usize = 0;
+
+        while (index < arrivals.len) {
+            const first = index;
+            const node_id = arrivals[first].node_id;
+            const frequency = arrivals[first].signal.frequency;
+
+            var combined = Phasor{};
+
+            while (index < arrivals.len and
+                std.mem.eql(
+                    u8,
+                    node_id,
+                    arrivals[index].node_id,
+                ) and
+                arrivals[index].signal.frequency == frequency)
+            {
+                combined.add(arrivals[index].signal);
+                index += 1;
+            }
+
+            const signal = try combined.toSignal(
+                frequency,
+                timestamp,
+            );
+
+            if (signal.amplitude == 0.0) {
+                continue;
+            }
+
+            const owned_node_id = try self.allocator.dupe(
+                u8,
+                node_id,
+            );
+
+            destination.appendAssumeCapacity(.{
+                .node_id = owned_node_id,
+                .signal = signal,
+            });
+        }
+    }
+
+    fn commitTransmissions(
+        self: *Self,
+        new_transmissions: *ArrayList(Transmission),
+        end_time: f128,
+    ) void {
+        var write_index: usize = 0;
+
+        for (self.pending_transmissions.items) |transmission| {
+            if (transmission.arrival_at <= end_time) {
+                self.allocator.free(transmission.node_id);
+            } else {
+                self.pending_transmissions.items[write_index] =
+                    transmission;
+
+                write_index += 1;
+            }
+        }
+
+        self.pending_transmissions.items =
+            self.pending_transmissions.items[0..write_index];
+
+        for (new_transmissions.items) |transmission| {
+            if (transmission.arrival_at <= end_time) {
+                self.allocator.free(transmission.node_id);
+            } else {
+                self.pending_transmissions.appendAssumeCapacity(
+                    transmission,
+                );
+            }
+        }
+
+        new_transmissions.clearRetainingCapacity();
+    }
+
+    fn stepLocked(self: *Self) !void {
+        try self.drainAnalyzerLocked();
+
+        if (!std.math.isFinite(self.time_step) or
+            self.time_step <= 0.0)
+        {
+            return error.InvalidTimeStep;
+        }
+
+        var timer = try std.time.Timer.start();
+
+        const end_time =
+            self.current_time + @as(f128, self.time_step);
+
+        if (!std.math.isFinite(end_time) or
+            end_time <= self.current_time)
+        {
+            return error.SimulationTimeOverflow;
+        }
+
+        const next_step_count = try checkedAdd(
+            self.statistics.total_steps,
+            1,
+        );
+
+        var new_transmissions = ArrayList(Transmission).init(
+            self.allocator,
+        );
+
+        defer deinitTransmissions(
+            self.allocator,
+            &new_transmissions,
+        );
+
+        try self.scheduleTransmissions(
+            &new_transmissions,
+        );
+
+        var arrivals = ArrayList(Emission).init(
+            self.allocator,
+        );
+
+        defer arrivals.deinit();
+
+        var delivered_count: usize = 0;
+        var transmission_time: f128 = 0.0;
+
+        const timestamp = std.time.nanoTimestamp();
+
+        try self.collectArrivals(
+            self.pending_transmissions.items,
+            end_time,
+            timestamp,
+            &arrivals,
+            &delivered_count,
+            &transmission_time,
+        );
+
+        try self.collectArrivals(
+            new_transmissions.items,
+            end_time,
+            timestamp,
+            &arrivals,
+            &delivered_count,
+            &transmission_time,
+        );
+
+        const next_delivered_count = try checkedAdd(
+            self.statistics.delivered_transmissions,
+            delivered_count,
+        );
+
+        const next_traversed_hops = try checkedAdd(
+            self.statistics.total_traversed_hops,
+            delivered_count,
+        );
+
+        const next_transmission_time =
+            self.statistics.total_transmission_time +
+            transmission_time;
+
+        if (!std.math.isFinite(next_transmission_time)) {
+            return error.NumericalOverflow;
+        }
+
+        const next_average_speed =
+            if (next_transmission_time == 0.0)
+                0.0
+            else
+                try checkedFloat(
+                    @as(
+                        f128,
+                        @floatFromInt(next_traversed_hops),
+                    ) / next_transmission_time,
+                );
+
+        var next_active_signals = ArrayList(Emission).init(
+            self.allocator,
+        );
+
+        defer deinitEmissions(
+            self.allocator,
+            &next_active_signals,
+        );
+
+        try self.aggregateArrivals(
+            arrivals.items,
+            &next_active_signals,
+            timestamp,
+        );
+
+        try self.pending_transmissions.ensureUnusedCapacity(
+            new_transmissions.items.len,
+        );
+
+        var updates = ArrayList(PreparedUpdate).init(
+            self.allocator,
+        );
+
+        defer deinitPreparedUpdates(&updates);
+
+        try self.prepareUpdates(
+            next_active_signals.items,
+            &updates,
+        );
+
+        self.commitUpdates(
+            next_active_signals.items,
+            updates.items,
+        );
+
+        self.commitTransmissions(
+            &new_transmissions,
+            end_time,
+        );
+
+        std.mem.swap(
+            ArrayList(Emission),
+            &self.active_signals,
+            &next_active_signals,
+        );
+
+        self.current_time = end_time;
+
+        self.statistics.total_steps =
+            next_step_count;
+
+        self.statistics.delivered_transmissions =
+            next_delivered_count;
+
+        self.statistics.total_traversed_hops =
+            next_traversed_hops;
+
+        self.statistics.total_transmission_time =
+            next_transmission_time;
+
+        self.statistics.average_propagation_speed =
+            next_average_speed;
+
+        self.statistics.total_propagation_time +|=
+            @as(i128, timer.read());
+
+        self.refreshStatistics();
+
+        try self.drainAnalyzerLocked();
+    }
+
+    pub fn propagateStep(self: *Self) !void {
+        try self.enter();
+        defer self.leave();
+
+        try self.stepLocked();
+    }
+
+    fn stepAndNotifyLocked(
+        self: *Self,
+        hooks: ?*const InferenceHooks,
+    ) !void {
+        const previous_step_count =
+            self.statistics.total_steps;
+
+        self.stepLocked() catch |err| {
+            if (self.statistics.total_steps != previous_step_count) {
+                if (hooks) |registered| {
+                    if (registered.on_step_complete) |callback| {
+                        callback(
+                            self,
+                            self.statistics.total_steps,
+                        );
+                    }
                 }
             }
 
-            if (found) {
-                const var_name_copy = try self.allocator.dupe(u8, var_name);
-                try affected_vars.append(var_name_copy);
+            return err;
+        };
+
+        if (hooks) |registered| {
+            if (registered.on_step_complete) |callback| {
+                callback(
+                    self,
+                    self.statistics.total_steps,
+                );
+            }
+        }
+    }
+
+    fn propagateMultipleLocked(
+        self: *Self,
+        number_of_steps: usize,
+        hooks: ?*const InferenceHooks,
+    ) !void {
+        _ = try checkedAdd(
+            self.statistics.total_steps,
+            number_of_steps,
+        );
+
+        var step: usize = 0;
+
+        while (step < number_of_steps) : (step += 1) {
+            try self.stepAndNotifyLocked(hooks);
+        }
+    }
+
+    pub fn propagateMultipleSteps(
+        self: *Self,
+        number_of_steps: usize,
+    ) !void {
+        try self.enter();
+        defer self.leave();
+
+        try self.propagateMultipleLocked(
+            number_of_steps,
+            null,
+        );
+    }
+
+    pub fn getCurrentActivationAmplitude(
+        self: *const Self,
+    ) !f64 {
+        var total: f128 = 0.0;
+
+        for (self.active_signals.items) |emission| {
+            total += @as(f128, emission.signal.amplitude);
+        }
+
+        return checkedFloat(total);
+    }
+
+    pub fn getAverageNodeAmplitude(
+        self: *const Self,
+    ) f64 {
+        const count = self.activation_traces.count();
+
+        if (count == 0) {
+            return 0.0;
+        }
+
+        var total: f128 = 0.0;
+        var iterator = self.activation_traces.iterator();
+
+        while (iterator.next()) |entry| {
+            total += @as(
+                f128,
+                entry.value_ptr.trace.getAverageAmplitude(),
+            );
+        }
+
+        return @floatCast(
+            total / @as(f128, @floatFromInt(count)),
+        );
+    }
+
+    fn runInferenceLocked(
+        self: *Self,
+        source_node_id: []const u8,
+        initial_signal: SignalState,
+        number_of_steps: usize,
+        hooks: ?*const InferenceHooks,
+    ) !f64 {
+        const validated_signal =
+            try initial_signal.canonicalized();
+
+        _ = self.graph.getNode(source_node_id) orelse
+            return error.NodeNotFound;
+
+        if (self.inference_mode == .independent) {
+            try self.resetLocked();
+        }
+
+        _ = try checkedAdd(
+            self.statistics.total_steps,
+            number_of_steps,
+        );
+
+        const previous_activation_count =
+            self.statistics.total_activations;
+
+        self.initiateLocked(
+            source_node_id,
+            validated_signal,
+        ) catch |err| {
+            if (self.statistics.total_activations !=
+                previous_activation_count)
+            {
+                if (hooks) |registered| {
+                    if (registered.on_signal_initiated) |callback| {
+                        callback(
+                            self,
+                            source_node_id,
+                            validated_signal,
+                        );
+                    }
+                }
+            }
+
+            return err;
+        };
+
+        if (hooks) |registered| {
+            if (registered.on_signal_initiated) |callback| {
+                callback(
+                    self,
+                    source_node_id,
+                    validated_signal,
+                );
             }
         }
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .propagate_information, source_var_name);
-        errdefer history_entry.deinit();
-        for (affected_vars.items) |affected_name| {
-            try history_entry.addSecondaryTarget(affected_name);
+        try self.propagateMultipleLocked(
+            number_of_steps,
+            hooks,
+        );
+
+        const result = try self.getCurrentActivationAmplitude();
+
+        if (hooks) |registered| {
+            if (registered.on_propagation_complete) |callback| {
+                callback(self, result);
+            }
         }
-        try self.execution_history.append(history_entry);
-
-        return affected_vars;
-    }
-
-    pub fn applyFractalTransform(self: *Self, var_name: []const u8, depth: i32) !bool {
-        const variable = self.getVariable(var_name) orelse return false;
-
-        const params = [_]f64{@as(f64, @floatFromInt(depth))};
-        try variable.transform(.FRACTAL_TRANSFORM, &params);
-
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .fractal_transform, var_name);
-        errdefer history_entry.deinit();
-        history_entry.setResultInt(depth);
-        try self.execution_history.append(history_entry);
-
-        return true;
-    }
-
-    pub fn measureVariable(self: *Self, var_name: []const u8) !?MeasurementResult {
-        const variable = self.getVariable(var_name) orelse return null;
-
-        const result = variable.measure();
-
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .measure, var_name);
-        errdefer history_entry.deinit();
-        history_entry.setResultInt(result.result);
-        history_entry.setResultFloat(result.probability_zero);
-        try self.execution_history.append(history_entry);
 
         return result;
     }
 
-    pub fn getSystemState(self: *const Self) !SystemState {
-        var state = SystemState.init(self.allocator);
-        errdefer state.deinit();
+    pub fn propagateInferenceSignal(
+        self: *Self,
+        source_node_id: []const u8,
+        initial_signal: SignalState,
+    ) !f64 {
+        try self.enter();
+        defer self.leave();
 
-        state.variable_count = self.variables.count();
-        state.execution_history_length = self.execution_history.items.len;
-
-        var total_fractal: f64 = 0.0;
-
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |entry| {
-            const var_name = entry.key_ptr.*;
-            const variable = entry.value_ptr.*;
-
-            const node_count = variable.graph.nodeCount();
-            const edge_count = variable.graph.edgeCount();
-            const fractal_dim = variable.getFractalDimension();
-            const topo_hash = try variable.getTopologySignature();
-            const current_value = variable.getValue();
-
-            const name_duped = try self.allocator.dupe(u8, var_name);
-            errdefer self.allocator.free(name_duped);
-
-            const value_duped = if (current_value) |v| try self.allocator.dupe(u8, v) else null;
-            errdefer if (value_duped) |vd| {
-                self.allocator.free(vd);
-            };
-
-            const topo_duped = try self.allocator.dupe(u8, topo_hash);
-            errdefer self.allocator.free(topo_duped);
-
-            const var_state = VariableState{
-                .name = name_duped,
-                .value = value_duped,
-                .node_count = node_count,
-                .edge_count = edge_count,
-                .fractal_dimension = fractal_dim,
-                .topology_hash = topo_duped,
-                .state_count = variable.logic.stateCount(),
-                .history_count = variable.historyCount(),
-            };
-
-            try state.variables.append(var_state);
-
-            state.total_nodes += node_count;
-            state.total_edges += edge_count;
-            total_fractal += fractal_dim;
-        }
-
-        if (state.variable_count > 0) {
-            state.average_fractal_dimension = total_fractal / @as(f64, @floatFromInt(state.variable_count));
-        }
-
-        return state;
+        return self.runInferenceLocked(
+            source_node_id,
+            initial_signal,
+            self.default_inference_steps,
+            null,
+        );
     }
 
-    pub fn executeQuantumCircuit(self: *Self, var_name: []const u8, circuit: []const GateSpec) !bool {
-        const variable = self.getVariable(var_name) orelse return false;
+    pub fn propagateForInference(
+        self: *Self,
+        source_node_id: []const u8,
+        initial_signal: SignalState,
+        number_of_steps: usize,
+    ) !f64 {
+        try self.enter();
+        defer self.leave();
 
-        for (circuit) |spec| {
-            const gate = LogicGate.fromString(spec.gate_name) orelse continue;
-            try variable.logic.applyGate(gate, spec.indices, spec.params);
+        return self.runInferenceLocked(
+            source_node_id,
+            initial_signal,
+            number_of_steps,
+            null,
+        );
+    }
+
+    pub fn getActivationTrace(
+        self: *const Self,
+        node_id: []const u8,
+    ) ?ActivationTraceSummary {
+        const node_trace =
+            self.activation_traces.getPtr(node_id) orelse
+            return null;
+
+        return node_trace.trace.getSummary();
+    }
+
+    pub fn getActivationTraceConst(
+        self: *const Self,
+        node_id: []const u8,
+    ) ?ActivationTraceSummary {
+        return self.getActivationTrace(node_id);
+    }
+
+    pub fn copyActivationTrace(
+        self: *const Self,
+        allocator: Allocator,
+        node_id: []const u8,
+    ) !?ActivationTrace {
+        const node_trace =
+            self.activation_traces.getPtr(node_id) orelse
+            return null;
+
+        return try node_trace.trace.clone(allocator);
+    }
+
+    pub fn copySignalHistory(
+        self: *const Self,
+        allocator: Allocator,
+        node_id: []const u8,
+    ) !?[]SignalState {
+        const node_trace =
+            self.activation_traces.getPtr(node_id) orelse
+            return null;
+
+        return try node_trace.trace.copyHistory(allocator);
+    }
+
+    pub fn deinitInferenceActivationMap(
+        map: *StringHashMap(f64),
+    ) void {
+        const allocator = map.allocator;
+
+        var iterator = map.iterator();
+
+        while (iterator.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
         }
 
-        var history_entry = try ExecutionHistoryEntry.init(self.allocator, .quantum_circuit, var_name);
-        errdefer history_entry.deinit();
-        if (circuit.len <= std.math.maxInt(i32)) {
-            history_entry.setResultInt(@intCast(circuit.len));
-        } else {
-            history_entry.setResultInt(std.math.maxInt(i32));
+        map.deinit();
+    }
+
+    pub fn getInferenceActivationMap(
+        self: *const Self,
+        allocator: Allocator,
+    ) !StringHashMap(f64) {
+        var result = StringHashMap(f64).init(allocator);
+
+        errdefer deinitInferenceActivationMap(&result);
+
+        try result.ensureTotalCapacity(
+            self.activation_traces.count(),
+        );
+
+        var iterator = self.activation_traces.iterator();
+
+        while (iterator.next()) |entry| {
+            const key = try allocator.dupe(
+                u8,
+                entry.key_ptr.*,
+            );
+
+            result.putAssumeCapacityNoClobber(
+                key,
+                entry.value_ptr.trace.getAverageAmplitude(),
+            );
         }
-        try self.execution_history.append(history_entry);
+
+        return result;
+    }
+
+    pub fn getStatistics(
+        self: *const Self,
+    ) PropagationStatistics {
+        return self.statistics;
+    }
+
+    pub fn hasPendingPropagation(
+        self: *const Self,
+    ) bool {
+        return self.active_signals.items.len != 0 or
+            self.pending_transmissions.items.len != 0;
+    }
+
+    fn resetLocked(self: *Self) !void {
+        try self.drainAnalyzerLocked();
+
+        var validation_iterator =
+            self.activation_traces.iterator();
+
+        while (validation_iterator.next()) |entry| {
+            _ = self.graph.getNodeConst(
+                entry.key_ptr.*,
+            ) orelse return error.NodeNotFound;
+        }
+
+        var restoration_iterator =
+            self.activation_traces.iterator();
+
+        while (restoration_iterator.next()) |entry| {
+            const node = self.graph.getNode(
+                entry.key_ptr.*,
+            ).?;
+
+            entry.value_ptr.original_state.apply(node);
+        }
+
+        self.clearActivationTraces();
+
+        clearEmissions(
+            self.allocator,
+            &self.active_signals,
+        );
+
+        clearTransmissions(
+            self.allocator,
+            &self.pending_transmissions,
+        );
+
+        self.current_time = 0.0;
+        self.amplitude_sum = 0.0;
+        self.statistics = PropagationStatistics.init();
+    }
+
+    pub fn reset(self: *Self) !void {
+        try self.enter();
+        defer self.leave();
+
+        try self.resetLocked();
+    }
+
+    pub fn resetForInference(self: *Self) !void {
+        try self.reset();
+    }
+
+    fn writeEscapedIdentifier(
+        writer: anytype,
+        identifier: []const u8,
+    ) !void {
+        const hexadecimal = "0123456789abcdef";
+
+        for (identifier) |byte| {
+            if (byte >= 32 and
+                byte <= 126 and
+                byte != '\\' and
+                byte != ',' and
+                byte != ':')
+            {
+                try writer.writeByte(byte);
+            } else {
+                const encoded = [_]u8{
+                    '\\',
+                    'x',
+                    hexadecimal[byte >> 4],
+                    hexadecimal[byte & 0x0f],
+                };
+
+                try writer.writeAll(&encoded);
+            }
+        }
+    }
+
+    pub fn exportActivationPattern(
+        self: *const Self,
+        allocator: Allocator,
+    ) ![]u8 {
+        var buffer = ArrayList(u8).init(allocator);
+
+        errdefer buffer.deinit();
+
+        const identifiers = try allocator.alloc(
+            []const u8,
+            self.activation_traces.count(),
+        );
+
+        defer allocator.free(identifiers);
+
+        var iterator = self.activation_traces.iterator();
+        var index: usize = 0;
+
+        while (iterator.next()) |entry| {
+            identifiers[index] = entry.key_ptr.*;
+            index += 1;
+        }
+
+        std.mem.sort(
+            []const u8,
+            identifiers,
+            {},
+            stringLessThan,
+        );
+
+        const writer = buffer.writer();
+
+        try writer.writeAll(
+            "SignalPropagationEngine Activation Pattern\n",
+        );
+
+        for (identifiers) |node_id| {
+            const node_trace =
+                self.activation_traces.getPtr(node_id).?;
+
+            const trace = &node_trace.trace;
+
+            try writer.writeAll("Node: ");
+
+            try writeEscapedIdentifier(
+                writer,
+                node_id,
+            );
+
+            try writer.print(
+                ", AvgAmp: {d}, AvgFreq: {d}, Count: {d}\n",
+                .{
+                    trace.getAverageAmplitude(),
+                    trace.getAverageFrequency(),
+                    trace.activation_count,
+                },
+            );
+        }
+
+        return buffer.toOwnedSlice();
+    }
+
+    fn verifyNodeNormalization(
+        self: *const Self,
+        node_id: []const u8,
+        tolerance: f64,
+    ) bool {
+        const node = self.graph.getNodeConst(node_id) orelse
+            return false;
+
+        const state = QuantumState.capture(node);
+
+        return state.isNormalized(tolerance);
+    }
+
+    pub fn verifyNormalizationWithTolerance(
+        self: *const Self,
+        tolerance: f64,
+    ) bool {
+        if (!std.math.isFinite(tolerance) or
+            tolerance <= 0.0 or
+            tolerance >= 1.0)
+        {
+            return false;
+        }
+
+        var edge_iterator = self.graph.edges.iterator();
+
+        while (edge_iterator.next()) |entry| {
+            if (!self.verifyNodeNormalization(
+                entry.key_ptr.source,
+                tolerance,
+            )) {
+                return false;
+            }
+
+            for (entry.value_ptr.items) |edge| {
+                if (!self.verifyNodeNormalization(
+                    edge.target,
+                    tolerance,
+                )) {
+                    return false;
+                }
+            }
+        }
+
+        var trace_iterator =
+            self.activation_traces.iterator();
+
+        while (trace_iterator.next()) |entry| {
+            if (!self.verifyNodeNormalization(
+                entry.key_ptr.*,
+                tolerance,
+            )) {
+                return false;
+            }
+        }
 
         return true;
     }
 
-    pub fn computeRelationalExpression(self: *Self, expression: []const u8) !?[]const u8 {
-        return self.parseExpression(expression);
+    pub fn verifyNormalization(self: *const Self) bool {
+        return self.verifyNormalizationWithTolerance(
+            NORMALIZATION_TOLERANCE,
+        );
     }
 
-    fn parseExpression(self: *Self, expression: []const u8) !?[]const u8 {
-        var tokens = ArrayList([]const u8).init(self.allocator);
-        defer tokens.deinit();
-
-        var paren_depth: usize = 0;
-        var token_start: usize = 0;
-        var i: usize = 0;
-        while (i < expression.len) : (i += 1) {
-            const ch = expression[i];
-            if (ch == '(') {
-                paren_depth += 1;
-            } else if (ch == ')') {
-                if (paren_depth > 0) paren_depth -= 1;
-            } else if (ch == ' ' and paren_depth == 0) {
-                if (i > token_start) {
-                    try tokens.append(expression[token_start..i]);
-                }
-                token_start = i + 1;
-            }
-        }
-        if (token_start < expression.len) {
-            try tokens.append(expression[token_start..]);
-        }
-
-        if (tokens.items.len == 0) return null;
-
-        if (std.mem.eql(u8, tokens.items[0], "not") or std.mem.eql(u8, tokens.items[0], "NOT")) {
-            if (tokens.items.len < 2) return null;
-            const inner = try self.parseSubExpression(tokens.items[1..]);
-            if (inner == null) return null;
-            const result = try self.allocator.dupe(u8, inner.?);
-            self.allocator.free(inner.?);
-            return result;
-        }
-
-        return self.parseBinaryExpression(tokens.items);
+    pub fn createInferenceHooks(
+        self: *Self,
+    ) InferenceHooks {
+        return InferenceHooks.init(self);
     }
 
-    fn parseSubExpression(self: *Self, tokens: []const []const u8) !?[]const u8 {
-        if (tokens.len == 0) return null;
+    pub const InferenceHooks = struct {
+        engine: *SignalPropagationEngine,
+        on_step_complete: ?*const fn (
+            *SignalPropagationEngine,
+            usize,
+        ) void,
+        on_signal_initiated: ?*const fn (
+            *SignalPropagationEngine,
+            []const u8,
+            SignalState,
+        ) void,
+        on_propagation_complete: ?*const fn (
+            *SignalPropagationEngine,
+            f64,
+        ) void,
 
-        if (tokens.len >= 3) {
-            const op_type = RelationalOperationType.fromString(tokens[1]);
-            if (op_type != null) {
-                return self.evaluateBinaryOp(tokens[0], op_type.?, tokens[2]);
-            }
-        }
+        const Hooks = @This();
 
-        if (tokens.len == 1) {
-            const var_name = tokens[0];
-            const variable = self.getVariable(var_name) orelse return null;
-            if (variable.getValue()) |val| {
-                return try self.allocator.dupe(u8, val);
-            }
-        }
-
-        return self.parseBinaryExpression(tokens);
-    }
-
-    fn evaluateBinaryOp(self: *Self, var1_name: []const u8, op_type: RelationalOperationType, var2_name: []const u8) !?[]const u8 {
-        if (op_type == .op_entangle) {
-            _ = try self.entangleVariables(var1_name, var2_name);
-            return try self.allocator.dupe(u8, "true");
-        }
-
-        const result_var = try self.relationalOperation(var1_name, var2_name, op_type);
-        if (result_var) |rv| {
-            if (rv.getValue()) |val| {
-                return try self.allocator.dupe(u8, val);
-            }
-        }
-
-        return null;
-    }
-
-    fn parseBinaryExpression(self: *Self, tokens: []const []const u8) !?[]const u8 {
-        if (tokens.len < 3) {
-            if (tokens.len == 1) {
-                const var_name = tokens[0];
-                const variable = self.getVariable(var_name) orelse return null;
-                if (variable.getValue()) |val| {
-                    return try self.allocator.dupe(u8, val);
-                }
-            }
-            return null;
-        }
-
-        var best_op_idx: ?usize = null;
-        var best_precedence: u8 = 0;
-        for (tokens, 0..) |token, idx| {
-            if (idx == 0) continue;
-            const op = RelationalOperationType.fromString(token) orelse continue;
-            const precedence: u8 = switch (op) {
-                .op_and => 3,
-                .op_xor => 2,
-                .op_or => 1,
-                .op_entangle => 0,
+        pub fn init(
+            engine: *SignalPropagationEngine,
+        ) Hooks {
+            return .{
+                .engine = engine,
+                .on_step_complete = null,
+                .on_signal_initiated = null,
+                .on_propagation_complete = null,
             };
-            if (best_op_idx == null or precedence > best_precedence) {
-                best_op_idx = idx;
-                best_precedence = precedence;
-            }
         }
 
-        if (best_op_idx) |op_idx| {
-            const op_type = RelationalOperationType.fromString(tokens[op_idx]) orelse return null;
-            var left_result: ?[]const u8 = null;
-            var right_result: ?[]const u8 = null;
-
-            if (op_idx > 1) {
-                left_result = try self.parseBinaryExpression(tokens[0..op_idx]);
-            }
-            if (tokens.len > op_idx + 2) {
-                right_result = try self.parseBinaryExpression(tokens[op_idx + 1 ..]);
-            }
-
-            const left_name = if (left_result) |lr| lr else tokens[op_idx - 1];
-            const right_name = if (right_result) |rr| rr else tokens[op_idx + 1];
-
-            const result = try self.evaluateBinaryOp(left_name, op_type, right_name);
-
-            if (left_result) |lr| self.allocator.free(lr);
-            if (right_result) |rr| self.allocator.free(rr);
-
-            return result;
+        pub fn initWithCallbacks(
+            engine: *SignalPropagationEngine,
+            on_step: ?*const fn (
+                *SignalPropagationEngine,
+                usize,
+            ) void,
+            on_signal: ?*const fn (
+                *SignalPropagationEngine,
+                []const u8,
+                SignalState,
+            ) void,
+            on_complete: ?*const fn (
+                *SignalPropagationEngine,
+                f64,
+            ) void,
+        ) Hooks {
+            return .{
+                .engine = engine,
+                .on_step_complete = on_step,
+                .on_signal_initiated = on_signal,
+                .on_propagation_complete = on_complete,
+            };
         }
 
-        const var1_name = tokens[0];
-        const operator = tokens[1];
-        const var2_name = tokens[2];
-        const op_type = RelationalOperationType.fromString(operator) orelse return null;
-        return self.evaluateBinaryOp(var1_name, op_type, var2_name);
-    }
+        pub fn propagateInference(
+            self: *Hooks,
+            source_id: []const u8,
+            signal: SignalState,
+        ) !f64 {
+            try self.engine.enter();
+            defer self.engine.leave();
 
-    pub fn variableCount(self: *const Self) usize {
-        return self.variables.count();
-    }
+            const callbacks = self.*;
 
-    pub fn executionHistoryLength(self: *const Self) usize {
-        return self.execution_history.items.len;
-    }
-
-    pub fn getExecutionHistoryEntry(self: *const Self, index: usize) ?ExecutionHistoryEntry {
-        if (index >= self.execution_history.items.len) {
-            return null;
+            return self.engine.runInferenceLocked(
+                source_id,
+                signal,
+                self.engine.default_inference_steps,
+                &callbacks,
+            );
         }
-        return self.execution_history.items[index];
-    }
 
-    pub fn clearExecutionHistory(self: *Self) void {
-        for (self.execution_history.items) |*entry| {
-            entry.deinit();
+        pub fn propagateForInference(
+            self: *Hooks,
+            source_id: []const u8,
+            signal: SignalState,
+            number_of_steps: usize,
+        ) !f64 {
+            try self.engine.enter();
+            defer self.engine.leave();
+
+            const callbacks = self.*;
+
+            return self.engine.runInferenceLocked(
+                source_id,
+                signal,
+                number_of_steps,
+                &callbacks,
+            );
         }
-        self.execution_history.clearRetainingCapacity();
-    }
 
-    pub fn reset(self: *Self) !void {
-        var var_iter = self.variables.iterator();
-        while (var_iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
+        pub fn stepPropagation(self: *Hooks) !void {
+            try self.engine.enter();
+            defer self.engine.leave();
+
+            const callbacks = self.*;
+
+            try self.engine.stepAndNotifyLocked(
+                &callbacks,
+            );
         }
-        self.variables.clearRetainingCapacity();
 
-        for (self.variable_name_storage.items) |name| {
-            self.allocator.free(name);
+        pub fn getActivationMap(
+            self: *const Hooks,
+            allocator: Allocator,
+        ) !StringHashMap(f64) {
+            return self.engine.getInferenceActivationMap(
+                allocator,
+            );
         }
-        self.variable_name_storage.clearRetainingCapacity();
 
-        self.clearExecutionHistory();
-
-        try self.global_graph.clear();
-        self.global_logic.reset();
-    }
-
-    pub fn getAllVariableNames(self: *const Self, allocator: Allocator) !ArrayList([]const u8) {
-        var names = ArrayList([]const u8).init(allocator);
-        errdefer {
-            for (names.items) |n| {
-                allocator.free(n);
-            }
-            names.deinit();
+        pub fn getSignalTrace(
+            self: *const Hooks,
+            node_id: []const u8,
+        ) ?ActivationTraceSummary {
+            return self.engine.getActivationTrace(node_id);
         }
-        var iter = self.variables.iterator();
-        while (iter.next()) |entry| {
-            const name_copy = try allocator.dupe(u8, entry.key_ptr.*);
-            errdefer allocator.free(name_copy);
-            try names.append(name_copy);
+
+        pub fn copySignalTrace(
+            self: *const Hooks,
+            allocator: Allocator,
+            node_id: []const u8,
+        ) !?ActivationTrace {
+            return self.engine.copyActivationTrace(
+                allocator,
+                node_id,
+            );
         }
-        return names;
-    }
 
-    pub fn hasVariable(self: *const Self, name: []const u8) bool {
-        return self.variables.contains(name);
-    }
+        pub fn copySignalHistory(
+            self: *const Hooks,
+            allocator: Allocator,
+            node_id: []const u8,
+        ) !?[]SignalState {
+            return self.engine.copySignalHistory(
+                allocator,
+                node_id,
+            );
+        }
 
-    pub fn applyGlobalQuantumGate(self: *Self, gate: LogicGate, qubit_indices: []const usize, params: ?[]const f64) !void {
-        try self.global_logic.applyGate(gate, qubit_indices, params);
-    }
+        pub fn getInferenceStats(
+            self: *const Hooks,
+        ) PropagationStatistics {
+            return self.engine.getStatistics();
+        }
 
-    pub fn initializeGlobalQubit(self: *Self, amp_real: f64, amp_imag: f64, phase: f64) !usize {
-        return self.global_logic.initializeState(amp_real, amp_imag, 0.0, 0.0, phase);
-    }
+        pub fn resetEngine(self: *Hooks) !void {
+            try self.engine.resetForInference();
+        }
 
-    pub fn measureGlobalQubit(self: *Self, qubit_index: usize) MeasurementResult {
-        return self.global_logic.measure(qubit_index);
-    }
+        pub fn verifyNormalization(
+            self: *const Hooks,
+        ) bool {
+            return self.engine.verifyNormalization();
+        }
 
-    pub fn globalQubitCount(self: *const Self) usize {
-        return self.global_logic.stateCount();
-    }
+        pub fn verifyNormalizationWithTolerance(
+            self: *const Hooks,
+            tolerance: f64,
+        ) bool {
+            return self.engine.verifyNormalizationWithTolerance(
+                tolerance,
+            );
+        }
+    };
 };
+
+test "timestamp conversion preserves representable values and clamps overflow" {
+    try std.testing.expectEqual(
+        @as(i64, 0),
+        safeTimestampI64(0),
+    );
+
+    try std.testing.expectEqual(
+        std.math.maxInt(i64),
+        safeTimestampI64(std.math.maxInt(i128)),
+    );
+
+    try std.testing.expectEqual(
+        std.math.minInt(i64),
+        safeTimestampI64(std.math.minInt(i128)),
+    );
+
+    const timestamp: i128 =
+        @as(i128, std.math.maxInt(i64)) + 100;
+
+    const signal = try SignalState.initAt(
+        1.0,
+        0.0,
+        1.0,
+        timestamp,
+    );
+
+    try std.testing.expectEqual(
+        timestamp,
+        signal.timestamp,
+    );
+
+    try std.testing.expectEqual(
+        std.math.maxInt(i64),
+        signal.timestampI64(),
+    );
+}
+
+test "signal input validation" {
+    try std.testing.expectError(
+        error.InvalidAmplitude,
+        SignalState.init(-1.0, 0.0, 1.0),
+    );
+
+    try std.testing.expectError(
+        error.InvalidAmplitude,
+        SignalState.init(std.math.inf(f64), 0.0, 1.0),
+    );
+
+    try std.testing.expectError(
+        error.InvalidPhase,
+        SignalState.init(1.0, std.math.nan(f64), 1.0),
+    );
+
+    try std.testing.expectError(
+        error.InvalidFrequency,
+        SignalState.init(1.0, 0.0, std.math.inf(f64)),
+    );
+}
+
+test "phase normalization and forward advancement" {
+    var signal = try SignalState.initAt(
+        2.0,
+        -std.math.pi / 2.0,
+        1.0,
+        0,
+    );
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 1.5 * std.math.pi),
+        signal.phase,
+        1.0e-12,
+    );
+
+    try signal.advance(0.25);
+
+    try std.testing.expect(
+        signal.phase < 1.0e-12 or
+            @abs(signal.phase - TAU) < 1.0e-12,
+    );
+
+    try std.testing.expectEqual(
+        @as(f64, 2.0),
+        signal.amplitude,
+    );
+
+    try std.testing.expectEqual(
+        @as(f64, 1.0),
+        signal.frequency,
+    );
+
+    try std.testing.expectError(
+        error.InvalidTimeInterval,
+        signal.advance(-1.0),
+    );
+}
+
+test "negative frequency produces reverse phase evolution" {
+    var signal = try SignalState.initAt(
+        1.0,
+        0.0,
+        -1.0,
+        0,
+    );
+
+    try signal.advance(0.25);
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 1.5 * std.math.pi),
+        signal.phase,
+        1.0e-12,
+    );
+}
+
+test "constructive interference preserves frequency and timestamp" {
+    const left = try SignalState.initAt(
+        2.0,
+        0.0,
+        10.0,
+        100,
+    );
+
+    const right = try SignalState.initAt(
+        3.0,
+        0.0,
+        10.0,
+        200,
+    );
+
+    const combined = try left.combine(&right);
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 5.0),
+        combined.amplitude,
+        1.0e-12,
+    );
+
+    try std.testing.expectEqual(
+        @as(f64, 10.0),
+        combined.frequency,
+    );
+
+    try std.testing.expectEqual(
+        @as(i128, 200),
+        combined.timestamp,
+    );
+}
+
+test "destructive interference" {
+    const left = try SignalState.initAt(
+        1.0,
+        0.0,
+        1.0,
+        0,
+    );
+
+    const right = try SignalState.initAt(
+        1.0,
+        std.math.pi,
+        1.0,
+        0,
+    );
+
+    const combined = try left.combine(&right);
+
+    try std.testing.expect(
+        combined.amplitude < 1.0e-12,
+    );
+}
+
+test "distinct frequencies cannot be collapsed into one component" {
+    const left = try SignalState.initAt(
+        1.0,
+        0.0,
+        1.0,
+        0,
+    );
+
+    const right = try SignalState.initAt(
+        1.0,
+        0.0,
+        2.0,
+        0,
+    );
+
+    try std.testing.expectError(
+        error.IncompatibleFrequencies,
+        left.combine(&right),
+    );
+}
+
+test "signal combination rejects unrepresentable amplitude" {
+    const amplitude = std.math.floatMax(f64);
+
+    const left = try SignalState.initAt(
+        amplitude,
+        0.0,
+        1.0,
+        0,
+    );
+
+    const right = try SignalState.initAt(
+        amplitude,
+        0.0,
+        1.0,
+        0,
+    );
+
+    try std.testing.expectError(
+        error.NumericalOverflow,
+        left.combine(&right),
+    );
+}
+
+test "activation trace handles zero and out of order timestamps" {
+    const allocator = std.testing.allocator;
+
+    var trace = try ActivationTrace.init(
+        allocator,
+        "activation-node",
+    );
+
+    defer trace.deinit();
+
+    try trace.recordSignal(
+        try SignalState.initAt(
+            2.0,
+            0.0,
+            4.0,
+            0,
+        ),
+    );
+
+    try trace.recordSignal(
+        try SignalState.initAt(
+            4.0,
+            0.0,
+            6.0,
+            -10,
+        ),
+    );
+
+    try trace.recordSignal(
+        try SignalState.initAt(
+            6.0,
+            0.0,
+            8.0,
+            20,
+        ),
+    );
+
+    try std.testing.expectEqual(
+        @as(usize, 3),
+        trace.activation_count,
+    );
+
+    try std.testing.expectEqual(
+        @as(i128, -10),
+        trace.first_activation_time,
+    );
+
+    try std.testing.expectEqual(
+        @as(i128, 20),
+        trace.last_activation_time,
+    );
+
+    try std.testing.expectEqual(
+        @as(i128, 30),
+        trace.getDuration(),
+    );
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 4.0),
+        trace.getAverageAmplitude(),
+        1.0e-12,
+    );
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 6.0),
+        trace.getAverageFrequency(),
+        1.0e-12,
+    );
+}
+
+test "activation duration saturates instead of overflowing" {
+    var trace = try ActivationTrace.init(
+        std.testing.allocator,
+        "duration-node",
+    );
+
+    defer trace.deinit();
+
+    try trace.recordSignal(
+        try SignalState.initAt(
+            1.0,
+            0.0,
+            1.0,
+            std.math.minInt(i128),
+        ),
+    );
+
+    try trace.recordSignal(
+        try SignalState.initAt(
+            1.0,
+            0.0,
+            1.0,
+            std.math.maxInt(i128),
+        ),
+    );
+
+    try std.testing.expectEqual(
+        std.math.maxInt(i128),
+        trace.getDuration(),
+    );
+}
+
+test "bounded history preserves cumulative statistics and chronological order" {
+    const allocator = std.testing.allocator;
+
+    var trace = try ActivationTrace.initWithLimit(
+        allocator,
+        "bounded-history-node",
+        3,
+    );
+
+    defer trace.deinit();
+
+    for (0..10) |index| {
+        try trace.recordSignal(
+            try SignalState.initAt(
+                @floatFromInt(index + 1),
+                0.0,
+                1.0,
+                @intCast(index),
+            ),
+        );
+    }
+
+    try std.testing.expectEqual(
+        @as(usize, 10),
+        trace.activation_count,
+    );
+
+    try std.testing.expectEqual(
+        @as(usize, 3),
+        trace.signal_history.items.len,
+    );
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 5.5),
+        trace.getAverageAmplitude(),
+        1.0e-12,
+    );
+
+    const history = try trace.copyHistory(allocator);
+
+    defer allocator.free(history);
+
+    try std.testing.expectEqual(
+        @as(i128, 7),
+        history[0].timestamp,
+    );
+
+    try std.testing.expectEqual(
+        @as(i128, 8),
+        history[1].timestamp,
+    );
+
+    try std.testing.expectEqual(
+        @as(i128, 9),
+        history[2].timestamp,
+    );
+}
+
+test "activation trace clones own independent allocations" {
+    const allocator = std.testing.allocator;
+
+    var original = try ActivationTrace.init(
+        allocator,
+        "clone-node",
+    );
+
+    defer original.deinit();
+
+    try original.recordSignal(
+        try SignalState.initAt(
+            2.0,
+            0.0,
+            1.0,
+            100,
+        ),
+    );
+
+    var cloned = try original.clone(allocator);
+
+    defer cloned.deinit();
+
+    try cloned.recordSignal(
+        try SignalState.initAt(
+            4.0,
+            0.0,
+            1.0,
+            200,
+        ),
+    );
+
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        original.activation_count,
+    );
+
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        cloned.activation_count,
+    );
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 2.0),
+        original.getAverageAmplitude(),
+        1.0e-12,
+    );
+
+    try std.testing.expectApproxEqAbs(
+        @as(f64, 3.0),
+        cloned.getAverageAmplitude(),
+        1.0e-12,
+    );
+}
+
+fn activationAllocationFailureTest(
+    allocator: Allocator,
+) !void {
+    var trace = try ActivationTrace.initWithLimit(
+        allocator,
+        "allocation-failure-node",
+        8,
+    );
+
+    defer trace.deinit();
+
+    for (0..32) |index| {
+        try trace.recordSignal(
+            try SignalState.initAt(
+                @floatFromInt(index + 1),
+                0.0,
+                1.0,
+                @intCast(index),
+            ),
+        );
+    }
+
+    var cloned = try trace.clone(allocator);
+
+    defer cloned.deinit();
+
+    const history = try cloned.copyHistory(allocator);
+
+    defer allocator.free(history);
+
+    try std.testing.expectEqual(
+        @as(usize, 8),
+        history.len,
+    );
+
+    try std.testing.expectEqual(
+        @as(usize, 32),
+        cloned.activation_count,
+    );
+}
+
+test "activation trace allocation failure cleanup" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        activationAllocationFailureTest,
+        .{},
+    );
+}
+
+test "analyzer identifiers are reproducible and little endian" {
+    const identifier = analyzerIdentifier(
+        "deterministic-node",
+    );
+
+    const repeated = analyzerIdentifier(
+        "deterministic-node",
+    );
+
+    try std.testing.expectEqualSlices(
+        u8,
+        &identifier,
+        &repeated,
+    );
+
+    try std.testing.expectEqual(
+        std.hash_map.hashString("deterministic-node"),
+        std.mem.readInt(
+            u64,
+            identifier[0..8],
+            .little,
+        ),
+    );
+
+    try std.testing.expectEqual(
+        @as(u64, 0),
+        std.mem.readInt(
+            u64,
+            identifier[8..16],
+            .little,
+        ),
+    );
+}
+
+test "activation map destruction releases owned keys" {
+    const allocator = std.testing.allocator;
+
+    var map = StringHashMap(f64).init(allocator);
+
+    defer SignalPropagationEngine.deinitInferenceActivationMap(
+        &map,
+    );
+
+    try map.ensureTotalCapacity(2);
+
+    const first = try allocator.dupe(
+        u8,
+        "first-node",
+    );
+
+    map.putAssumeCapacityNoClobber(first, 1.0);
+
+    const second = try allocator.dupe(
+        u8,
+        "second-node",
+    );
+
+    map.putAssumeCapacityNoClobber(second, 2.0);
+
+    try std.testing.expectEqual(
+        @as(f64, 1.0),
+        map.get("first-node").?,
+    );
+
+    try std.testing.expectEqual(
+        @as(f64, 2.0),
+        map.get("second-node").?,
+    );
+}
