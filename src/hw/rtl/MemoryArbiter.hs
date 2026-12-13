@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise -fplugin GHC.TypeLits.KnownNat.Solver -fplugin GHC.TypeLits.Extra.Solver #-}
+{-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
@@ -31,6 +33,7 @@ module MemoryArbiter
     ) where
 
 import Clash.Prelude
+import Data.Maybe (isJust)
 
 newtype Addr32 = Addr32 { unAddr32 :: Unsigned 32 }
     deriving stock (Generic, Eq, Ord, Show)

@@ -1,4 +1,5 @@
 const std = @import("std");
+const cuda = @import("cuda_bindings.zig");
 
 const _build_gpu_enabled: bool = blk: {
     const opts = @import("build_options");
@@ -16,7 +17,6 @@ pub const struct_futhark_f32_3d = opaque {};
 pub const struct_futhark_u64_1d = opaque {};
 pub const struct_futhark_i64_1d = opaque {};
 pub const struct_futhark_u8_2d = opaque {};
-pub const struct_futhark_opaque_tup3_stack_sfd_block2x2 = opaque {};
 pub const struct_futhark_opaque_tup5_embedding_spectral = opaque {};
 pub const struct_futhark_opaque_tup3_stack_spectral = opaque {};
 pub const struct_futhark_opaque_tup7_graph_encode = opaque {};
@@ -24,7 +24,7 @@ pub const struct_futhark_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32 = opaque {};
 pub const struct_futhark_opaque_tup6_fused_stack_gradients = opaque {};
 pub const struct_futhark_opaque_tup3_stack_sfd = opaque {};
 
-pub const GpuConfigurationError = error{GpuAccelerationDisabled};
+pub const GpuConfigurationError = error{ GpuAccelerationDisabled, DeviceQueryFailed };
 
 pub const gpu_default_group_size: c_int = 128;
 pub const gpu_default_num_groups: c_int = 2048;
@@ -50,11 +50,15 @@ pub fn configureGpuContext(
         const dbg_on = if (std.posix.getenv("JAIDE_FUTHARK_DEBUGGING")) |v| std.mem.eql(u8, v, "1") else false;
         const prof_on = if (std.posix.getenv("JAIDE_FUTHARK_PROFILING")) |v| std.mem.eql(u8, v, "1") else false;
         const unified = if (std.posix.getenv("JAIDE_FUTHARK_UNIFIED_MEMORY")) |v| std.mem.eql(u8, v, "1") else false;
-        futhark_context_config_set_logging(cfg, if (log_on) 1 else 0);
-        futhark_context_config_set_debugging(cfg, if (dbg_on) 1 else 0);
-        futhark_context_config_set_profiling(cfg, if (prof_on) 1 else 0);
+        var device: c_int = 0;
+        if (cuda.cudaGetDevice(&device) != cuda.cudaSuccess or device < 0) return error.DeviceQueryFailed;
+        var device_buffer: [16]u8 = undefined;
+        const device_name = std.fmt.bufPrintZ(&device_buffer, "#{d}", .{device}) catch return error.DeviceQueryFailed;
+        futhark_context_config_set_debugging(cfg, @intFromBool(dbg_on));
+        futhark_context_config_set_logging(cfg, @intFromBool(log_on or dbg_on));
+        futhark_context_config_set_profiling(cfg, @intFromBool(prof_on or dbg_on));
         futhark_context_config_set_unified_memory(cfg, if (unified) 1 else 0);
-        futhark_context_config_set_device(cfg, "");
+        futhark_context_config_set_device(cfg, device_name);
         futhark_context_config_set_default_group_size(cfg, gpu_default_group_size);
         futhark_context_config_set_default_num_groups(cfg, gpu_default_num_groups);
         futhark_context_config_set_default_tile_size(cfg, gpu_default_tile_size);
@@ -70,7 +74,7 @@ pub extern "c" fn futhark_context_config_free(cfg: ?*struct_futhark_context_conf
 pub extern "c" fn futhark_context_new(cfg: ?*struct_futhark_context_config) ?*struct_futhark_context;
 pub extern "c" fn futhark_context_free(ctx: ?*struct_futhark_context) void;
 pub extern "c" fn futhark_context_sync(ctx: ?*struct_futhark_context) c_int;
-pub extern "c" fn futhark_context_get_error(ctx: ?*struct_futhark_context) ?[*:0]const u8;
+pub extern "c" fn futhark_context_get_error(ctx: ?*struct_futhark_context) ?[*:0]u8;
 pub extern "c" fn futhark_context_clear_caches(ctx: ?*struct_futhark_context) c_int;
 
 pub extern "c" fn futhark_new_f16_2d(ctx: ?*struct_futhark_context, data: ?[*]const u16, dim0: i64, dim1: i64) ?*struct_futhark_f16_2d;
@@ -103,8 +107,15 @@ pub extern "c" fn futhark_values_u64_1d(ctx: ?*struct_futhark_context, arr: ?*st
 pub extern "c" fn futhark_values_i64_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_i64_1d, data: ?[*]i64) c_int;
 pub extern "c" fn futhark_values_u8_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_u8_2d, data: ?[*]u8) c_int;
 
-pub extern "c" fn futhark_values_raw_f32_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_2d) ?*anyopaque;
-pub extern "c" fn futhark_values_raw_f32_3d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_3d) ?*anyopaque;
+pub const RawBuffer = if (_build_gpu_enabled) c_ulonglong else [*c]u8;
+
+pub extern "c" fn futhark_values_raw_f32_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_1d) RawBuffer;
+pub extern "c" fn futhark_values_raw_f32_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_2d) RawBuffer;
+pub extern "c" fn futhark_values_raw_f32_3d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_3d) RawBuffer;
+
+pub fn rawBufferPointer(raw: RawBuffer) ?*anyopaque {
+    return if (_build_gpu_enabled) @ptrFromInt(@as(usize, @intCast(raw))) else @ptrCast(raw);
+}
 
 pub extern "c" fn futhark_entry_matmul(ctx: ?*struct_futhark_context, out: ?*?*struct_futhark_f32_2d, a: ?*const struct_futhark_f32_2d, b: ?*const struct_futhark_f32_2d) c_int;
 
@@ -114,8 +125,8 @@ pub extern "c" fn futhark_entry_rsf_forward(
     input: ?*const struct_futhark_f16_2d,
     weights_s: ?*const struct_futhark_f16_2d,
     weights_t: ?*const struct_futhark_f16_2d,
-    clip_min: u16,
-    clip_max: u16,
+    clip_min: f32,
+    clip_max: f32,
     diffusion: bool,
     radix: i64,
     block: i64,
@@ -197,8 +208,8 @@ pub extern "c" fn futhark_entry_rsf_stack_forward(
     in0_inputs: ?*const struct_futhark_f16_3d,
     in1_weights_s: ?*const struct_futhark_f16_3d,
     in2_weights_t: ?*const struct_futhark_f16_3d,
-    in3_clip_min: u16,
-    in4_clip_max: u16,
+    in3_clip_min: f32,
+    in4_clip_max: f32,
     diffusion: bool,
     radix: i64,
     block: i64,
@@ -211,8 +222,8 @@ pub extern "c" fn futhark_entry_rsf_stack_inverse(
     in0_outputs: ?*const struct_futhark_f16_3d,
     in1_weights_s: ?*const struct_futhark_f16_3d,
     in2_weights_t: ?*const struct_futhark_f16_3d,
-    in3_clip_min: u16,
-    in4_clip_max: u16,
+    in3_clip_min: f32,
+    in4_clip_max: f32,
     diffusion: bool,
     radix: i64,
     block: i64,
@@ -298,27 +309,6 @@ pub extern "c" fn futhark_entry_stack_update_sfd_block2x2_master(
     weight_floor: f32,
 ) c_int;
 
-pub extern "c" fn futhark_free_opaque_tup3_stack_sfd_block2x2(
-    ctx: ?*struct_futhark_context,
-    obj: ?*struct_futhark_opaque_tup3_stack_sfd_block2x2,
-) c_int;
-
-pub extern "c" fn futhark_project_opaque_tup3_stack_sfd_block2x2_0(
-    ctx: ?*struct_futhark_context,
-    out: ?*?*struct_futhark_f32_3d,
-    obj: ?*const struct_futhark_opaque_tup3_stack_sfd_block2x2,
-) c_int;
-pub extern "c" fn futhark_project_opaque_tup3_stack_sfd_block2x2_1(
-    ctx: ?*struct_futhark_context,
-    out: ?*?*struct_futhark_f32_3d,
-    obj: ?*const struct_futhark_opaque_tup3_stack_sfd_block2x2,
-) c_int;
-pub extern "c" fn futhark_project_opaque_tup3_stack_sfd_block2x2_2(
-    ctx: ?*struct_futhark_context,
-    out: ?*?*struct_futhark_f32_3d,
-    obj: ?*const struct_futhark_opaque_tup3_stack_sfd_block2x2,
-) c_int;
-
 pub extern "c" fn futhark_free_opaque_tup3_arr3d_f32_arr3d_f32_arr3d_f32(
     ctx: ?*struct_futhark_context,
     obj: ?*struct_futhark_opaque_tup3_stack_sfd,
@@ -356,6 +346,7 @@ pub extern "c" fn futhark_entry_embedding_backward_padded(
     out: ?*?*struct_futhark_f32_2d,
     tokens: ?*const struct_futhark_i64_1d,
     lengths: ?*const struct_futhark_i64_1d,
+    positions: ?*const struct_futhark_i64_1d,
     grad_output: ?*const struct_futhark_f16_3d,
     grad_weight: ?*const struct_futhark_f32_2d,
 ) c_int;

@@ -16,27 +16,11 @@ fn quantizeFP4(value: f32) f32 {
     const clamped = std.math.clamp(value, -6.0, 6.0);
     const abs_v = if (clamped < 0) -clamped else clamped;
     const sign: f32 = if (clamped < 0) -1.0 else 1.0;
-    const best: f32 = if (abs_v < 0.25) 0.0
-        else if (abs_v < 0.75) 0.5
-        else if (abs_v < 1.25) 1.0
-        else if (abs_v < 1.75) 1.5
-        else if (abs_v < 2.5) 2.0
-        else if (abs_v < 3.5) 3.0
-        else if (abs_v < 5.0) 4.0
-        else 6.0;
+    const best: f32 = if (abs_v < 0.25) 0.0 else if (abs_v < 0.75) 0.5 else if (abs_v < 1.25) 1.0 else if (abs_v < 1.75) 1.5 else if (abs_v < 2.5) 2.0 else if (abs_v < 3.5) 3.0 else if (abs_v < 5.0) 4.0 else 6.0;
     return sign * best;
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer {
-        const status = gpa.deinit();
-        if (status == .leak) {
-            std.debug.print("RESULT: FAIL (memory leak detected)\n", .{});
-        }
-    }
-    const allocator = gpa.allocator();
-
+fn run(allocator: std.mem.Allocator) !void {
     const eff = core.effectiveCpuCount();
     const src = core.cgroupSource();
     std.debug.print("[env] effective_cpu={d} cgroup_source={s}\n", .{ eff, src });
@@ -66,6 +50,7 @@ pub fn main() !void {
             for (input, 0..) |v, idx| {
                 output[idx] = quantizeFP4(v);
             }
+            std.mem.doNotOptimizeAway(output.ptr);
         }
         const elapsed_ns = timer.read();
         const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
@@ -93,8 +78,6 @@ pub fn main() !void {
             .dim = WEIGHT_DIM,
         });
         defer weights.deinit();
-        var prng = std.Random.DefaultPrng.init(42);
-        for (weights.data) |*value| value.* = prng.random().float(f32) * 2.0 - 1.0;
         var normalizer = SpectralNormalizer.init();
         var timer = try std.time.Timer.start();
         var iter: usize = 0;
@@ -112,6 +95,13 @@ pub fn main() !void {
         std.debug.print("  Final exact sigma:  {d:.6}\n", .{sigma});
         std.debug.print("--------------------------------------------------------------------------------\n", .{});
     }
+}
 
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    const result = run(gpa.allocator());
+    const status = gpa.deinit();
+    try result;
+    if (status == .leak) return error.MemoryLeak;
     std.debug.print("RESULT: PASS\n", .{});
 }

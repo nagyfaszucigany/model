@@ -14,16 +14,7 @@ const Result = struct {
     gflops: f64,
 };
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer {
-        const status = gpa.deinit();
-        if (status == .leak) {
-            std.debug.print("RESULT: FAIL (memory leak detected)\n", .{});
-        }
-    }
-    const allocator = gpa.allocator();
-
+fn run(allocator: std.mem.Allocator) !void {
     const eff = core.effectiveCpuCount();
     const src = core.cgroupSource();
     std.debug.print("[env] effective_cpu={d} cgroup_source={s}\n", .{ eff, src });
@@ -89,5 +80,13 @@ pub fn main() !void {
         std.debug.print("  {d:>6}x{d:<6}{d:>10.2}  {d:>10.4}\n", .{ r.n, r.n, r.per_iter_ms, r.gflops });
     }
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
+}
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    const result = run(gpa.allocator());
+    const status = gpa.deinit();
+    try result;
+    if (status == .leak) return error.MemoryLeak;
     std.debug.print("RESULT: PASS\n", .{});
 }

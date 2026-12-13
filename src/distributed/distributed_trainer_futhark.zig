@@ -1,5 +1,5 @@
 const std = @import("std");
-const builtin = @import("builtin");
+const dataset_partition = @import("dataset_partition.zig");
 const GPUCoordinator = @import("gpu_coordinator.zig").GPUCoordinator;
 const checkpoint_envelope = @import("checkpoint_envelope.zig");
 const MGT = @import("../tokenizer/mgt.zig").MGT;
@@ -7,9 +7,7 @@ const accel = @import("../hw/accel/accel_interface.zig");
 const gpu_memory = @import("../hw/accel/gpu_memory.zig");
 const compact_batch = @import("../hw/accel/compact_batch.zig");
 const RSFAccelerator = accel.RSFAccelerator;
-const FutharkArray2DF16 = accel.FutharkArray2DF16;
 const FutharkArray3DF16 = accel.FutharkArray3DF16;
-const futhark = @import("../hw/accel/futhark_bindings.zig");
 const core_relational = @import("../core_relational/mod.zig");
 const CREVPipeline = core_relational.CREVPipeline;
 const ChaosCoreKernel = core_relational.ChaosCoreKernel;
@@ -17,8 +15,6 @@ const nsir = core_relational.nsir_core;
 const SelfSimilarRelationalGraph = core_relational.SelfSimilarRelationalGraph;
 const RelationalGraphProcessingUnit = core_relational.RelationalGraphProcessingUnit;
 const FNDSManager = core_relational.FNDSManager;
-const PatternLocation = core_relational.PatternLocation;
-const Tensor = @import("../core/tensor.zig").Tensor;
 const sfd = @import("../optimizer/sfd.zig");
 const mmap_dataset = @import("mmap_token_dataset.zig");
 pub const CHECKPOINT_MAGIC = checkpoint_envelope.MAGIC;
@@ -47,7 +43,7 @@ fn appendOwnedToken(
     items: *std.ArrayList([]const u8),
     token: []const u8,
 ) !void {
-    if (token.len == 0) return TrainerError.InvalidTokenizerData;
+    if (token.len == 0 or !std.unicode.utf8ValidateSlice(token)) return TrainerError.InvalidTokenizerData;
     const owned = try allocator.dupe(u8, token);
     items.append(owned) catch |err| {
         allocator.free(owned);
@@ -112,6 +108,11 @@ fn loadTokenList(
         }
     }
     if (items.items.len == 0) return TrainerError.InvalidTokenizerData;
+    var seen = std.StringHashMap(void).init(allocator);
+    defer seen.deinit();
+    for (items.items) |token| {
+        if ((try seen.getOrPut(token)).found_existing) return TrainerError.InvalidTokenizerData;
+    }
     return OwnedTokenList{
         .allocator = allocator,
         .items = try items.toOwnedSlice(),
@@ -143,6 +144,7 @@ pub const TrainerConfig = struct {
     max_node_data_length: usize = 1 << 24,
     max_node_count: usize = 1 << 20,
     max_distributed_integer: u64 = 16_777_216,
+    max_checkpoint_bytes: u64 = 128 * 1024 * 1024 * 1024,
     max_local_batch_size: usize = 1 << 20,
     training_sample_count: usize = 0,
     tokenizer_vocabulary: []const []const u8 = &.{},
@@ -240,7 +242,6 @@ pub const TrainerError = error{
     DistributedIntegerPrecisionExceeded,
     InvalidDistributedInteger,
     InvalidReductionWeight,
-    InvalidFloat16Value,
     InvalidGradient,
     InvalidQuantumState,
     InvalidEmbeddingWeight,
@@ -320,10 +321,10 @@ fn createConfiguredTokenizer(
             anchors = owned_anchors.?.items;
         }
     }
-    const max_vocab_size: u32 = std.math.cast(u32, config.tokenizer_max_merges) orelse return TrainerError.InvalidTokenizerConfiguration;
     if (config.tokenizer_factory) |tokenizer_factory| {
         return tokenizer_factory(allocator, vocabulary, anchors, config.tokenizer_max_merges);
     }
+    const max_vocab_size: u32 = std.math.cast(u32, config.tokenizer_max_merges) orelse return TrainerError.InvalidTokenizerConfiguration;
     var language_name_owned: ?[]u8 = null;
     defer if (language_name_owned) |name| allocator.free(name);
     const language = config.tokenizer_language orelse blk: {
@@ -343,7 +344,10 @@ fn resolveEnvUsizeDefault(
     upper_limit: usize,
 ) TrainerError!usize {
     const owned = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return default_value,
+        error.EnvironmentVariableNotFound => {
+            if (default_value == 0 or default_value > upper_limit) return TrainerError.InvalidEnvironmentValue;
+            return default_value;
+        },
         error.OutOfMemory => return TrainerError.AllocationFailed,
         else => {
             std.debug.print("[Rank {d}] ERROR: reading env '" ++ name ++ "' failed: {}\n", .{ rank, err });
@@ -365,23 +369,6 @@ fn resolveEnvUsizeDefault(
     }
     return parsed;
 }
-fn resolveTemporaryDirectory(allocator: std.mem.Allocator) ![]u8 {
-    const names = [_][]const u8{ "JAIDE_TMP_DIR", "TMPDIR", "TEMP", "TMP" };
-    for (names) |name| {
-        const value = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
-            error.EnvironmentVariableNotFound => continue,
-            error.OutOfMemory => return TrainerError.AllocationFailed,
-            else => return TrainerError.InvalidEnvironmentValue,
-        };
-        if (value.len == 0) {
-            allocator.free(value);
-            continue;
-        }
-        return value;
-    }
-    const fallback: []const u8 = if (builtin.os.tag == .windows) "." else "/tmp";
-    return allocator.dupe(u8, fallback);
-}
 fn CrcTrackingWriter(comptime WriterType: type) type {
     return struct {
         inner: WriterType,
@@ -398,6 +385,10 @@ fn CrcTrackingWriter(comptime WriterType: type) type {
         }
     };
 }
+fn hashWrite(hash: *std.crypto.hash.Blake3, data: []const u8) error{}!usize {
+    hash.update(data);
+    return data.len;
+}
 fn captureFailure(failure: *?anyerror, result: anytype) ?@typeInfo(@TypeOf(result)).error_union.payload {
     if (result) |value| {
         return value;
@@ -410,12 +401,16 @@ fn reduceFailureFlag(coordinator: *GPUCoordinator, failed: bool) !bool {
     if (coordinator.world_size <= 1) return failed;
     var flag = [1]f32{if (failed) 1.0 else 0.0};
     const byte_count = @sizeOf(f32);
-    const device_values = try coordinator.allocDeviceMemory(byte_count);
+    const device_values = coordinator.allocDeviceMemory(byte_count) catch |err| {
+        coordinator.abort();
+        return err;
+    };
     defer coordinator.freeDeviceMemory(device_values);
+    errdefer coordinator.abort();
     try coordinator.copyHostToDevice(device_values, std.mem.sliceAsBytes(flag[0..]), byte_count);
     try coordinator.allReduceFloat32Max(device_values, device_values, flag.len);
-    try coordinator.copyDeviceToHost(std.mem.sliceAsBytes(flag[0..]), device_values, byte_count);
     try coordinator.synchronize();
+    try coordinator.copyDeviceToHost(std.mem.sliceAsBytes(flag[0..]), device_values, byte_count);
     return flag[0] != 0.0;
 }
 fn admitEstimate(estimate_config: gpu_memory.EstimateConfig) TrainerError!void {
@@ -451,6 +446,15 @@ fn admitEstimate(estimate_config: gpu_memory.EstimateConfig) TrainerError!void {
         return TrainerError.MemoryAdmissionRejected;
     }
 }
+pub fn knowledgeRecordHash(text: []const u8) u64 {
+    var hash: u64 = 14695981039346656037;
+    for (text) |byte| {
+        hash ^= byte;
+        hash *%= 1099511628211;
+    }
+    return hash;
+}
+
 fn splitMix64(value: u64) u64 {
     var z = value +% 0x9E3779B97F4A7C15;
     z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
@@ -494,6 +498,7 @@ const StepTelemetry = struct {
 const StepUpdateJob = struct {
     step: u64,
     local_fraction: f32,
+    local_tokens: u64,
     learning_rate: f32,
     momentum_beta: f32,
     fisher_gamma: f32,
@@ -550,22 +555,31 @@ const StepSynchronizer = struct {
         }
         if (failure == null and !std.math.isFinite(source_rms)) failure = TrainerError.InvalidLoss;
         if (try trainer.agreeOnStatus(failure != null)) return failure orelse TrainerError.PeerRankFailure;
-        const final_scalars = scalars.?;
+        var final_scalars = scalars.?;
+        if (!trainer.config.grad_mean and job.local_tokens > 0) {
+            const tokens: f32 = @floatFromInt(job.local_tokens);
+            const elements = tokens * @as(f32, @floatFromInt(trainer.model_dim));
+            final_scalars.loss /= elements;
+            final_scalars.reconstruction_loss /= elements;
+            final_scalars.logdet_mean /= tokens;
+        }
         var reduced_loss = final_scalars.loss;
         var reduced_reconstruction = final_scalars.reconstruction_loss;
         var reduced_logdet = final_scalars.logdet_mean;
         if (trainer.coordinator.world_size > 1) {
-            var weighted = [3]f32{
+            var weighted = [4]f32{
                 final_scalars.loss * job.local_fraction,
                 final_scalars.reconstruction_loss * job.local_fraction,
                 final_scalars.logdet_mean * job.local_fraction,
+                source_rms * source_rms * job.local_fraction,
             };
             try trainer.allReduceFloat32Values(weighted[0..]);
             reduced_loss = weighted[0];
             reduced_reconstruction = weighted[1];
             reduced_logdet = weighted[2];
+            source_rms = @sqrt(weighted[3]);
         }
-        if (!std.math.isFinite(reduced_loss) or !std.math.isFinite(reduced_reconstruction) or !std.math.isFinite(reduced_logdet)) return TrainerError.InvalidLoss;
+        if (!std.math.isFinite(reduced_loss) or !std.math.isFinite(reduced_reconstruction) or !std.math.isFinite(reduced_logdet) or !std.math.isFinite(source_rms)) return TrainerError.InvalidLoss;
         const step_increment: u64 = job.local_step_increment;
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -616,6 +630,9 @@ pub const DistributedTrainerFuthark = struct {
     relational_fast_mode: bool,
     step_synchronizer: StepSynchronizer = .{},
     nccl_mutex: std.Thread.Mutex = .{},
+    operation_mutex: std.Thread.Mutex = .{},
+    training_failed: bool = false,
+    destroyed: bool = false,
     last_step_telemetry: StepTelemetry = .{},
     pub const StepResult = struct {
         step: u64,
@@ -706,7 +723,7 @@ pub const DistributedTrainerFuthark = struct {
         };
         if (model_dim == 0 or model_dim % 2 != 0) return TrainerError.InvalidModelDim;
         if (num_layers == 0) return TrainerError.InvalidNumLayers;
-        if (local_batch_size == 0) return TrainerError.InvalidBatchSize;
+        if (local_batch_size == 0 or local_batch_size > config.max_local_batch_size) return TrainerError.InvalidBatchSize;
         if (coordinator.world_size == 0) return TrainerError.InvalidWorldSize;
         if (coordinator.rank >= coordinator.world_size) return TrainerError.InvalidRank;
         if (config.max_line_size == 0) return TrainerError.InvalidMaxLineSize;
@@ -726,14 +743,32 @@ pub const DistributedTrainerFuthark = struct {
         if (!std.math.isFinite(config.clip_min) or !std.math.isFinite(config.clip_max) or config.clip_min >= config.clip_max) return TrainerError.InvalidClipRange;
         if (config.relational_pass_interval == 0) return TrainerError.InvalidRelationalPassInterval;
         if (config.default_max_seq_len == 0 or config.default_max_seq_len > config.max_distributed_integer) return TrainerError.InvalidEnvironmentValue;
+        if (config.max_distributed_integer == 0 or config.max_distributed_integer > 1 << 24) return TrainerError.DistributedIntegerPrecisionExceeded;
+        if (!std.math.isFinite(config.reconstruction_alpha) or config.reconstruction_alpha < 0.0 or config.reconstruction_alpha > 1.0 or
+            !std.math.isFinite(config.logdet_weight) or config.reasoning_cycles == 0) return TrainerError.InvalidOptimizerConfiguration;
+        if (config.fnds_kg_max_depth == 0 or config.fnds_kg_branching == 0 or config.max_id_length == 0 or
+            config.max_node_count == 0 or config.max_edge_group_count == 0 or config.max_node_data_length == 0 or
+            config.max_knowledge_graph_input == 0 or config.max_checkpoint_bytes < 16) return TrainerError.InvalidEnvironmentValue;
+        const clip_min = config.clip_min;
+        const clip_max = config.clip_max;
+        if (clip_min < -20.0 or clip_max > 20.0) return TrainerError.InvalidClipRange;
+        const relational_fast_mode = blk: {
+            const value = std.process.getEnvVarOwned(allocator, "JAIDE_RELATIONAL_FAST") catch |err| switch (err) {
+                error.EnvironmentVariableNotFound => break :blk true,
+                else => return err,
+            };
+            defer allocator.free(value);
+            if (std.mem.eql(u8, value, "1")) break :blk true;
+            if (std.mem.eql(u8, value, "0")) break :blk false;
+            return TrainerError.InvalidEnvironmentValue;
+        };
         try validateHyperparameters(config.learning_rate, config.momentum);
-        const runtime_max_seq_len = try resolveEnvUsizeDefault(allocator, coordinator.rank, "JAIDE_MAX_SEQ_LEN", config.default_max_seq_len, config.max_distributed_integer);
-        const runtime_tokenizer_max_input_bytes = try resolveEnvUsizeDefault(allocator, coordinator.rank, "JAIDE_TOKENIZER_MAX_INPUT_BYTES", 1024, config.max_distributed_integer);
-        var batch_buffers = try BatchBufferPool.init(allocator, local_batch_size, runtime_max_seq_len);
-        var batch_buffers_committed = false;
-        errdefer if (!batch_buffers_committed) batch_buffers.deinit();
+        const distributed_limit = std.math.cast(usize, config.max_distributed_integer) orelse return TrainerError.ValueOverflow;
+        const runtime_max_seq_len = try resolveEnvUsizeDefault(allocator, coordinator.rank, "JAIDE_MAX_SEQ_LEN", config.default_max_seq_len, distributed_limit);
+        const runtime_tokenizer_max_input_bytes = try resolveEnvUsizeDefault(allocator, coordinator.rank, "JAIDE_TOKENIZER_MAX_INPUT_BYTES", 1024, distributed_limit);
         const actual_model_dim = model_dim;
         const vocab_size_init = tokenizer_in.next_token_id;
+        if (vocab_size_init == 0 or vocab_size_init > config.max_distributed_integer) return TrainerError.VocabSizeMismatch;
         try admitEstimate(gpu_memory.EstimateConfig{
             .model_dim = actual_model_dim,
             .num_layers = num_layers,
@@ -747,6 +782,9 @@ pub const DistributedTrainerFuthark = struct {
             .spectral_temps = false,
             .coupling = .diagonal,
         });
+        var batch_buffers = try BatchBufferPool.init(allocator, local_batch_size, runtime_max_seq_len);
+        var batch_buffers_committed = false;
+        errdefer if (!batch_buffers_committed) batch_buffers.deinit();
         const accelerator_ptr = try allocator.create(RSFAccelerator);
         var accelerator_ptr_committed = false;
         errdefer if (!accelerator_ptr_committed) allocator.destroy(accelerator_ptr);
@@ -762,10 +800,7 @@ pub const DistributedTrainerFuthark = struct {
         );
         var accelerator_committed = false;
         errdefer if (!accelerator_committed) accelerator_ptr.deinit();
-        try accelerator_ptr.setClipRange(
-            try checkedF32ToF16(config.clip_min),
-            try checkedF32ToF16(config.clip_max),
-        );
+        try accelerator_ptr.setClipRange(clip_min, clip_max);
         if (config.init_spectral_iterations > 0) {
             std.debug.print("[Trainer] init spectral normalize iters={d}\n", .{config.init_spectral_iterations});
             try accelerator_ptr.spectralNormalizeLayers(config.spectral_target_norm);
@@ -877,7 +912,7 @@ pub const DistributedTrainerFuthark = struct {
             .target_source = target_source,
             .shuffle_control_state = config.embedding_seed ^ 0x5DEECE66D,
             .shuffle_mutex = .{},
-            .relational_fast_mode = if (std.posix.getenv("JAIDE_RELATIONAL_FAST")) |v| std.mem.eql(u8, v, "1") else true,
+            .relational_fast_mode = relational_fast_mode,
         };
     }
     fn verifyConfigConsistency(self: *DistributedTrainerFuthark, local_vocab_size: usize) !void {
@@ -920,8 +955,23 @@ pub const DistributedTrainerFuthark = struct {
             @intFromBool(self.relational_fast_mode),
             self.runtime_max_seq_len,
             self.runtime_tokenizer_max_input_bytes,
+            self.config.training_sample_count,
+            self.config.max_line_size,
+            self.config.max_local_batch_size,
+            self.config.max_checkpoint_bytes,
+            self.config.fnds_kg_max_depth,
+            self.config.fnds_kg_branching,
+            self.config.max_knowledge_graph_input,
         };
         try self.verifyDistributedValues(config_values[0..]);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        var writer = std.io.Writer(*std.crypto.hash.Blake3, error{}, hashWrite){ .context = &hash };
+        var failure: ?anyerror = null;
+        _ = captureFailure(&failure, self.tokenizer.writeVocab(writer.any()));
+        if (try self.agreeOnStatus(failure != null)) return failure orelse TrainerError.PeerRankFailure;
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        try self.verifyDigest(digest);
         const limit = self.config.max_distributed_integer;
         const vocab_u64: u64 = @intCast(local_vocab_size);
         const dim_u64: u64 = @intCast(self.model_dim);
@@ -974,6 +1024,10 @@ pub const DistributedTrainerFuthark = struct {
         }
     }
     pub fn deinit(self: *DistributedTrainerFuthark) void {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return;
+        self.destroyed = true;
         self.accelerator.sync() catch |err| {
             std.debug.print("[Rank {d}] WARN: accelerator.sync during deinit failed: {}\n", .{ self.coordinator.rank, err });
         };
@@ -999,13 +1053,6 @@ pub const DistributedTrainerFuthark = struct {
         if (!std.math.isFinite(learning_rate) or learning_rate <= 0.0) return TrainerError.InvalidLearningRate;
         if (!std.math.isFinite(momentum) or momentum < 0.0 or momentum >= 1.0) return TrainerError.InvalidMomentum;
     }
-    fn checkedF32ToF16(value: f32) TrainerError!f16 {
-        if (!std.math.isFinite(value)) return TrainerError.InvalidFloat16Value;
-        if (value < -65504.0 or value > 65504.0) return TrainerError.InvalidFloat16Value;
-        const converted: f16 = @floatCast(value);
-        if (!std.math.isFinite(converted)) return TrainerError.InvalidFloat16Value;
-        return converted;
-    }
     fn safeUsizeToU32(value: usize) TrainerError!u32 {
         if (value > std.math.maxInt(u32)) return TrainerError.ValueOverflow;
         return @as(u32, @intCast(value));
@@ -1013,36 +1060,6 @@ pub const DistributedTrainerFuthark = struct {
     fn openReadFile(path: []const u8) !std.fs.File {
         if (std.fs.path.isAbsolute(path)) return std.fs.openFileAbsolute(path, .{ .mode = .read_only });
         return std.fs.cwd().openFile(path, .{ .mode = .read_only });
-    }
-    fn createWriteFile(path: []const u8) !std.fs.File {
-        if (std.fs.path.isAbsolute(path)) return std.fs.createFileAbsolute(path, .{ .mode = 0o600, .truncate = true, .exclusive = true });
-        return std.fs.cwd().createFile(path, .{ .mode = 0o600, .truncate = true, .exclusive = true });
-    }
-    fn deletePath(path: []const u8) void {
-        if (std.fs.path.isAbsolute(path)) {
-            std.fs.deleteFileAbsolute(path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => std.debug.print("WARN: deletePath({s}) failed: {}\n", .{ path, err }),
-            };
-            return;
-        }
-        std.fs.cwd().deleteFile(path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => std.debug.print("WARN: deletePath({s}) failed: {}\n", .{ path, err }),
-        };
-    }
-    fn renamePath(from: []const u8, to: []const u8) !void {
-        if (std.fs.path.isAbsolute(from)) return std.fs.renameAbsolute(from, to);
-        return std.fs.cwd().rename(from, to);
-    }
-    fn syncContainingDirectory(path: []const u8) void {
-        const dir_path = std.fs.path.dirname(path) orelse ".";
-        var dir = if (std.fs.path.isAbsolute(dir_path))
-            std.fs.openDirAbsolute(dir_path, .{}) catch return
-        else
-            std.fs.cwd().openDir(dir_path, .{}) catch return;
-        defer dir.close();
-        std.posix.fsync(dir.fd) catch {};
     }
     fn writeF32Array(writer: anytype, values: []const f32, require_nonnegative: bool) !void {
         try writer.writeInt(u64, @intCast(values.len), .little);
@@ -1081,37 +1098,47 @@ pub const DistributedTrainerFuthark = struct {
         defer self.nccl_mutex.unlock();
         return reduceFailureFlag(self.coordinator, local_failed);
     }
-    fn allReduceFloat32Values(self: *DistributedTrainerFuthark, values: []f32) !void {
+    fn reduceFloat32Values(self: *DistributedTrainerFuthark, values: []f32, maximum: bool) !void {
         if (values.len == 0 or self.coordinator.world_size <= 1) return;
         self.nccl_mutex.lock();
         defer self.nccl_mutex.unlock();
-        const byte_count = try std.math.mul(usize, values.len, @sizeOf(f32));
-        const device_values = try self.coordinator.allocDeviceMemory(byte_count);
+        const byte_count = std.math.mul(usize, values.len, @sizeOf(f32)) catch |err| {
+            self.coordinator.abort();
+            return err;
+        };
+        const device_values = self.coordinator.allocDeviceMemory(byte_count) catch |err| {
+            self.coordinator.abort();
+            return err;
+        };
         defer self.coordinator.freeDeviceMemory(device_values);
+        errdefer self.coordinator.abort();
         try self.coordinator.copyHostToDevice(device_values, std.mem.sliceAsBytes(values), byte_count);
-        try self.coordinator.allReduceFloat32(device_values, device_values, values.len);
-        try self.coordinator.copyDeviceToHost(std.mem.sliceAsBytes(values), device_values, byte_count);
+        if (maximum) {
+            try self.coordinator.allReduceFloat32Max(device_values, device_values, values.len);
+        } else {
+            try self.coordinator.allReduceFloat32(device_values, device_values, values.len);
+        }
         try self.coordinator.synchronize();
+        try self.coordinator.copyDeviceToHost(std.mem.sliceAsBytes(values), device_values, byte_count);
     }
-    fn allReduceFloat32MaximumValues(self: *DistributedTrainerFuthark, values: []f32) !void {
-        if (values.len == 0 or self.coordinator.world_size <= 1) return;
-        self.nccl_mutex.lock();
-        defer self.nccl_mutex.unlock();
-        const byte_count = try std.math.mul(usize, values.len, @sizeOf(f32));
-        const device_values = try self.coordinator.allocDeviceMemory(byte_count);
-        defer self.coordinator.freeDeviceMemory(device_values);
-        try self.coordinator.copyHostToDevice(device_values, std.mem.sliceAsBytes(values), byte_count);
-        try self.coordinator.allReduceFloat32Max(device_values, device_values, values.len);
-        try self.coordinator.copyDeviceToHost(std.mem.sliceAsBytes(values), device_values, byte_count);
-        try self.coordinator.synchronize();
+    fn allReduceFloat32Values(self: *DistributedTrainerFuthark, values: []f32) !void {
+        try self.reduceFloat32Values(values, false);
+    }
+    fn verifyDigest(self: *DistributedTrainerFuthark, digest: [32]u8) !void {
+        var words: [4]u64 = undefined;
+        for (&words, 0..) |*word, i| word.* = std.mem.readInt(u64, digest[i * 8 ..][0..8], .little);
+        try self.verifyDistributedValues(&words);
     }
     fn verifyDistributedValues(self: *DistributedTrainerFuthark, values: []const u64) !void {
         if (self.coordinator.world_size <= 1 or values.len == 0) return;
         const limbs_per_value: usize = 4;
         const entries_per_limb: usize = 2;
         const entry_count = try std.math.mul(usize, values.len, limbs_per_value * entries_per_limb);
-        const entries = try self.allocator.alloc(f32, entry_count);
-        defer self.allocator.free(entries);
+        var failure: ?anyerror = null;
+        const allocated = captureFailure(&failure, self.allocator.alloc(f32, entry_count));
+        defer if (allocated) |entries| self.allocator.free(entries);
+        if (try self.agreeOnStatus(failure != null)) return failure orelse TrainerError.PeerRankFailure;
+        const entries = allocated.?;
         for (values, 0..) |value, value_index| {
             var limb_index: usize = 0;
             while (limb_index < limbs_per_value) : (limb_index += 1) {
@@ -1122,7 +1149,7 @@ pub const DistributedTrainerFuthark = struct {
                 entries[offset + 1] = @floatFromInt(std.math.maxInt(u16) - limb);
             }
         }
-        try self.allReduceFloat32MaximumValues(entries);
+        try self.reduceFloat32Values(entries, true);
         for (values, 0..) |value, value_index| {
             var limb_index: usize = 0;
             while (limb_index < limbs_per_value) : (limb_index += 1) {
@@ -1134,18 +1161,11 @@ pub const DistributedTrainerFuthark = struct {
         }
     }
     fn allReduceMaximumU64Raw(self: *DistributedTrainerFuthark, value: u64, limit: u64) !u64 {
-        if (self.coordinator.world_size <= 1) return value;
-        self.nccl_mutex.lock();
-        defer self.nccl_mutex.unlock();
-        var arr = [1]f32{@as(f32, @floatFromInt(value))};
-        const byte_count = @sizeOf(f32);
-        const device_values = try self.coordinator.allocDeviceMemory(byte_count);
-        defer self.coordinator.freeDeviceMemory(device_values);
-        try self.coordinator.copyHostToDevice(device_values, std.mem.sliceAsBytes(arr[0..]), byte_count);
-        try self.coordinator.allReduceFloat32Max(device_values, device_values, arr.len);
-        try self.coordinator.copyDeviceToHost(std.mem.sliceAsBytes(arr[0..]), device_values, byte_count);
-        try self.coordinator.synchronize();
-        if (!std.math.isFinite(arr[0]) or arr[0] < 0.0 or arr[0] > @as(f32, @floatFromInt(limit))) return TrainerError.InvalidDistributedInteger;
+        if (limit > 1 << 24 or value > limit) return TrainerError.DistributedIntegerPrecisionExceeded;
+        var arr = [1]f32{@floatFromInt(value)};
+        try self.reduceFloat32Values(&arr, true);
+        if (!std.math.isFinite(arr[0]) or arr[0] < 0.0 or arr[0] > @as(f32, @floatFromInt(limit)) or
+            @trunc(arr[0]) != arr[0]) return TrainerError.InvalidDistributedInteger;
         return @as(u64, @intFromFloat(arr[0]));
     }
     fn allReduceMaximumU64(self: *DistributedTrainerFuthark, value: u64) !u64 {
@@ -1227,8 +1247,13 @@ pub const DistributedTrainerFuthark = struct {
         try self.settlePreparedBatch(failure, next_prepared);
     }
     pub fn trainEpoch(self: *DistributedTrainerFuthark, samples: [][]const u8) !f32 {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
         if (self.local_batch_size == 0) return TrainerError.InvalidBatchSize;
-        const local_batch_count: u64 = if (samples.len == 0) 0 else @as(u64, (samples.len - 1) / self.local_batch_size + 1);
+        const limited_samples = if (self.config.training_sample_count == 0) samples else samples[0..@min(samples.len, self.config.training_sample_count)];
+        if (self.training_failed) return TrainerError.InvalidTrainingState;
+        const local_batch_count: u64 = if (limited_samples.len == 0) 0 else @as(u64, (limited_samples.len - 1) / self.local_batch_size + 1);
         const target_batch_count = try self.allReduceMaximumU64(local_batch_count);
         var total_weighted_loss: f64 = 0.0;
         var total_sample_weight: f64 = 0.0;
@@ -1237,11 +1262,11 @@ pub const DistributedTrainerFuthark = struct {
         defer if (current_prepared) |*prepared| prepared.deinit();
         if (target_batch_count > 0) {
             var first_batch: [][]const u8 = &.{};
-            if (batch_start < samples.len) {
-                const remaining = samples.len - batch_start;
+            if (batch_start < limited_samples.len) {
+                const remaining = limited_samples.len - batch_start;
                 const batch_length = @min(self.local_batch_size, remaining);
                 const batch_end = try std.math.add(usize, batch_start, batch_length);
-                first_batch = samples[batch_start..batch_end];
+                first_batch = limited_samples[batch_start..batch_end];
                 batch_start = batch_end;
             }
             current_prepared = try self.prepareBatchAgreed(first_batch);
@@ -1251,11 +1276,11 @@ pub const DistributedTrainerFuthark = struct {
             var next_batch: ?[][]const u8 = null;
             if (batch_index + 1 < target_batch_count) {
                 var batch: [][]const u8 = &.{};
-                if (batch_start < samples.len) {
-                    const remaining = samples.len - batch_start;
+                if (batch_start < limited_samples.len) {
+                    const remaining = limited_samples.len - batch_start;
                     const batch_length = @min(self.local_batch_size, remaining);
                     const batch_end = try std.math.add(usize, batch_start, batch_length);
-                    batch = samples[batch_start..batch_end];
+                    batch = limited_samples[batch_start..batch_end];
                     batch_start = batch_end;
                 }
                 next_batch = batch;
@@ -1290,19 +1315,9 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
         try self.absorbStepState();
-        const reduce_buf = [2]f64{ total_weighted_loss, total_sample_weight };
-        var reduce_f32 = [2]f32{
-            @as(f32, @floatCast(reduce_buf[0])),
-            @as(f32, @floatCast(reduce_buf[1])),
-        };
-        try self.allReduceFloat32Values(reduce_f32[0..]);
-        const global_loss_sum: f64 = @as(f64, reduce_f32[0]);
-        const global_weight: f64 = @as(f64, reduce_f32[1]);
-        if (global_weight <= 0.0) {
-            std.debug.print("[WARNING] No samples processed across all ranks\n", .{});
-            return 0.0;
-        }
-        const result: f32 = @floatCast(global_loss_sum / global_weight);
+        if (!std.math.isFinite(total_sample_weight) or total_sample_weight < 0.0) return TrainerError.InvalidReductionWeight;
+        if (total_sample_weight == 0.0) return TrainerError.EmptyDataset;
+        const result: f32 = @floatCast(total_weighted_loss / total_sample_weight);
         if (!std.math.isFinite(result)) return TrainerError.InvalidLoss;
         return result;
     }
@@ -1365,12 +1380,16 @@ pub const DistributedTrainerFuthark = struct {
         first_batch: u64,
     ) !TokenEpochLayout {
         const window_size = std.math.add(usize, self.runtime_max_seq_len, 1) catch return TrainerError.ValueOverflow;
+        const shape_invalid = dataset.header.maximum_sequence_length != self.runtime_max_seq_len or
+            dataset.header.vocabulary_size != self.vocab_size or dataset.payload.len % window_size != 0;
+        if (try self.agreeOnStatus(shape_invalid)) return if (shape_invalid) TrainerError.InvalidTrainingState else TrainerError.PeerRankFailure;
+        if (self.coordinator.world_size > 1) try self.verifyDigest(dataset.digest);
         const total_windows = dataset.payload.len / window_size;
         const selected_windows = if (self.config.training_sample_count == 0)
             total_windows
         else
             @min(total_windows, self.config.training_sample_count);
-        const rank_bounds = try rankWindowBounds(selected_windows, self.coordinator.world_size, self.coordinator.rank);
+        const rank_bounds = try dataset_partition.bounds(selected_windows, self.coordinator.world_size, self.coordinator.rank);
         const local_batch_count: u64 = if (rank_bounds.count == 0) 0 else @as(u64, (rank_bounds.count - 1) / self.local_batch_size + 1);
         const global_batch_count = try self.allReduceMaximumU64(local_batch_count);
         const agreement = [_]u64{ epoch, first_batch, @intCast(selected_windows), @intCast(window_size) };
@@ -1392,18 +1411,22 @@ pub const DistributedTrainerFuthark = struct {
         batch_index: u64,
         permutation_key: u64,
     ) !PreparedBatch {
-        const batch_offset = std.math.mul(usize, @intCast(batch_index), self.local_batch_size) catch return TrainerError.ValueOverflow;
+        const batch_number = std.math.cast(usize, batch_index) orelse return TrainerError.ValueOverflow;
+        const batch_offset = std.math.mul(usize, batch_number, self.local_batch_size) catch return TrainerError.ValueOverflow;
         if (batch_offset >= layout.rank_count) return TrainerError.IndexOutOfBounds;
         const batch_size = @min(self.local_batch_size, layout.rank_count - batch_offset);
         const sequence_length = self.runtime_max_seq_len;
         if (batch_size == 0 or sequence_length == 0) return TrainerError.InvalidBatchSize;
         const token_count = std.math.mul(usize, batch_size, sequence_length) catch return TrainerError.ValueOverflow;
+        if (token_count > self.batch_buffers.inputs.len or token_count > self.batch_buffers.targets.len or
+            batch_size > self.batch_buffers.lengths.len) return TrainerError.InvalidTrainingState;
         const inputs = self.batch_buffers.inputs[0..token_count];
         const targets = self.batch_buffers.targets[0..token_count];
         const lengths = self.batch_buffers.lengths[0..batch_size];
         @memset(inputs, 0);
         @memset(targets, 0);
-        @memset(lengths, sequence_length);
+        var valid_tokens: u64 = 0;
+        var active_rows: u64 = 0;
         var row: usize = 0;
         while (row < batch_size) : (row += 1) {
             const local_position = std.math.add(usize, batch_offset, row) catch return TrainerError.ValueOverflow;
@@ -1420,6 +1443,13 @@ pub const DistributedTrainerFuthark = struct {
             @memcpy(target_row, source[1 .. sequence_length + 1]);
             for (input_row) |token| if (@as(usize, token) >= self.vocab_size) return TrainerError.TokenIndexOutOfRange;
             for (target_row) |token| if (@as(usize, token) >= self.vocab_size) return TrainerError.TokenIndexOutOfRange;
+            lengths[row] = try mmap_dataset.predictionLength(source);
+            valid_tokens = try std.math.add(u64, valid_tokens, lengths[row]);
+            active_rows += @intFromBool(lengths[row] > 0);
+        }
+        if (self.config.shuffle_target_control) {
+            var random = std.Random.DefaultPrng.init(splitMix64(permutation_key ^ splitMix64(batch_index) ^ self.coordinator.rank));
+            try self.shuffleValidTargets(targets, lengths, sequence_length, random.random());
         }
         return PreparedBatch{
             .allocator = self.allocator,
@@ -1430,12 +1460,21 @@ pub const DistributedTrainerFuthark = struct {
             .flat_target_tokens = targets,
             .effective_batch_size = batch_size,
             .sequence_length = sequence_length,
-            .local_active_samples = batch_size,
-            .local_token_count = token_count,
+            .local_active_samples = active_rows,
+            .local_token_count = valid_tokens,
             .pooled = true,
         };
     }
+    pub fn verifyTrainingPlan(self: *DistributedTrainerFuthark, epochs: usize, will_resume: bool) !void {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
+        try self.verifyDistributedValues(&.{ @intCast(epochs), @intFromBool(will_resume) });
+    }
     pub fn epochBatchCount(self: *DistributedTrainerFuthark, dataset: *const mmap_dataset.MmapTokenDataset) !u64 {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
         const layout = try self.tokenEpochLayout(dataset, 0, 0);
         return layout.global_batch_count;
     }
@@ -1448,6 +1487,10 @@ pub const DistributedTrainerFuthark = struct {
         epoch: u64,
         first_batch: u64,
     ) !f32 {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
+        if (self.training_failed) return TrainerError.InvalidTrainingState;
         const layout = try self.tokenEpochLayout(dataset, epoch, first_batch);
         const permutation_key = windowPermutationKey(self.config.embedding_seed, epoch);
         var weighted_loss: f64 = 0.0;
@@ -1473,28 +1516,31 @@ pub const DistributedTrainerFuthark = struct {
                 weight += result.sample_weight;
             }
         }
-        if (weight == 0.0) return 0.0;
+        if (!std.math.isFinite(weight) or weight < 0.0) return TrainerError.InvalidReductionWeight;
+        if (weight == 0.0) return TrainerError.EmptyDataset;
         const loss: f32 = @floatCast(weighted_loss / weight);
         if (!std.math.isFinite(loss)) return TrainerError.InvalidLoss;
         return loss;
     }
-    fn rankWindowBounds(total: usize, world_size: usize, rank: usize) !struct { start: usize, count: usize } {
-        if (world_size == 0) return TrainerError.InvalidWorldSize;
-        if (rank >= world_size) return TrainerError.InvalidRank;
-        const base = total / world_size;
-        const remainder = total % world_size;
-        const count = base + @intFromBool(rank < remainder);
-        const start = if (rank < remainder)
-            std.math.mul(usize, rank, base + 1) catch return TrainerError.ValueOverflow
-        else
-            std.math.add(
-                usize,
-                std.math.mul(usize, remainder, base + 1) catch return TrainerError.ValueOverflow,
-                std.math.mul(usize, rank - remainder, base) catch return TrainerError.ValueOverflow,
-            ) catch return TrainerError.ValueOverflow;
-        return .{ .start = start, .count = count };
+    fn shuffleValidTargets(self: *DistributedTrainerFuthark, targets: []u32, lengths: []const usize, stride: usize, random: std.Random) !void {
+        var count: usize = 0;
+        for (lengths) |length| count = try std.math.add(usize, count, length);
+        if (count < 2) return;
+        const positions = try self.allocator.alloc(usize, count);
+        defer self.allocator.free(positions);
+        var offset: usize = 0;
+        for (lengths, 0..) |length, row| {
+            for (0..length) |column| positions[offset + column] = row * stride + column;
+            offset += length;
+        }
+        var index = count - 1;
+        while (index > 0) : (index -= 1) {
+            const other = random.uintLessThan(usize, index + 1);
+            std.mem.swap(u32, &targets[positions[index]], &targets[positions[other]]);
+        }
     }
     fn prepareBatch(self: *DistributedTrainerFuthark, batch: [][]const u8) !PreparedBatch {
+        if (batch.len > self.local_batch_size) return TrainerError.InvalidBatchSize;
         var token_lists = std.ArrayList(std.ArrayList(u32)).init(self.allocator);
         errdefer {
             for (token_lists.items) |*list| list.deinit();
@@ -1505,12 +1551,18 @@ pub const DistributedTrainerFuthark = struct {
         const token_bound_bytes = try std.math.mul(usize, max_token_count, 4);
         const maximum_input_bytes = @min(token_bound_bytes, self.runtime_tokenizer_max_input_bytes);
         for (batch) |text| {
+            if (text.len > self.config.max_line_size) return TrainerError.InvalidMaxLineSize;
+            if (!std.unicode.utf8ValidateSlice(text)) return TrainerError.InvalidTokenizerData;
             var token_list = std.ArrayList(u32).init(self.allocator);
             const bounded_text = truncateUtf8Input(text, maximum_input_bytes);
             self.tokenizer.encodeBounded(bounded_text, max_token_count, &token_list) catch |err| {
                 token_list.deinit();
                 return err;
             };
+            if (std.mem.indexOfScalar(u32, token_list.items, mmap_dataset.pad_token_id) != null) {
+                token_list.deinit();
+                return TrainerError.InvalidTokenizerData;
+            }
             token_lists.append(token_list) catch |err| {
                 token_list.deinit();
                 return err;
@@ -1563,20 +1615,10 @@ pub const DistributedTrainerFuthark = struct {
         }
         if (self.config.shuffle_target_control) {
             self.shuffle_mutex.lock();
-            var local_shuffle_state = self.shuffle_control_state;
-            self.shuffle_mutex.unlock();
-            var permute_index: usize = flat_target_tokens.len;
-            while (permute_index > 1) {
-                permute_index -= 1;
-                local_shuffle_state = local_shuffle_state *% 6364136223846793005 +% 1442695040888963407;
-                const draw: usize = @intCast((local_shuffle_state >> 33) % @as(u64, @intCast(permute_index + 1)));
-                const swap = flat_target_tokens[permute_index];
-                flat_target_tokens[permute_index] = flat_target_tokens[draw];
-                flat_target_tokens[draw] = swap;
-            }
-            self.shuffle_mutex.lock();
-            self.shuffle_control_state = local_shuffle_state;
-            self.shuffle_mutex.unlock();
+            defer self.shuffle_mutex.unlock();
+            var random = std.Random.DefaultPrng.init(self.shuffle_control_state);
+            try self.shuffleValidTargets(flat_target_tokens, real_sequence_lengths, compact_seq, random.random());
+            self.shuffle_control_state = random.random().int(u64);
         }
         return PreparedBatch{
             .allocator = self.allocator,
@@ -1623,6 +1665,9 @@ pub const DistributedTrainerFuthark = struct {
             input_delta,
         );
     }
+    fn prepareGradient(self: *DistributedTrainerFuthark, gradient: *const accel.DeviceBufferF32) !@import("gpu_coordinator.zig").GradientReduction {
+        return self.coordinator.prepareGradientReduction(try gradient.rawPointer(), gradient.elementCount());
+    }
     fn reduceStackGradients(self: *DistributedTrainerFuthark, fused: *accel.FusedStepResult, pre_failure: ?anyerror) !void {
         var failure = pre_failure;
         const distributed = self.coordinator.world_size > 1;
@@ -1637,17 +1682,24 @@ pub const DistributedTrainerFuthark = struct {
                 _ = captureFailure(&failure, held.*[1].requireSameContext(ctx));
             }
         }
-        const pointer_s = if (failure == null) (if (views) |*held| captureFailure(&failure, held.*[0].rawPointer()) else null) else null;
-        const pointer_t = if (failure == null) (if (views) |*held| captureFailure(&failure, held.*[1].rawPointer()) else null) else null;
+        var reduction_s = if (failure == null and views != null)
+            captureFailure(&failure, self.prepareGradient(&views.?[0]))
+        else
+            null;
+        defer if (reduction_s) |*gradient| gradient.deinit(self.coordinator);
+        var reduction_t = if (failure == null and views != null)
+            captureFailure(&failure, self.prepareGradient(&views.?[1]))
+        else
+            null;
+        defer if (reduction_t) |*gradient| gradient.deinit(self.coordinator);
         if (try self.agreeOnStatus(failure != null)) return failure orelse TrainerError.PeerRankFailure;
         if (!distributed) return;
         if (views) |*held| {
             {
                 self.nccl_mutex.lock();
                 defer self.nccl_mutex.unlock();
-                try self.coordinator.allReduceFloat32(pointer_s.?, pointer_s.?, held.*[0].elementCount());
-                try self.coordinator.allReduceFloat32(pointer_t.?, pointer_t.?, held.*[1].elementCount());
-                try self.coordinator.synchronize();
+                try self.coordinator.reduceGradient(&reduction_s.?);
+                try self.coordinator.reduceGradient(&reduction_t.?);
             }
             held.*[0].deinit();
             held.*[1].deinit();
@@ -1658,6 +1710,7 @@ pub const DistributedTrainerFuthark = struct {
         const ctx = &self.accelerator.ctx;
         const distributed = self.coordinator.world_size > 1;
         const active = job.apply_embedding_update and self.gpu_embedding != null;
+        if (!active and failure.* == null) failure.* = TrainerError.InvalidTrainingState;
         if (failure.* == null and active and distributed) {
             const embedding = &self.gpu_embedding.?;
             {
@@ -1677,14 +1730,17 @@ pub const DistributedTrainerFuthark = struct {
         if (gradient) |*held| {
             _ = captureFailure(failure, held.requireSameContext(ctx));
         }
-        const gradient_pointer = if (failure.* == null) (if (gradient) |*held| captureFailure(failure, held.rawPointer()) else null) else null;
+        var reduction = if (failure.* == null and gradient != null)
+            captureFailure(failure, self.prepareGradient(&gradient.?))
+        else
+            null;
+        defer if (reduction) |*staged| staged.deinit(self.coordinator);
         if (try self.agreeOnStatus(failure.* != null)) return failure.* orelse TrainerError.PeerRankFailure;
         if (gradient) |*held| {
             {
                 self.nccl_mutex.lock();
                 defer self.nccl_mutex.unlock();
-                try self.coordinator.allReduceFloat32(gradient_pointer.?, gradient_pointer.?, held.elementCount());
-                try self.coordinator.synchronize();
+                try self.coordinator.reduceGradient(&reduction.?);
             }
             held.deinit();
             gradient = null;
@@ -1713,7 +1769,9 @@ pub const DistributedTrainerFuthark = struct {
         next_prepared: *?PreparedBatch,
     ) !StepResult {
         next_prepared.* = null;
-        try self.absorbStepState();
+        var preflight_failure: ?anyerror = null;
+        _ = captureFailure(&preflight_failure, self.absorbStepState());
+        if (try self.agreeOnStatus(preflight_failure != null)) return preflight_failure orelse TrainerError.PeerRankFailure;
         const global_active_samples = try self.allReduceSumU64(prepared.local_active_samples);
         if (global_active_samples == 0) {
             try self.prepareNextBatchAgreed(next_batch, next_prepared);
@@ -1734,14 +1792,19 @@ pub const DistributedTrainerFuthark = struct {
             )
         else
             1.0;
-        if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
-        const completed_step = std.math.add(u64, self.global_step, 1) catch return TrainerError.ValueOverflow;
-        const warmup_factor: f32 = if (self.config.optimizer_warmup_steps > 0 and completed_step < self.config.optimizer_warmup_steps)
-            @as(f32, @floatFromInt(completed_step)) / @as(f32, @floatFromInt(self.config.optimizer_warmup_steps))
-        else
-            1.0;
-        const learning_rate = self.learning_rate * warmup_factor;
-        if (!std.math.isFinite(learning_rate) or learning_rate <= 0.0) return TrainerError.InvalidLearningRate;
+        const step_value = captureFailure(&preflight_failure, std.math.add(u64, self.global_step, 1));
+        var learning_rate: f32 = 0.0;
+        if (step_value) |step| {
+            const warmup_factor: f32 = if (self.config.optimizer_warmup_steps > 0 and step < self.config.optimizer_warmup_steps)
+                @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(self.config.optimizer_warmup_steps))
+            else
+                1.0;
+            learning_rate = self.learning_rate * warmup_factor;
+            if (!std.math.isFinite(learning_rate) or learning_rate <= 0.0) preflight_failure = TrainerError.InvalidLearningRate;
+        }
+        if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) preflight_failure = TrainerError.InvalidReductionWeight;
+        if (try self.agreeOnStatus(preflight_failure != null)) return preflight_failure orelse TrainerError.PeerRankFailure;
+        const completed_step = step_value.?;
         const report_progress = self.coordinator.isRoot() and (completed_step <= 50 or completed_step % 10 == 0);
         const step_t0_ns = std.time.nanoTimestamp();
         if (report_progress) {
@@ -1755,9 +1818,8 @@ pub const DistributedTrainerFuthark = struct {
             if (self.config.phase_a_steps > 0 and step_for_phase < self.config.phase_a_steps) break :blk 1.0;
             const ramp_span = self.config.phase_b_steps;
             if (ramp_span == 0) break :blk self.config.reconstruction_alpha;
-            const ramp_end = std.math.add(u64, self.config.phase_a_steps, ramp_span) catch break :blk self.config.reconstruction_alpha;
-            if (step_for_phase >= ramp_end) break :blk self.config.reconstruction_alpha;
             const elapsed = step_for_phase - self.config.phase_a_steps;
+            if (elapsed >= ramp_span) break :blk self.config.reconstruction_alpha;
             const progress = @as(f32, @floatFromInt(elapsed)) / @as(f32, @floatFromInt(ramp_span));
             const value = 1.0 - progress * (1.0 - self.config.reconstruction_alpha);
             if (!std.math.isFinite(value)) break :blk self.config.reconstruction_alpha;
@@ -1829,6 +1891,18 @@ pub const DistributedTrainerFuthark = struct {
                 ));
             }
         }
+        var next_prepare_error: ?anyerror = null;
+        if (preparation_thread) |thread| {
+            thread.join();
+            preparation_thread = null;
+        }
+        if (preparation_task) |*task| {
+            next_prepare_error = task.failure;
+            next_prepared.* = task.result;
+            task.result = null;
+        }
+        try self.settlePreparedBatch(next_prepare_error, next_prepared);
+        errdefer self.training_failed = true;
         if (local_failure == null) {
             if (fused_result) |*value| {
                 _ = captureFailure(&local_failure, self.accumulateEmbeddingGradientsFromDelta(
@@ -1850,6 +1924,7 @@ pub const DistributedTrainerFuthark = struct {
         try self.step_synchronizer.processStep(self, StepUpdateJob{
             .step = completed_step,
             .local_fraction = local_fraction,
+            .local_tokens = prepared.local_token_count,
             .learning_rate = learning_rate,
             .momentum_beta = self.momentum,
             .fisher_gamma = self.config.fisher_gamma,
@@ -1872,52 +1947,25 @@ pub const DistributedTrainerFuthark = struct {
                 .{ completed_step, telemetry.loss, telemetry.reconstruction_loss, telemetry.logdet_mean, clamped_reconstruction_alpha, telemetry.source_rms, global_token_count, @divTrunc(step_total_elapsed, std.time.ns_per_ms) },
             );
         }
-        var next_prepare_error: ?anyerror = null;
-        if (preparation_thread) |thread| {
-            thread.join();
-            preparation_thread = null;
-        }
-        if (preparation_task) |*task| {
-            next_prepare_error = task.failure;
-            next_prepared.* = task.result;
-            task.result = null;
-        }
-        try self.settlePreparedBatch(next_prepare_error, next_prepared);
         return StepResult{
             .step = telemetry.step,
             .loss = telemetry.loss,
             .reconstruction_loss = telemetry.reconstruction_loss,
             .source_rms = telemetry.source_rms,
-            .sample_weight = @as(f64, @floatFromInt(prepared.local_token_count)),
+            .sample_weight = @as(f64, @floatFromInt(global_token_count)),
             .logdet_mean = telemetry.logdet_mean,
         };
     }
     pub fn trainStepFuthark(self: *DistributedTrainerFuthark, batch: [][]const u8) !StepResult {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
+        if (self.training_failed) return TrainerError.InvalidTrainingState;
         var prepared = try self.prepareBatchAgreed(batch);
         defer prepared.deinit();
         var unused_next: ?PreparedBatch = null;
         defer if (unused_next) |*value| value.deinit();
         return self.trainPreparedStepFuthark(&prepared, null, &unused_next);
-    }
-    fn makeTmpFilePath(
-        self: *DistributedTrainerFuthark,
-        suffix: []const u8,
-    ) ![]u8 {
-        const directory = try resolveTemporaryDirectory(self.allocator);
-        defer self.allocator.free(directory);
-        const timestamp = std.time.nanoTimestamp();
-        return std.fmt.allocPrint(self.allocator, "{s}{c}jaide_{s}_{d}_{d}.tmp", .{ directory, std.fs.path.sep, suffix, self.coordinator.rank, timestamp });
-    }
-    fn readWholeFile(self: *DistributedTrainerFuthark, path: []const u8, max_size: usize) ![]u8 {
-        const file = try openReadFile(path);
-        defer file.close();
-        const length_u64 = try file.getEndPos();
-        const length = std.math.cast(usize, length_u64) orelse return TrainerError.FileTooLarge;
-        if (length == 0 or length > max_size) return TrainerError.FileTooLarge;
-        const data = try self.allocator.alloc(u8, length);
-        errdefer self.allocator.free(data);
-        try file.reader().readNoEof(data);
-        return data;
     }
     fn writeNsirGraph(writer: anytype, graph: *SelfSimilarRelationalGraph, config: TrainerConfig) !void {
         if (graph.nodes.count() > config.max_node_count) return TrainerError.NodeCountTooLarge;
@@ -1978,9 +2026,10 @@ pub const DistributedTrainerFuthark = struct {
     }
     fn readNsirGraph(
         allocator: std.mem.Allocator,
-        reader: anytype,
+        stream: *CheckpointStream,
         config: TrainerConfig,
     ) !*SelfSimilarRelationalGraph {
+        const reader = stream.reader();
         const graph_ptr = try allocator.create(SelfSimilarRelationalGraph);
         var graph_ptr_committed = false;
         errdefer if (!graph_ptr_committed) allocator.destroy(graph_ptr);
@@ -1992,15 +2041,12 @@ pub const DistributedTrainerFuthark = struct {
         var ni: u32 = 0;
         while (ni < node_count) : (ni += 1) {
             const id_len = try reader.readInt(u32, .little);
-            if (id_len > config.max_id_length) return TrainerError.NodeIdTooLong;
-            const id = try allocator.alloc(u8, id_len);
-            defer allocator.free(id);
-            try reader.readNoEof(id);
+            if (id_len == 0 or id_len > config.max_id_length) return TrainerError.InvalidGraphIdentifier;
+            const id = try takeCheckpointBytes(stream, id_len);
+            if (graph_ptr.nodes.contains(id)) return TrainerError.InvalidGraphIdentifier;
             const data_len = try reader.readInt(u32, .little);
             if (data_len > config.max_node_data_length) return TrainerError.NodeDataTooLong;
-            const data_bytes = try allocator.alloc(u8, data_len);
-            defer allocator.free(data_bytes);
-            try reader.readNoEof(data_bytes);
+            const data_bytes = try takeCheckpointBytes(stream, data_len);
             const a_re = try readF64(reader);
             const a_im = try readF64(reader);
             const b_re = try readF64(reader);
@@ -2011,7 +2057,8 @@ pub const DistributedTrainerFuthark = struct {
                 std.math.Complex(f64).init(a_re, a_im),
                 std.math.Complex(f64).init(b_re, b_im),
             );
-            const node = try nsir.Node.init(graph_ptr.allocator, id, data_bytes, qubit, phase);
+            var node = try nsir.Node.init(graph_ptr.allocator, id, data_bytes, qubit, phase);
+            errdefer node.deinit();
             try graph_ptr.addNode(node);
         }
         const edge_key_count = try reader.readInt(u32, .little);
@@ -2021,16 +2068,15 @@ pub const DistributedTrainerFuthark = struct {
         while (ei < edge_key_count) : (ei += 1) {
             const src_len = try reader.readInt(u32, .little);
             if (src_len > config.max_id_length) return TrainerError.NodeIdTooLong;
-            const source = try allocator.alloc(u8, src_len);
-            defer allocator.free(source);
-            try reader.readNoEof(source);
+            const source = try takeCheckpointBytes(stream, src_len);
+            if (!graph_ptr.nodes.contains(source)) return TrainerError.InvalidGraphIdentifier;
             const tgt_len = try reader.readInt(u32, .little);
             if (tgt_len > config.max_id_length) return TrainerError.NodeIdTooLong;
-            const target = try allocator.alloc(u8, tgt_len);
-            defer allocator.free(target);
-            try reader.readNoEof(target);
+            const target = try takeCheckpointBytes(stream, tgt_len);
+            if (!graph_ptr.nodes.contains(target)) return TrainerError.InvalidGraphIdentifier;
+            if (graph_ptr.edges.contains(.{ .source = source, .target = target })) return TrainerError.InvalidGraphIdentifier;
             const count = try reader.readInt(u32, .little);
-            if (count > config.max_edge_group_count) return TrainerError.EdgeCountTooLarge;
+            if (count == 0 or count > config.max_edge_group_count) return TrainerError.EdgeCountTooLarge;
             total_edges = try std.math.add(u64, total_edges, @as(u64, count));
             if (total_edges > @as(u64, config.max_edge_group_count)) return TrainerError.EdgeCountTooLarge;
             var k: u32 = 0;
@@ -2115,24 +2161,25 @@ pub const DistributedTrainerFuthark = struct {
         }
     };
     pub fn captureCheckpointSnapshot(self: *DistributedTrainerFuthark) !*CheckpointSnapshot {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
+        if (self.training_failed) return TrainerError.InvalidTrainingState;
         if (!self.coordinator.isRoot()) return TrainerError.CheckpointSaveMustRunOnRoot;
         try self.absorbStepState();
         try self.accelerator.sync();
-        const tokenizer_tmp = try self.makeTmpFilePath("tokenizer");
-        defer self.allocator.free(tokenizer_tmp);
-        var tokenizer_tmp_committed = false;
-        defer if (!tokenizer_tmp_committed) deletePath(tokenizer_tmp);
-        try self.tokenizer.saveVocab(tokenizer_tmp);
-        const tokenizer_data = try self.readWholeFile(tokenizer_tmp, self.config.max_tokenizer_file_size);
+        var tokenizer_buffer = std.ArrayList(u8).init(self.allocator);
+        defer tokenizer_buffer.deinit();
+        try self.tokenizer.writeVocab(tokenizer_buffer.writer());
+        if (tokenizer_buffer.items.len == 0 or tokenizer_buffer.items.len > self.config.max_tokenizer_file_size) return TrainerError.FileTooLarge;
+        const tokenizer_data = try tokenizer_buffer.toOwnedSlice();
         errdefer self.allocator.free(tokenizer_data);
-        tokenizer_tmp_committed = true;
-        deletePath(tokenizer_tmp);
         var rsf_optimizer_state = try self.accelerator.readOptimizerState(self.allocator);
         errdefer rsf_optimizer_state.deinit();
         var embedding_optimizer_state: ?accel.EmbeddingOptimizerState = null;
         errdefer if (embedding_optimizer_state) |*state| state.deinit();
-        const clip_min_f32: f32 = @floatCast(self.accelerator.clip_min);
-        const clip_max_f32: f32 = @floatCast(self.accelerator.clip_max);
+        const clip_min_f32: f32 = self.accelerator.clip_min;
+        const clip_max_f32: f32 = self.accelerator.clip_max;
         if (!std.math.isFinite(clip_min_f32) or !std.math.isFinite(clip_max_f32) or !(clip_min_f32 < clip_max_f32)) return TrainerError.InvalidClipRange;
         var embedding_vocab: usize = 0;
         var embedding_dim: usize = 0;
@@ -2231,147 +2278,159 @@ pub const DistributedTrainerFuthark = struct {
         std.debug.print("Checkpoint saved to {s} at step {d}\n", .{ path, snapshot.global_step });
     }
     pub fn writeCheckpointSnapshotFile(snapshot: *const CheckpointSnapshot, path: []const u8) !void {
-        const timestamp = std.time.nanoTimestamp();
-        const checkpoint_tmp = try std.fmt.allocPrint(snapshot.allocator, "{s}.checkpoint.{d}.tmp", .{ path, timestamp });
-        defer snapshot.allocator.free(checkpoint_tmp);
-        var checkpoint_committed = false;
-        defer if (!checkpoint_committed) deletePath(checkpoint_tmp);
-        {
-            const file = try createWriteFile(checkpoint_tmp);
-            var file_closed = false;
-            defer if (!file_closed) file.close();
-            var bw = std.io.bufferedWriter(file.writer());
-            const BW = @TypeOf(bw);
-            var crc_writer = CrcTrackingWriter(BW.Writer){
-                .inner = bw.writer(),
-                .crc = std.hash.Crc32.init(),
-            };
-            const writer = crc_writer.writer();
-            try writer.writeAll(CHECKPOINT_MAGIC[0..]);
-            try writer.writeInt(u32, snapshot.checkpoint_version, .little);
-            try writer.writeInt(u32, checkpoint_envelope.ENDIAN_MARKER, .little);
-            const metadata = checkpoint_envelope.Metadata{
-                .global_step = snapshot.global_step,
-                .model_dim = @intCast(snapshot.model_dim),
-                .layer_count = @intCast(snapshot.num_layers),
-                .vocab_size = @intCast(snapshot.vocab_size),
-                .local_batch_size = @intCast(snapshot.local_batch_size),
-                .learning_rate = snapshot.learning_rate,
-                .momentum = snapshot.momentum,
-                .fisher_gamma = snapshot.fisher_gamma,
-                .fisher_epsilon = snapshot.fisher_epsilon,
-                .trust_ratio = snapshot.trust_ratio,
-                .weight_floor = snapshot.weight_floor,
-                .optimizer_warmup_steps = snapshot.optimizer_warmup_steps,
-                .spectral_interval = snapshot.spectral_interval,
-                .spectral_target_norm = snapshot.spectral_target_norm,
-                .spectral_iterations = @intCast(snapshot.spectral_iterations),
-                .reconstruction_alpha = snapshot.reconstruction_alpha,
-                .phase_a_steps = snapshot.phase_a_steps,
-                .phase_b_steps = snapshot.phase_b_steps,
-                .logdet_weight = snapshot.logdet_weight,
-                .gradient_clip_norm = snapshot.gradient_clip_norm,
-                .grad_mean = snapshot.grad_mean,
-                .use_normalized_gradient_flow = snapshot.use_normalized_gradient_flow,
-                .embedding_seed = snapshot.embedding_seed,
-                .default_max_seq_len = @intCast(snapshot.default_max_seq_len),
-                .reasoning_cycles = @intCast(snapshot.reasoning_cycles),
-                .relational_pass_interval = @intCast(snapshot.relational_pass_interval),
-                .shuffle_target_control = snapshot.shuffle_target_control,
-                .target_source_frozen = snapshot.target_source_frozen,
-                .spectral_depth_compensation = snapshot.spectral_depth_compensation,
-                .shuffle_control_state = snapshot.shuffle_control_state,
-                .relational_fast_mode = snapshot.relational_fast_mode,
-                .clip_min = snapshot.clip_min_f32,
-                .clip_max = snapshot.clip_max_f32,
-                .rsf_optimizer_step = snapshot.rsf_optimizer_state.step,
-            };
-            try checkpoint_envelope.writeMetadata(writer, metadata);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_s, false);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_t, false);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_s, false);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_t, false);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_s, true);
-            try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_t, true);
-            if (snapshot.embedding_optimizer_state) |embedding_state| {
-                try writer.writeByte(1);
-                try writer.writeInt(u64, @intCast(snapshot.embedding_vocab), .little);
-                try writer.writeInt(u64, @intCast(snapshot.embedding_dim), .little);
-                try writer.writeInt(u64, embedding_state.step, .little);
-                try writeF32Array(writer, embedding_state.master_weights, false);
-                try writeF32Array(writer, embedding_state.momentum, false);
-                try writeF32Array(writer, embedding_state.fisher, true);
-            } else {
-                try writer.writeByte(0);
-            }
-            if (snapshot.target_master_weights.len > 0) {
-                try writer.writeByte(1);
-                try writer.writeInt(u64, @intCast(snapshot.target_vocab), .little);
-                try writer.writeInt(u64, @intCast(snapshot.target_dim), .little);
-                try writeF32Array(writer, snapshot.target_master_weights, false);
-            } else {
-                try writer.writeByte(0);
-            }
-            try writer.writeAll(snapshot.knowledge_graph_nonce[0..]);
-            try writer.writeAll(snapshot.training_graph_bytes);
-            try writer.writeAll(snapshot.knowledge_graph_bytes);
-            try writer.writeInt(u64, @as(u64, snapshot.tokenizer_data.len), .little);
-            try writer.writeAll(snapshot.tokenizer_data);
-            try writer.writeInt(u32, CHECKPOINT_TRAILER, .little);
-            const final_crc = crc_writer.crc.final();
-            try bw.flush();
-            try bw.writer().writeInt(u32, final_crc, .little);
-            try bw.flush();
-            try file.sync();
-            file.close();
-            file_closed = true;
+        if (snapshot.checkpoint_version != CHECKPOINT_VERSION or snapshot.model_dim == 0 or snapshot.model_dim % 2 != 0 or
+            snapshot.num_layers == 0 or snapshot.vocab_size == 0 or snapshot.local_batch_size == 0 or snapshot.tokenizer_data.len == 0)
+            return TrainerError.CheckpointCorrupted;
+        const rsf_width = try std.math.mul(usize, snapshot.model_dim / 2, accel.rsf_coupling_width);
+        const rsf_count = try std.math.mul(usize, rsf_width, snapshot.num_layers);
+        const state = snapshot.rsf_optimizer_state;
+        for ([_][]const f32{ state.master_weights_s, state.master_weights_t, state.momentum_s, state.momentum_t, state.fisher_s, state.fisher_t }) |buffer| {
+            if (buffer.len != rsf_count) return TrainerError.InvalidWeightsShape;
         }
-        try renamePath(checkpoint_tmp, path);
-        checkpoint_committed = true;
-        syncContainingDirectory(path);
+        const embedding = snapshot.embedding_optimizer_state orelse return TrainerError.InvalidCheckpointEmbeddingFlag;
+        const embedding_count = try std.math.mul(usize, snapshot.vocab_size, snapshot.model_dim);
+        if (snapshot.embedding_vocab != snapshot.vocab_size or snapshot.embedding_dim != snapshot.model_dim or
+            embedding.master_weights.len != embedding_count or embedding.momentum.len != embedding_count or embedding.fisher.len != embedding_count)
+            return TrainerError.InvalidEmbeddingShape;
+        if (state.step != snapshot.global_step or embedding.step != state.step) return TrainerError.CheckpointCorrupted;
+        if (snapshot.target_source_frozen != (snapshot.target_master_weights.len != 0)) return TrainerError.InvalidCheckpointEmbeddingFlag;
+        if (snapshot.target_source_frozen and (snapshot.target_master_weights.len != embedding_count or
+            snapshot.target_vocab != snapshot.vocab_size or snapshot.target_dim != snapshot.model_dim))
+            return TrainerError.InvalidEmbeddingShape;
+        const directory_path = std.fs.path.dirname(path) orelse ".";
+        var directory = try std.fs.cwd().openDir(directory_path, .{ .iterate = true });
+        defer directory.close();
+        var output = try directory.atomicFile(std.fs.path.basename(path), .{ .mode = 0o600 });
+        defer output.deinit();
+        const file = output.file;
+        var bw = std.io.bufferedWriter(file.writer());
+        const BW = @TypeOf(bw);
+        var crc_writer = CrcTrackingWriter(BW.Writer){
+            .inner = bw.writer(),
+            .crc = std.hash.Crc32.init(),
+        };
+        const writer = crc_writer.writer();
+        try writer.writeAll(CHECKPOINT_MAGIC[0..]);
+        try writer.writeInt(u32, snapshot.checkpoint_version, .little);
+        try writer.writeInt(u32, checkpoint_envelope.ENDIAN_MARKER, .little);
+        const metadata = checkpoint_envelope.Metadata{
+            .global_step = snapshot.global_step,
+            .model_dim = @intCast(snapshot.model_dim),
+            .layer_count = @intCast(snapshot.num_layers),
+            .vocab_size = @intCast(snapshot.vocab_size),
+            .local_batch_size = @intCast(snapshot.local_batch_size),
+            .learning_rate = snapshot.learning_rate,
+            .momentum = snapshot.momentum,
+            .fisher_gamma = snapshot.fisher_gamma,
+            .fisher_epsilon = snapshot.fisher_epsilon,
+            .trust_ratio = snapshot.trust_ratio,
+            .weight_floor = snapshot.weight_floor,
+            .optimizer_warmup_steps = snapshot.optimizer_warmup_steps,
+            .spectral_interval = snapshot.spectral_interval,
+            .spectral_target_norm = snapshot.spectral_target_norm,
+            .spectral_iterations = @intCast(snapshot.spectral_iterations),
+            .reconstruction_alpha = snapshot.reconstruction_alpha,
+            .phase_a_steps = snapshot.phase_a_steps,
+            .phase_b_steps = snapshot.phase_b_steps,
+            .logdet_weight = snapshot.logdet_weight,
+            .gradient_clip_norm = snapshot.gradient_clip_norm,
+            .grad_mean = snapshot.grad_mean,
+            .use_normalized_gradient_flow = snapshot.use_normalized_gradient_flow,
+            .embedding_seed = snapshot.embedding_seed,
+            .default_max_seq_len = @intCast(snapshot.default_max_seq_len),
+            .reasoning_cycles = @intCast(snapshot.reasoning_cycles),
+            .relational_pass_interval = @intCast(snapshot.relational_pass_interval),
+            .shuffle_target_control = snapshot.shuffle_target_control,
+            .target_source_frozen = snapshot.target_source_frozen,
+            .spectral_depth_compensation = snapshot.spectral_depth_compensation,
+            .shuffle_control_state = snapshot.shuffle_control_state,
+            .relational_fast_mode = snapshot.relational_fast_mode,
+            .clip_min = snapshot.clip_min_f32,
+            .clip_max = snapshot.clip_max_f32,
+            .rsf_optimizer_step = snapshot.rsf_optimizer_state.step,
+        };
+        try checkpoint_envelope.writeMetadata(writer, metadata);
+        try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_s, false);
+        try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_t, false);
+        try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_s, false);
+        try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_t, false);
+        try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_s, true);
+        try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_t, true);
+        if (snapshot.embedding_optimizer_state) |embedding_state| {
+            try writer.writeByte(1);
+            try writer.writeInt(u64, @intCast(snapshot.embedding_vocab), .little);
+            try writer.writeInt(u64, @intCast(snapshot.embedding_dim), .little);
+            try writer.writeInt(u64, embedding_state.step, .little);
+            try writeF32Array(writer, embedding_state.master_weights, false);
+            try writeF32Array(writer, embedding_state.momentum, false);
+            try writeF32Array(writer, embedding_state.fisher, true);
+        } else {
+            try writer.writeByte(0);
+        }
+        if (snapshot.target_master_weights.len > 0) {
+            try writer.writeByte(1);
+            try writer.writeInt(u64, @intCast(snapshot.target_vocab), .little);
+            try writer.writeInt(u64, @intCast(snapshot.target_dim), .little);
+            try writeF32Array(writer, snapshot.target_master_weights, false);
+        } else {
+            try writer.writeByte(0);
+        }
+        try writer.writeAll(snapshot.knowledge_graph_nonce[0..]);
+        try writer.writeAll(snapshot.training_graph_bytes);
+        try writer.writeAll(snapshot.knowledge_graph_bytes);
+        try writer.writeInt(u64, @as(u64, snapshot.tokenizer_data.len), .little);
+        try writer.writeAll(snapshot.tokenizer_data);
+        try writer.writeInt(u32, CHECKPOINT_TRAILER, .little);
+        const final_crc = crc_writer.crc.final();
+        try bw.flush();
+        try bw.writer().writeInt(u32, final_crc, .little);
+        try bw.flush();
+        try file.sync();
+        try output.finish();
+        try std.posix.fsync(directory.fd);
     }
-    fn readCheckpointF32Array(self: *DistributedTrainerFuthark, reader: anytype, expected_length: usize, nonnegative: bool) ![]f32 {
-        const saved_length_u64 = try reader.readInt(u64, .little);
+    const CheckpointStream = std.io.FixedBufferStream([]const u8);
+    fn takeCheckpointBytes(stream: *CheckpointStream, count: usize) ![]const u8 {
+        if (count > stream.buffer.len - stream.pos) return TrainerError.CheckpointCorrupted;
+        const start = stream.pos;
+        stream.pos += count;
+        return stream.buffer[start..stream.pos];
+    }
+    fn readCheckpointF32Array(self: *DistributedTrainerFuthark, stream: *CheckpointStream, expected_length: usize, nonnegative: bool) ![]f32 {
+        const saved_length_u64 = try stream.reader().readInt(u64, .little);
         const saved_length = std.math.cast(usize, saved_length_u64) orelse return TrainerError.InvalidWeightsShape;
         if (saved_length != expected_length) return TrainerError.InvalidWeightsShape;
+        const byte_count = try std.math.mul(usize, saved_length, @sizeOf(f32));
+        const source = try takeCheckpointBytes(stream, byte_count);
         const values = try self.allocator.alloc(f32, saved_length);
         errdefer self.allocator.free(values);
-        var bytes: [16 * 1024]u8 = undefined;
-        var offset: usize = 0;
-        while (offset < values.len) {
-            const count = @min(bytes.len / @sizeOf(f32), values.len - offset);
-            try reader.readNoEof(bytes[0 .. count * 4]);
-            var index: usize = 0;
-            while (index < count) : (index += 1) {
-                const value: f32 = @bitCast(std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little));
-                if (!std.math.isFinite(value) or (nonnegative and value < 0.0)) return TrainerError.InvalidWeightValue;
-                values[offset + index] = value;
-            }
-            offset += count;
+        for (values, 0..) |*out, index| {
+            const value: f32 = @bitCast(std.mem.readInt(u32, source[index * 4 ..][0..4], .little));
+            if (!std.math.isFinite(value) or (nonnegative and value < 0.0)) return TrainerError.InvalidWeightValue;
+            out.* = value;
         }
         return values;
     }
     pub fn loadCheckpoint(self: *DistributedTrainerFuthark, path: []const u8) !void {
-        var failure: ?anyerror = null;
-        self.loadCheckpointLocal(path) catch |err| {
-            failure = err;
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
+        var agreement_entered = false;
+        self.loadCheckpointLocal(path, &agreement_entered) catch |err| {
+            if (!agreement_entered) _ = try self.agreeOnStatus(true);
+            return err;
         };
-        if (try self.agreeOnStatus(failure != null)) return failure orelse TrainerError.PeerRankFailure;
     }
-    fn loadCheckpointLocal(self: *DistributedTrainerFuthark, path: []const u8) !void {
+    fn loadCheckpointLocal(self: *DistributedTrainerFuthark, path: []const u8, agreement_entered: *bool) !void {
         try self.absorbStepState();
-        const raw_data = blk: {
-            const file = try openReadFile(path);
-            defer file.close();
-            const length_u64 = try file.getEndPos();
-            const length = std.math.cast(usize, length_u64) orelse return TrainerError.FileTooLarge;
-            if (length < 16) return TrainerError.CheckpointCorrupted;
-            const data = try self.allocator.alloc(u8, length);
-            errdefer self.allocator.free(data);
-            try file.reader().readNoEof(data);
-            break :blk data;
-        };
-        defer self.allocator.free(raw_data);
+        const file = try openReadFile(path);
+        defer file.close();
+        const length_u64 = try file.getEndPos();
+        if (length_u64 > self.config.max_checkpoint_bytes) return TrainerError.FileTooLarge;
+        const length = std.math.cast(usize, length_u64) orelse return TrainerError.FileTooLarge;
+        if (length < 16) return TrainerError.CheckpointCorrupted;
+        const raw_data = try std.posix.mmap(null, length, std.posix.PROT.READ, .{ .TYPE = .PRIVATE }, file.handle, 0);
+        defer std.posix.munmap(raw_data);
         const checkpoint_payload = checkpoint_envelope.validate(raw_data, CHECKPOINT_MAGIC, CHECKPOINT_VERSION) catch |err| switch (err) {
             error.Truncated, error.ChecksumMismatch, error.EndiannessMismatch => return TrainerError.CheckpointCorrupted,
             error.MagicMismatch => return TrainerError.CheckpointMagicMismatch,
@@ -2426,7 +2485,8 @@ pub const DistributedTrainerFuthark = struct {
         if (saved_model_dim != self.model_dim) return TrainerError.ModelDimMismatch;
         if (saved_num_layers != self.num_layers) return TrainerError.NumLayersMismatch;
         if (saved_vocab_size == 0 or saved_vocab_size > self.config.max_distributed_integer) return TrainerError.VocabSizeMismatch;
-        if (saved_local_batch_size == 0 or saved_local_batch_size > self.config.max_local_batch_size) return TrainerError.InvalidBatchSize;
+        if (saved_local_batch_size != self.local_batch_size) return TrainerError.InvalidBatchSize;
+        if (saved_rsf_optimizer_step != saved_global_step) return TrainerError.CheckpointCorrupted;
         try validateHyperparameters(saved_learning_rate, saved_momentum);
         if (!std.math.isFinite(saved_fisher_gamma) or saved_fisher_gamma < 0.0 or saved_fisher_gamma >= 1.0) return TrainerError.InvalidOptimizerConfiguration;
         if (!std.math.isFinite(saved_fisher_epsilon) or saved_fisher_epsilon < 1e-12) return TrainerError.InvalidOptimizerConfiguration;
@@ -2440,26 +2500,27 @@ pub const DistributedTrainerFuthark = struct {
         if (saved_reasoning_cycles == 0) return TrainerError.InvalidOptimizerConfiguration;
         if (saved_relational_pass_interval == 0) return TrainerError.InvalidRelationalPassInterval;
         if (!std.math.isFinite(clip_min_f32) or !std.math.isFinite(clip_max_f32) or clip_min_f32 >= clip_max_f32) return TrainerError.InvalidClipRange;
-        const clip_min = try checkedF32ToF16(clip_min_f32);
-        const clip_max = try checkedF32ToF16(clip_max_f32);
+        const clip_min = clip_min_f32;
+        const clip_max = clip_max_f32;
+        if (clip_min < -20.0 or clip_max > 20.0) return TrainerError.InvalidClipRange;
         const half = self.model_dim / 2;
         const columns = accel.rsf_coupling_width;
         const per_layer = try std.math.mul(usize, half, columns);
         const total_rsf_state = try std.math.mul(usize, per_layer, self.num_layers);
-        const saved_master_weights_s = try self.readCheckpointF32Array(reader, total_rsf_state, false);
+        const saved_master_weights_s = try self.readCheckpointF32Array(&fbs, total_rsf_state, false);
         defer self.allocator.free(saved_master_weights_s);
-        const saved_master_weights_t = try self.readCheckpointF32Array(reader, total_rsf_state, false);
+        const saved_master_weights_t = try self.readCheckpointF32Array(&fbs, total_rsf_state, false);
         defer self.allocator.free(saved_master_weights_t);
-        const saved_momentum_s = try self.readCheckpointF32Array(reader, total_rsf_state, false);
+        const saved_momentum_s = try self.readCheckpointF32Array(&fbs, total_rsf_state, false);
         defer self.allocator.free(saved_momentum_s);
-        const saved_momentum_t = try self.readCheckpointF32Array(reader, total_rsf_state, false);
+        const saved_momentum_t = try self.readCheckpointF32Array(&fbs, total_rsf_state, false);
         defer self.allocator.free(saved_momentum_t);
-        const saved_fisher_s = try self.readCheckpointF32Array(reader, total_rsf_state, true);
+        const saved_fisher_s = try self.readCheckpointF32Array(&fbs, total_rsf_state, true);
         defer self.allocator.free(saved_fisher_s);
-        const saved_fisher_t = try self.readCheckpointF32Array(reader, total_rsf_state, true);
+        const saved_fisher_t = try self.readCheckpointF32Array(&fbs, total_rsf_state, true);
         defer self.allocator.free(saved_fisher_t);
         const has_embedding = try reader.readByte();
-        if (has_embedding > 1) return TrainerError.InvalidCheckpointEmbeddingFlag;
+        if (has_embedding != 1) return TrainerError.InvalidCheckpointEmbeddingFlag;
         var pending_emb_master: ?[]f32 = null;
         var pending_emb_momentum: ?[]f32 = null;
         var pending_emb_fisher: ?[]f32 = null;
@@ -2469,16 +2530,17 @@ pub const DistributedTrainerFuthark = struct {
         defer if (pending_emb_master) |values| self.allocator.free(values);
         defer if (pending_emb_momentum) |values| self.allocator.free(values);
         defer if (pending_emb_fisher) |values| self.allocator.free(values);
-        if (has_embedding == 1) {
+        {
             pending_emb_vocab = std.math.cast(usize, try reader.readInt(u64, .little)) orelse return TrainerError.VocabSizeMismatch;
             pending_emb_dim = std.math.cast(usize, try reader.readInt(u64, .little)) orelse return TrainerError.ModelDimMismatch;
             if (pending_emb_vocab != saved_vocab_size) return TrainerError.VocabSizeMismatch;
             if (pending_emb_dim != self.model_dim) return TrainerError.ModelDimMismatch;
             const embedding_total = try std.math.mul(usize, pending_emb_vocab, pending_emb_dim);
             pending_emb_step = try reader.readInt(u64, .little);
-            pending_emb_master = try self.readCheckpointF32Array(reader, embedding_total, false);
-            pending_emb_momentum = try self.readCheckpointF32Array(reader, embedding_total, false);
-            pending_emb_fisher = try self.readCheckpointF32Array(reader, embedding_total, true);
+            if (pending_emb_step != saved_rsf_optimizer_step) return TrainerError.CheckpointCorrupted;
+            pending_emb_master = try self.readCheckpointF32Array(&fbs, embedding_total, false);
+            pending_emb_momentum = try self.readCheckpointF32Array(&fbs, embedding_total, false);
+            pending_emb_fisher = try self.readCheckpointF32Array(&fbs, embedding_total, true);
         }
         const has_target_source = try reader.readByte();
         if (has_target_source > 1) return TrainerError.InvalidCheckpointEmbeddingFlag;
@@ -2493,17 +2555,17 @@ pub const DistributedTrainerFuthark = struct {
             if (pending_target_vocab != saved_vocab_size) return TrainerError.VocabSizeMismatch;
             if (pending_target_dim != self.model_dim) return TrainerError.ModelDimMismatch;
             const target_total = try std.math.mul(usize, pending_target_vocab, pending_target_dim);
-            pending_target_master = try self.readCheckpointF32Array(reader, target_total, false);
+            pending_target_master = try self.readCheckpointF32Array(&fbs, target_total, false);
         }
         var loaded_nonce: [32]u8 = undefined;
         try reader.readNoEof(loaded_nonce[0..]);
-        const new_training_graph = try readNsirGraph(self.allocator, reader, self.config);
+        const new_training_graph = try readNsirGraph(self.allocator, &fbs, self.config);
         var new_training_graph_committed = false;
         errdefer if (!new_training_graph_committed) {
             new_training_graph.deinit();
             self.allocator.destroy(new_training_graph);
         };
-        const new_knowledge_graph = try readNsirGraph(self.allocator, reader, self.config);
+        const new_knowledge_graph = try readNsirGraph(self.allocator, &fbs, self.config);
         var new_knowledge_graph_committed = false;
         errdefer if (!new_knowledge_graph_committed) {
             new_knowledge_graph.deinit();
@@ -2512,30 +2574,23 @@ pub const DistributedTrainerFuthark = struct {
         const tokenizer_length_u64 = try reader.readInt(u64, .little);
         const tokenizer_length = std.math.cast(usize, tokenizer_length_u64) orelse return TrainerError.InvalidTokenizerData;
         if (tokenizer_length == 0 or tokenizer_length > self.config.max_tokenizer_file_size) return TrainerError.InvalidTokenizerData;
-        const tokenizer_data = try self.allocator.alloc(u8, tokenizer_length);
-        defer self.allocator.free(tokenizer_data);
-        try reader.readNoEof(tokenizer_data);
+        const tokenizer_data = try takeCheckpointBytes(&fbs, tokenizer_length);
         const trailer = try reader.readInt(u32, .little);
         if (trailer != CHECKPOINT_TRAILER) return TrainerError.CheckpointCorrupted;
         if (fbs.pos != checkpoint_payload.len) return TrainerError.TrailingCheckpointData;
-        const tokenizer_tmp = try self.makeTmpFilePath("tokenizer");
-        defer self.allocator.free(tokenizer_tmp);
-        var tokenizer_tmp_committed = false;
-        defer if (!tokenizer_tmp_committed) deletePath(tokenizer_tmp);
-        {
-            const tokenizer_file = try createWriteFile(tokenizer_tmp);
-            var closed = false;
-            defer if (!closed) tokenizer_file.close();
-            try tokenizer_file.writer().writeAll(tokenizer_data);
-            try tokenizer_file.sync();
-            tokenizer_file.close();
-            closed = true;
-        }
-        var new_tokenizer = try createConfiguredTokenizer(self.allocator, self.config);
+        var new_tokenizer = try MGT.init(self.allocator, &.{}, &.{}, self.tokenizer.max_vocab_size, self.tokenizer.language);
         var new_tokenizer_committed = false;
         errdefer if (!new_tokenizer_committed) new_tokenizer.deinit();
-        try new_tokenizer.loadVocab(tokenizer_tmp);
-        if (new_tokenizer.next_token_id != saved_vocab_size) return TrainerError.VocabSizeMismatch;
+        try new_tokenizer.configureRootMining(self.tokenizer.rootMiningPolicy());
+        var tokenizer_stream = std.io.fixedBufferStream(tokenizer_data);
+        try new_tokenizer.readVocab(tokenizer_stream.reader(), tokenizer_length);
+        if (new_tokenizer.next_token_id != saved_vocab_size or saved_vocab_size != self.vocab_size) return TrainerError.VocabSizeMismatch;
+        var checkpoint_tokens = new_tokenizer.id_to_token.iterator();
+        while (checkpoint_tokens.next()) |entry| {
+            const original = self.tokenizer.id_to_token.get(entry.key_ptr.*) orelse return TrainerError.InvalidTokenizerData;
+            if (!std.mem.eql(u8, original, entry.value_ptr.*)) return TrainerError.InvalidTokenizerData;
+        }
+        if (new_tokenizer.id_to_token.count() != self.tokenizer.id_to_token.count()) return TrainerError.InvalidTokenizerData;
         if (pending_emb_master != null and pending_emb_vocab != new_tokenizer.next_token_id) return TrainerError.VocabSizeMismatch;
         if (pending_target_master != null and pending_target_vocab != new_tokenizer.next_token_id) return TrainerError.VocabSizeMismatch;
         try admitEstimate(gpu_memory.EstimateConfig{
@@ -2551,14 +2606,14 @@ pub const DistributedTrainerFuthark = struct {
             .spectral_temps = false,
             .coupling = .diagonal,
         });
-        var new_accelerator_ptr = try self.allocator.create(RSFAccelerator);
+        const new_accelerator_ptr = try self.allocator.create(RSFAccelerator);
         var new_accelerator_ptr_committed = false;
         errdefer if (!new_accelerator_ptr_committed) self.allocator.destroy(new_accelerator_ptr);
         new_accelerator_ptr.* = try RSFAccelerator.initMultiLayerWithDepthScale(
             self.model_dim,
             self.num_layers,
             self.allocator,
-            self.config.spectral_depth_compensation,
+            saved_spectral_depth_compensation == 1,
         );
         var new_accelerator_committed = false;
         errdefer if (!new_accelerator_committed) new_accelerator_ptr.deinit();
@@ -2607,7 +2662,14 @@ pub const DistributedTrainerFuthark = struct {
                 master,
             );
         }
+        try new_accelerator_ptr.sync();
+        try self.accelerator.sync();
         try self.coordinator.synchronize();
+        var checkpoint_digest: [32]u8 = undefined;
+        if (self.coordinator.world_size > 1) std.crypto.hash.Blake3.hash(raw_data, &checkpoint_digest, .{});
+        agreement_entered.* = true;
+        if (try self.agreeOnStatus(false)) return TrainerError.PeerRankFailure;
+        if (self.coordinator.world_size > 1) try self.verifyDigest(checkpoint_digest);
         if (self.gpu_embedding) |*old_emb| old_emb.deinit();
         self.gpu_embedding = loaded_gpu_embedding;
         loaded_gpu_embedding_committed = true;
@@ -2654,6 +2716,9 @@ pub const DistributedTrainerFuthark = struct {
         self.config.grad_mean = saved_grad_mean == 1;
         self.config.use_normalized_gradient_flow = saved_use_normalized_gradient_flow == 1;
         self.config.embedding_seed = saved_embedding_seed;
+        self.config.default_max_seq_len = saved_default_max_seq_len;
+        self.config.clip_min = clip_min_f32;
+        self.config.clip_max = clip_max_f32;
         self.config.reasoning_cycles = saved_reasoning_cycles;
         self.config.relational_pass_interval = saved_relational_pass_interval;
         self.config.shuffle_target_control = saved_shuffle_target_control == 1;
@@ -2672,15 +2737,15 @@ pub const DistributedTrainerFuthark = struct {
         self.step_synchronizer.telemetry = self.last_step_telemetry;
         self.step_synchronizer.pending_step_increments = 0;
         self.step_synchronizer.mutex.unlock();
-        tokenizer_tmp_committed = true;
-        deletePath(tokenizer_tmp);
         std.debug.print("Checkpoint loaded from {s} at step {d}\n", .{ path, self.global_step });
+        self.training_failed = false;
     }
     fn ensureSpectralState(
         self: *DistributedTrainerFuthark,
         rows: usize,
         columns: usize,
     ) !void {
+        if (rows == 0 or columns == 0) return TrainerError.InvalidSpectralState;
         if (self.gpu_spectral_u) |u| {
             if (self.gpu_spectral_v) |v| {
                 if (u.len == rows and v.len == columns) return;
@@ -2724,9 +2789,57 @@ pub const DistributedTrainerFuthark = struct {
         }
         try self.accelerator.sync();
     }
+    pub fn importKnowledgeGraphHashes(self: *DistributedTrainerFuthark, hashes: []const u64, chunk_size: usize) !void {
+        self.operation_mutex.lock();
+        defer self.operation_mutex.unlock();
+        if (self.destroyed) return TrainerError.InvalidTrainingState;
+        if (hashes.len == 0) return TrainerError.EmptyKnowledgeGraphInput;
+        if (chunk_size == 0) return TrainerError.InvalidEnvironmentValue;
+        self.releaseKnowledgeFndsResources();
+
+        var offset: usize = 0;
+        while (offset < hashes.len) {
+            const count = @min(hashes.len - offset, chunk_size);
+            var encoded = try accel.batchEncodeGraph(
+                &self.accelerator.ctx,
+                hashes[offset .. offset + count],
+                self.config.embedding_seed,
+                self.allocator,
+            );
+            defer encoded.deinit();
+            try self.knowledge_nsir_graph.bulkImportFromGPU(
+                encoded.hashes,
+                encoded.re_a,
+                encoded.im_a,
+                encoded.re_b,
+                encoded.im_b,
+                encoded.edge_srcs,
+                encoded.edge_tgts,
+            );
+            offset += count;
+            if (self.coordinator.isRoot()) {
+                std.debug.print("[Rank 0] Knowledge graph chunk imported {d}/{d}\n", .{ offset, hashes.len });
+            }
+        }
+        try self.r_gpu.distributeGraphFast(self.knowledge_nsir_graph);
+    }
+
     pub fn buildKnowledgeGraph(self: *DistributedTrainerFuthark, text: []const u8) !void {
         if (text.len == 0) return TrainerError.EmptyKnowledgeGraphInput;
         if (text.len > self.config.max_knowledge_graph_input) return TrainerError.KnowledgeGraphInputTooLarge;
-        return TrainerError.InvalidTrainingState;
+        var seen = std.AutoHashMap(u64, void).init(self.allocator);
+        defer seen.deinit();
+        var hashes = std.ArrayList(u64).init(self.allocator);
+        defer hashes.deinit();
+
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const record = std.mem.trim(u8, line, " \t\r");
+            if (record.len == 0) continue;
+            const hash = knowledgeRecordHash(record);
+            if ((try seen.getOrPut(hash)).found_existing) continue;
+            try hashes.append(hash);
+        }
+        try self.importKnowledgeGraphHashes(hashes.items, 4096);
     }
 };

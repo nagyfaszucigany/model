@@ -5,9 +5,7 @@ const Allocator = mem.Allocator;
 const RSF = @import("../processor/rsf.zig").RSF;
 const Ranker = @import("../ranker/ranker.zig").Ranker;
 const MGT = @import("../tokenizer/mgt.zig").MGT;
-const Tensor = @import("tensor.zig").Tensor;
 const sfd = @import("../optimizer/sfd.zig");
-const ssi = @import("../index/ssi.zig");
 const nsir = @import("../core_relational/nsir_core.zig");
 const LearnedEmbedding = @import("learned_embedding.zig").LearnedEmbedding;
 
@@ -22,10 +20,10 @@ pub const ModelError = error{
 };
 
 pub const MAGIC_HEADER = "JAIDE40\x00";
-pub const CURRENT_VERSION: u32 = 1;
+pub const CURRENT_VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
 
 const MAX_METADATA_SIZE = 10 * 1024 * 1024;
-const MAX_COMPONENT_SIZE = std.math.maxInt(u32);
 
 pub const ModelMetadata = struct {
     model_name: []const u8,
@@ -99,15 +97,42 @@ pub const ModelMetadata = struct {
         const mgt_vocab_val = obj.get("mgt_vocab_size") orelse return ModelError.InvalidMetadata;
         const description_val = obj.get("description") orelse return ModelError.InvalidMetadata;
 
-        const model_name = switch (model_name_val) { .string => |s| s, else => return ModelError.InvalidMetadata };
-        const version = switch (version_val) { .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @as(u32, @intCast(i)) else return ModelError.InvalidMetadata, else => return ModelError.InvalidMetadata };
-        const created = switch (created_val) { .integer => |i| i, else => return ModelError.InvalidMetadata };
-        const rsf_layers_raw = switch (rsf_layers_val) { .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata, else => return ModelError.InvalidMetadata };
-        const rsf_dim_raw = switch (rsf_dim_val) { .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata, else => return ModelError.InvalidMetadata };
-        const ranker_ngrams_raw = switch (ranker_ngrams_val) { .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata, else => return ModelError.InvalidMetadata };
-        const ranker_lsh_raw = switch (ranker_lsh_val) { .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata, else => return ModelError.InvalidMetadata };
-        const mgt_vocab_raw = switch (mgt_vocab_val) { .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata, else => return ModelError.InvalidMetadata };
-        const description = switch (description_val) { .string => |s| s, else => return ModelError.InvalidMetadata };
+        const model_name = switch (model_name_val) {
+            .string => |s| s,
+            else => return ModelError.InvalidMetadata,
+        };
+        const version = switch (version_val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @as(u32, @intCast(i)) else return ModelError.InvalidMetadata,
+            else => return ModelError.InvalidMetadata,
+        };
+        const created = switch (created_val) {
+            .integer => |i| i,
+            else => return ModelError.InvalidMetadata,
+        };
+        const rsf_layers_raw = switch (rsf_layers_val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata,
+            else => return ModelError.InvalidMetadata,
+        };
+        const rsf_dim_raw = switch (rsf_dim_val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata,
+            else => return ModelError.InvalidMetadata,
+        };
+        const ranker_ngrams_raw = switch (ranker_ngrams_val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata,
+            else => return ModelError.InvalidMetadata,
+        };
+        const ranker_lsh_raw = switch (ranker_lsh_val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata,
+            else => return ModelError.InvalidMetadata,
+        };
+        const mgt_vocab_raw = switch (mgt_vocab_val) {
+            .integer => |i| if (i >= 0 and i <= std.math.maxInt(usize)) i else return ModelError.InvalidMetadata,
+            else => return ModelError.InvalidMetadata,
+        };
+        const description = switch (description_val) {
+            .string => |s| s,
+            else => return ModelError.InvalidMetadata,
+        };
 
         const model_name_duped = try allocator.dupe(u8, model_name);
         errdefer allocator.free(model_name_duped);
@@ -206,490 +231,344 @@ pub const ModelFormat = struct {
     }
 };
 
-fn hashIntLittleEndian(comptime T: type, hasher: *std.crypto.hash.sha2.Sha256, value: T) void {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    mem.writeInt(T, &bytes, value, .little);
-    hasher.update(bytes[0..]);
+fn startComponent(buffered: anytype, file: fs.File, present: bool) !?u64 {
+    const writer = buffered.writer();
+    try writer.writeByte(@intFromBool(present));
+    if (!present) return null;
+    try buffered.flush();
+    const length_offset = try file.getPos();
+    try writer.writeInt(u64, 0, .little);
+    return length_offset;
 }
 
-fn writeHashIntLittleEndian(comptime T: type, writer: anytype, hasher: *std.crypto.hash.sha2.Sha256, value: T) !void {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    mem.writeInt(T, &bytes, value, .little);
-    hasher.update(bytes[0..]);
-    try writer.writeAll(&bytes);
+fn finishComponent(buffered: anytype, file: fs.File, offset: u64) !void {
+    try buffered.flush();
+    const end = try file.getPos();
+    var length: [8]u8 = undefined;
+    mem.writeInt(u64, &length, end - offset - length.len, .little);
+    try file.pwriteAll(&length, offset);
+}
+
+fn checksumFile(file: fs.File, length: u64) ![32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < length) {
+        const chunk = buffer[0..@min(buffer.len, length - offset)];
+        if (try file.preadAll(chunk, offset) != chunk.len) return error.EndOfStream;
+        hasher.update(chunk);
+        offset += chunk.len;
+    }
+    return hasher.finalResult();
 }
 
 pub fn exportModel(model: *ModelFormat, path: []const u8) !void {
-    var file = try fs.cwd().createFile(path, .{});
-    defer file.close();
+    var atomic = try fs.cwd().atomicFile(path, .{});
+    defer atomic.deinit();
+    const file = atomic.file;
+    var buffered = std.io.bufferedWriter(file.writer());
+    const writer = buffered.writer();
+    var metadata = model.metadata;
+    metadata.version = CURRENT_VERSION;
+    if (model.rsf) |rsf| {
+        metadata.rsf_layers = try rsf.layerCount();
+        metadata.rsf_dim = try rsf.dim();
+    } else {
+        metadata.rsf_layers = 0;
+        metadata.rsf_dim = 0;
+    }
+    if (model.ranker) |ranker| {
+        const rsf = model.rsf orelse return ModelError.MissingComponent;
+        if (ranker.model_id != rsf.id) return ModelError.CorruptedData;
+        metadata.ranker_ngrams = ranker.num_ngrams;
+        metadata.ranker_lsh_tables = ranker.num_hash_functions;
+    } else {
+        metadata.ranker_ngrams = 0;
+        metadata.ranker_lsh_tables = 0;
+    }
+    metadata.mgt_vocab_size = if (model.mgt) |mgt| mgt.vocabSize() else 0;
 
-    var buffered_writer = std.io.bufferedWriter(file.writer());
-    const writer = buffered_writer.writer();
-
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
+    const json = try metadata.toJson(model.allocator);
+    defer model.allocator.free(json);
+    if (json.len > MAX_METADATA_SIZE) return ModelError.CorruptedData;
     try writer.writeAll(MAGIC_HEADER);
-    hasher.update(MAGIC_HEADER);
-
-    try writeHashIntLittleEndian(u32, writer, &hasher, CURRENT_VERSION);
-
-    if (model.rsf) |rsf| {
-        if (rsf.ctrl) |c| {
-            model.metadata.rsf_layers = c.num_layers;
-            model.metadata.rsf_dim = c.dim;
-        }
+    try writer.writeInt(u32, CURRENT_VERSION, .little);
+    try writer.writeInt(u32, @intCast(json.len), .little);
+    try writer.writeAll(json);
+    if (try startComponent(&buffered, file, model.rsf != null)) |offset| {
+        try model.rsf.?.writeTo(writer);
+        try finishComponent(&buffered, file, offset);
     }
-    if (model.ranker) |ranker| {
-        model.metadata.ranker_ngrams = ranker.num_ngrams;
-        model.metadata.ranker_lsh_tables = ranker.num_hash_functions;
+    if (try startComponent(&buffered, file, model.ranker != null)) |offset| {
+        try model.ranker.?.writeTo(writer);
+        try finishComponent(&buffered, file, offset);
     }
-    if (model.mgt) |mgt| {
-        model.metadata.mgt_vocab_size = mgt.vocabSize();
+    if (try startComponent(&buffered, file, model.mgt != null)) |offset| {
+        const mgt = model.mgt.?;
+        try writer.writeByte(@intFromEnum(mgt.language));
+        try writer.writeByte(@intFromBool(mgt.allow_dynamic_tokens));
+        try writer.writeByte(@intFromBool(mgt.max_vocab_size != null));
+        if (mgt.max_vocab_size) |limit| try writer.writeInt(u32, limit, .little);
+        try writer.writeInt(u64, mgt.root_min_frequency, .little);
+        try writer.writeInt(u64, @intCast(mgt.root_capacity_divisor), .little);
+        try writer.writeByte(@intFromEnum(mgt.root_evidence));
+        try mgt.writeVocab(writer);
+        try finishComponent(&buffered, file, offset);
     }
-
-    const metadata_json = try model.metadata.toJson(model.allocator);
-    defer model.allocator.free(metadata_json);
-
-    if (metadata_json.len > std.math.maxInt(u32)) return ModelError.CorruptedData;
-    const metadata_len: u32 = @intCast(metadata_json.len);
-    try writeHashIntLittleEndian(u32, writer, &hasher, metadata_len);
-    try writer.writeAll(metadata_json);
-    hasher.update(metadata_json);
-
-    if (model.rsf) |rsf| {
-        try writer.writeByte(1);
-        hasher.update(&.{1});
-
-        var rsf_buf = std.ArrayList(u8).init(model.allocator);
-        defer rsf_buf.deinit();
-        var rsf_writer = rsf_buf.writer();
-
-        const rc = rsf.ctrl orelse return ModelError.CorruptedData;
-        const num_layers_u64: u64 = @intCast(rc.num_layers);
-        const dim_u64: u64 = @intCast(rc.dim);
-
-        try rsf_writer.writeInt(u64, num_layers_u64, .little);
-        try rsf_writer.writeInt(u64, dim_u64, .little);
-
-        for (rc.layers) |layer| {
-            try layer.s_weight.save(rsf_writer);
-            try layer.t_weight.save(rsf_writer);
-        }
-
-        const rsf_data = try rsf_buf.toOwnedSlice();
-        defer model.allocator.free(rsf_data);
-
-        if (rsf_data.len > MAX_COMPONENT_SIZE) return ModelError.CorruptedData;
-        const rsf_len: u32 = @intCast(rsf_data.len);
-        try writeHashIntLittleEndian(u32, writer, &hasher, rsf_len);
-        try writer.writeAll(rsf_data);
-        hasher.update(rsf_data);
-    } else {
-        try writer.writeByte(0);
-        hasher.update(&.{0});
+    if (try startComponent(&buffered, file, model.embedding != null)) |offset| {
+        try model.embedding.?.writeTo(writer, true);
+        try finishComponent(&buffered, file, offset);
     }
+    try buffered.flush();
 
-    if (model.ranker) |ranker| {
-        try writer.writeByte(1);
-        hasher.update(&.{1});
-
-        var ranker_buf = std.ArrayList(u8).init(model.allocator);
-        defer ranker_buf.deinit();
-        var ranker_writer = ranker_buf.writer();
-
-        try ranker_writer.writeByte(1);
-
-        const num_weights_u64: u64 = @intCast(ranker.ngram_weights.len);
-        try ranker_writer.writeInt(u64, num_weights_u64, .little);
-
-        for (ranker.ngram_weights) |w| {
-            const w_bits: u32 = @bitCast(w);
-            try ranker_writer.writeInt(u32, w_bits, .little);
-        }
-
-        const num_hash_funcs_u64: u64 = @intCast(ranker.num_hash_functions);
-        try ranker_writer.writeInt(u64, num_hash_funcs_u64, .little);
-
-        if (ranker.lsh_hash_params.len != ranker.num_hash_functions * 2) return ModelError.CorruptedData;
-        for (ranker.lsh_hash_params) |t| {
-            try ranker_writer.writeInt(u64, t, .little);
-        }
-
-        try ranker_writer.writeInt(u64, ranker.seed, .little);
-
-        const ranker_data = try ranker_buf.toOwnedSlice();
-        defer model.allocator.free(ranker_data);
-
-        if (ranker_data.len > MAX_COMPONENT_SIZE) return ModelError.CorruptedData;
-        const ranker_len: u32 = @intCast(ranker_data.len);
-        try writeHashIntLittleEndian(u32, writer, &hasher, ranker_len);
-        try writer.writeAll(ranker_data);
-        hasher.update(ranker_data);
-    } else {
-        try writer.writeByte(0);
-        hasher.update(&.{0});
-    }
-
-    if (model.mgt) |mgt| {
-        try writer.writeByte(1);
-        hasher.update(&.{1});
-
-        var mgt_buf = std.ArrayList(u8).init(model.allocator);
-        defer mgt_buf.deinit();
-        var mgt_writer = mgt_buf.writer();
-
-        const vocab_size_u32: u32 = @intCast(mgt.vocabSize());
-        try mgt_writer.writeInt(u32, vocab_size_u32, .little);
-
-        var keys = try model.allocator.alloc([]const u8, mgt.token_to_id.count());
-        defer model.allocator.free(keys);
-        {
-            var i: usize = 0;
-            var it = mgt.token_to_id.iterator();
-            while (it.next()) |entry| {
-                keys[i] = entry.key_ptr.*;
-                i += 1;
-            }
-        }
-        std.sort.heap([]const u8, keys, {}, struct {
-            fn compare(ctx: void, a: []const u8, b: []const u8) bool {
-                _ = ctx;
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.compare);
-
-        for (keys) |word| {
-            const word_len: u32 = @intCast(word.len);
-            try mgt_writer.writeInt(u32, word_len, .little);
-            try mgt_writer.writeAll(word);
-        }
-
-        const mgt_data = try mgt_buf.toOwnedSlice();
-        defer model.allocator.free(mgt_data);
-
-        if (mgt_data.len > MAX_COMPONENT_SIZE) return ModelError.CorruptedData;
-        const mgt_len: u32 = @intCast(mgt_data.len);
-        try writeHashIntLittleEndian(u32, writer, &hasher, mgt_len);
-        try writer.writeAll(mgt_data);
-        hasher.update(mgt_data);
-    } else {
-        try writer.writeByte(0);
-        hasher.update(&.{0});
-    }
-
-    var checksum: [32]u8 = undefined;
-    hasher.final(&checksum);
-    try writer.writeAll(&checksum);
-
-    try buffered_writer.flush();
-
-    if (model.embedding) |*emb| {
-        var emb_path_buf: [4096]u8 = undefined;
-        const emb_path = std.fmt.bufPrint(&emb_path_buf, "{s}.embedding", .{path}) catch null;
-        if (emb_path) |ep| {
-            emb.save(ep) catch {};
-        }
-    }
+    const payload_size = try file.getPos();
+    const checksum = checksum: {
+        const reader_file = try atomic.dir.openFile(&atomic.tmp_path_buf, .{});
+        defer reader_file.close();
+        break :checksum try checksumFile(reader_file, payload_size);
+    };
+    try file.writeAll(&checksum);
+    try file.sync();
+    try atomic.finish();
+    model.metadata = metadata;
 }
 
-fn ComponentReader(comptime ReaderType: type) type {
+fn BoundedReader(comptime ReaderType: type) type {
     return struct {
-        inner: ReaderType,
-        hasher: *std.crypto.hash.sha2.Sha256,
-        bytes_read: usize,
-
         const Self = @This();
+        const Reader = std.io.GenericReader(*Self, ReaderType.Error, read);
+        inner: ReaderType,
+        remaining: u64,
+
+        fn read(self: *Self, bytes: []u8) ReaderType.Error!usize {
+            const count = try self.inner.read(bytes[0..@min(bytes.len, self.remaining)]);
+            self.remaining -= count;
+            return count;
+        }
+
+        fn reader(self: *Self) Reader {
+            return .{ .context = self };
+        }
 
         pub fn readByte(self: *Self) !u8 {
-            const byte = try self.inner.readByte();
-            self.hasher.update(&.{byte});
-            self.bytes_read += 1;
-            return byte;
+            var bytes: [1]u8 = undefined;
+            try self.readNoEof(&bytes);
+            return bytes[0];
         }
 
         pub fn readInt(self: *Self, comptime T: type, endian: std.builtin.Endian) !T {
             var bytes: [@sizeOf(T)]u8 = undefined;
-            try self.inner.readNoEof(&bytes);
-            self.hasher.update(&bytes);
-            self.bytes_read += @sizeOf(T);
+            try self.readNoEof(&bytes);
             return mem.readInt(T, &bytes, endian);
         }
 
-        pub fn readNoEof(self: *Self, buf: []u8) !void {
-            try self.inner.readNoEof(buf);
-            self.hasher.update(buf);
-            self.bytes_read += buf.len;
+        pub fn readNoEof(self: *Self, bytes: []u8) !void {
+            if (bytes.len > self.remaining) return error.EndOfStream;
+            try self.inner.readNoEof(bytes);
+            self.remaining -= bytes.len;
         }
     };
+}
+
+fn readBool(reader: anytype) !bool {
+    return switch (try reader.readByte()) {
+        0 => false,
+        1 => true,
+        else => ModelError.CorruptedData,
+    };
+}
+
+fn componentLength(reader: anytype, version: u32) !?u64 {
+    if (!try readBool(reader)) return null;
+    const length: u64 = if (version == LEGACY_VERSION)
+        try reader.readInt(u32, .little)
+    else
+        try reader.readInt(u64, .little);
+    if (length == 0 or length > reader.remaining) return ModelError.CorruptedData;
+    return length;
+}
+
+fn readLegacyRSF(allocator: Allocator, reader: anytype) !RSF {
+    const layer_count = try reader.readInt(u64, .little);
+    const dim = try reader.readInt(u64, .little);
+    if (layer_count == 0 or dim == 0) return ModelError.CorruptedData;
+    const per_layer_bytes = try std.math.add(u64, 48, try std.math.mul(u64, dim, 16));
+    if (reader.remaining != try std.math.mul(u64, layer_count, per_layer_bytes)) return ModelError.CorruptedData;
+    const model_dim = std.math.cast(usize, dim) orelse return ModelError.CorruptedData;
+    const num_layers = std.math.cast(usize, layer_count) orelse return ModelError.CorruptedData;
+    var rsf = try RSF.init(allocator, model_dim, num_layers);
+    errdefer rsf.deinit();
+    const width = try std.math.mul(usize, model_dim, 2);
+    const scale = try allocator.alloc(f32, width);
+    defer allocator.free(scale);
+    const translate = try allocator.alloc(f32, width);
+    defer allocator.free(translate);
+    for (0..num_layers) |layer| {
+        for ([_][]f32{ scale, translate }) |values| {
+            if ((try reader.readInt(u64, .little)) != 2 or
+                (try reader.readInt(u64, .little)) != dim or
+                (try reader.readInt(u64, .little)) != 2)
+                return ModelError.CorruptedData;
+            for (values) |*value| {
+                value.* = @bitCast(try reader.readInt(u32, .little));
+                if (!std.math.isFinite(value.*)) return ModelError.CorruptedData;
+            }
+        }
+        try rsf.writeLayerWeights(layer, scale, translate);
+    }
+    return rsf;
+}
+
+fn readLegacyRanker(allocator: Allocator, reader: anytype, rsf: *const RSF) !Ranker {
+    if ((try reader.readByte()) != 1) return ModelError.UnsupportedVersion;
+    const ngrams = try reader.readInt(u64, .little);
+    const RankerConfig = @import("../ranker/ranker.zig").RankerConfig;
+    if (ngrams == 0 or ngrams > RankerConfig.MAX_NGRAM_ORDER) return ModelError.CorruptedData;
+    var weights: [RankerConfig.MAX_NGRAM_ORDER]f32 = undefined;
+    for (weights[0..@intCast(ngrams)]) |*value| {
+        value.* = @bitCast(try reader.readInt(u32, .little));
+        if (!std.math.isFinite(value.*)) return ModelError.CorruptedData;
+    }
+    const hashes = try reader.readInt(u64, .little);
+    if (reader.remaining < 8 or hashes == 0 or hashes != (reader.remaining - 8) / 16 or
+        (reader.remaining - 8) % 16 != 0)
+        return ModelError.CorruptedData;
+    const count = std.math.cast(usize, hashes) orelse return ModelError.CorruptedData;
+    const params = try allocator.alloc(u64, try std.math.mul(usize, count, 2));
+    defer allocator.free(params);
+    for (params) |*param| param.* = try reader.readInt(u64, .little);
+    const seed = try reader.readInt(u64, .little);
+    const ranker = try Ranker.init(allocator, @intCast(ngrams), count, seed, rsf);
+    @memcpy(ranker.ngram_weights, weights[0..ranker.num_ngrams]);
+    @memcpy(ranker.lsh_hash_params, params);
+    return ranker;
+}
+
+fn readLegacyVocab(allocator: Allocator, reader: anytype) !MGT {
+    const vocab_size = try reader.readInt(u32, .little);
+    if (vocab_size > reader.remaining / 4) return ModelError.CorruptedData;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const words = try temp.alloc([]const u8, vocab_size);
+    for (words) |*word| {
+        const length = try reader.readInt(u32, .little);
+        if (length > reader.remaining) return ModelError.CorruptedData;
+        const bytes = try temp.alloc(u8, length);
+        try reader.readNoEof(bytes);
+        word.* = bytes;
+    }
+    return MGT.init(allocator, words, &.{}, null, .english);
+}
+
+fn readVocab(allocator: Allocator, reader: anytype) !MGT {
+    const language = std.meta.intToEnum(MGT.Language, try reader.readByte()) catch return ModelError.CorruptedData;
+    const dynamic = try readBool(reader);
+    const max_size: ?u32 = if (try readBool(reader)) try reader.readInt(u32, .little) else null;
+    const min_frequency = try reader.readInt(u64, .little);
+    const capacity_divisor = std.math.cast(usize, try reader.readInt(u64, .little)) orelse return ModelError.CorruptedData;
+    if (min_frequency == 0 or capacity_divisor == 0) return ModelError.CorruptedData;
+    const evidence = std.meta.intToEnum(MGT.RootEvidence, try reader.readByte()) catch return ModelError.CorruptedData;
+    var mgt = try MGT.init(allocator, &.{}, &.{}, max_size, language);
+    errdefer mgt.deinit();
+    mgt.root_min_frequency = min_frequency;
+    mgt.root_capacity_divisor = capacity_divisor;
+    mgt.root_evidence = evidence;
+    try mgt.readVocab(reader.reader(), reader.remaining);
+    mgt.allow_dynamic_tokens = dynamic;
+    return mgt;
 }
 
 pub fn importModel(path: []const u8, allocator: Allocator) !ModelFormat {
     const file = try fs.cwd().openFile(path, .{});
     defer file.close();
+    const file_size = try file.getEndPos();
+    const checksum_size = 32;
+    if (file_size < MAGIC_HEADER.len + 8 + checksum_size) return ModelError.InvalidMagicHeader;
+    const payload_size = file_size - checksum_size;
+    var checksum: [checksum_size]u8 = undefined;
+    if (try file.preadAll(&checksum, payload_size) != checksum.len) return error.EndOfStream;
+    const calculated = try checksumFile(file, payload_size);
+    if (!mem.eql(u8, &calculated, &checksum)) return ModelError.ChecksumMismatch;
 
-    const stat = try file.stat();
-    if (stat.size < MAGIC_HEADER.len + @sizeOf(u32) + @sizeOf(u32) + 32) return ModelError.InvalidMagicHeader;
-
-    var buffered_reader = std.io.bufferedReader(file.reader());
-    const reader = buffered_reader.reader();
-
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
+    var buffered = std.io.bufferedReader(file.reader());
+    const reader = buffered.reader();
+    var payload = BoundedReader(@TypeOf(reader)){ .inner = reader, .remaining = payload_size };
     var magic: [MAGIC_HEADER.len]u8 = undefined;
-    try reader.readNoEof(&magic);
-    if (!mem.eql(u8, magic[0..], MAGIC_HEADER)) {
-        return ModelError.InvalidMagicHeader;
-    }
-    hasher.update(magic[0..]);
-
-    const version = try reader.readInt(u32, .little);
-    hashIntLittleEndian(u32, &hasher, version);
-
-    if (version != CURRENT_VERSION) {
-        return ModelError.UnsupportedVersion;
-    }
-
-    const metadata_len = try reader.readInt(u32, .little);
-    hashIntLittleEndian(u32, &hasher, metadata_len);
-
-    if (metadata_len > MAX_METADATA_SIZE) return ModelError.CorruptedData;
-
-    const metadata_json = try allocator.alloc(u8, metadata_len);
-    defer allocator.free(metadata_json);
-    try reader.readNoEof(metadata_json);
-    hasher.update(metadata_json);
-
-    const metadata = try ModelMetadata.fromJson(allocator, metadata_json);
-
+    try payload.readNoEof(&magic);
+    if (!mem.eql(u8, &magic, MAGIC_HEADER)) return ModelError.InvalidMagicHeader;
+    const version = try payload.readInt(u32, .little);
+    if (version != CURRENT_VERSION and version != LEGACY_VERSION) return ModelError.UnsupportedVersion;
+    const metadata_len = try payload.readInt(u32, .little);
+    if (metadata_len > MAX_METADATA_SIZE or metadata_len > payload.remaining) return ModelError.CorruptedData;
+    const json = try allocator.alloc(u8, metadata_len);
+    defer allocator.free(json);
+    try payload.readNoEof(json);
     var model = ModelFormat{
-        .metadata = metadata,
+        .metadata = try ModelMetadata.fromJson(allocator, json),
         .allocator = allocator,
     };
     errdefer model.deinit();
+    const payload_reader = payload.reader();
+    const Component = BoundedReader(@TypeOf(payload_reader));
 
-    const has_rsf = try reader.readByte();
-    hasher.update(&.{has_rsf});
-
-    if (has_rsf == 1) {
-        const rsf_len = try reader.readInt(u32, .little);
-        hashIntLittleEndian(u32, &hasher, rsf_len);
-
-        if (rsf_len > MAX_COMPONENT_SIZE) return ModelError.CorruptedData;
-        if (rsf_len < 16) return ModelError.CorruptedData;
-
-        var rsf_comp_reader = ComponentReader(@TypeOf(reader)){
-            .inner = reader,
-            .hasher = &hasher,
-            .bytes_read = 0,
-        };
-        var rsf_reader = &rsf_comp_reader;
-
-        const num_layers_u64 = try rsf_reader.readInt(u64, .little);
-        const dim_u64 = try rsf_reader.readInt(u64, .little);
-
-        if (num_layers_u64 > 1000000 or dim_u64 > 10000000 or num_layers_u64 > std.math.maxInt(usize) or dim_u64 > std.math.maxInt(usize)) return ModelError.CorruptedData;
-
-        const num_layers = @as(usize, @intCast(num_layers_u64));
-        const dim = @as(usize, @intCast(dim_u64));
-
-        var rsf = try allocator.create(RSF);
+    if (try componentLength(&payload, version)) |length| {
+        var component = Component{ .inner = payload_reader, .remaining = length };
+        const rsf = try allocator.create(RSF);
         errdefer allocator.destroy(rsf);
-        rsf.* = try RSF.init(allocator, dim, num_layers);
+        rsf.* = if (version == LEGACY_VERSION) try readLegacyRSF(allocator, &component) else try RSF.readFrom(allocator, &component, length, null);
         errdefer rsf.deinit();
-
-        const lrc = rsf.ctrl orelse return ModelError.CorruptedData;
-        var l: usize = 0;
-        while (l < num_layers) : (l += 1) {
-            lrc.layers[l].s_weight.deinit();
-            lrc.layers[l].t_weight.deinit();
-
-            lrc.layers[l].s_weight = try Tensor.load(allocator, rsf_reader);
-            lrc.layers[l].t_weight = try Tensor.load(allocator, rsf_reader);
-        }
-
-        if (rsf_comp_reader.bytes_read != rsf_len) return ModelError.CorruptedData;
-
+        if (component.remaining != 0) return ModelError.CorruptedData;
+        model.metadata.rsf_dim = try rsf.dim();
+        model.metadata.rsf_layers = try rsf.layerCount();
         model.rsf = rsf;
-        model.metadata.rsf_layers = num_layers;
-        model.metadata.rsf_dim = dim;
-    } else if (has_rsf != 0) {
-        return ModelError.CorruptedData;
     }
 
-    const has_ranker = try reader.readByte();
-    hasher.update(&.{has_ranker});
-
-    if (has_ranker == 1) {
-        const ranker_len = try reader.readInt(u32, .little);
-        hashIntLittleEndian(u32, &hasher, ranker_len);
-
-        if (ranker_len > MAX_COMPONENT_SIZE) return ModelError.CorruptedData;
-        if (ranker_len < 1) return ModelError.CorruptedData;
-
-        var ranker_comp_reader = ComponentReader(@TypeOf(reader)){
-            .inner = reader,
-            .hasher = &hasher,
-            .bytes_read = 0,
-        };
-        var ranker_reader = &ranker_comp_reader;
-
-        const ranker_version = try ranker_reader.readByte();
-        if (ranker_version != 1) return ModelError.UnsupportedVersion;
-
-        const num_weights_u64 = try ranker_reader.readInt(u64, .little);
-        if (num_weights_u64 > 1000000000 or num_weights_u64 > std.math.maxInt(usize)) return ModelError.CorruptedData;
-
+    if (try componentLength(&payload, version)) |length| {
+        var component = Component{ .inner = payload_reader, .remaining = length };
+        const rsf = model.rsf orelse return ModelError.MissingComponent;
         const ranker = try allocator.create(Ranker);
         errdefer allocator.destroy(ranker);
-
-        const num_weights = @as(usize, @intCast(num_weights_u64));
-        const ngram_weights_alloc = try allocator.alloc(f32, num_weights);
-        errdefer allocator.free(ngram_weights_alloc);
-
-        @memset(ngram_weights_alloc, 0);
-
-        for (ngram_weights_alloc) |*w| {
-            const w_int = try ranker_reader.readInt(u32, .little);
-            w.* = @bitCast(w_int);
+        if (version == LEGACY_VERSION) {
+            ranker.* = try readLegacyRanker(allocator, &component, rsf);
+        } else {
+            ranker.* = try Ranker.init(allocator, 1, 1, 0, rsf);
+            errdefer ranker.deinit();
+            try ranker.readFrom(&component, length);
         }
-
-        const num_hash_funcs_u64 = try ranker_reader.readInt(u64, .little);
-        if (num_hash_funcs_u64 > 1000 or num_hash_funcs_u64 > std.math.maxInt(usize)) return ModelError.CorruptedData;
-        const num_hash_funcs = @as(usize, @intCast(num_hash_funcs_u64));
-
-        const lsh_hash_params = try allocator.alloc(u64, num_hash_funcs * 2);
-        errdefer allocator.free(lsh_hash_params);
-
-        for (lsh_hash_params) |*t| {
-            t.* = try ranker_reader.readInt(u64, .little);
-        }
-
-        const seed = try ranker_reader.readInt(u64, .little);
-
-        const ranker_model = model.rsf orelse return ModelError.MissingComponent;
-        var ranker_value = try Ranker.init(allocator, num_weights, num_hash_funcs, seed, ranker_model);
-        errdefer ranker_value.deinit();
-        allocator.free(ranker_value.ngram_weights);
-        allocator.free(ranker_value.lsh_hash_params);
-        ranker_value.ngram_weights = ngram_weights_alloc;
-        ranker_value.lsh_hash_params = lsh_hash_params;
-        ranker_value.num_ngrams = num_weights;
-        ranker_value.num_hash_functions = num_hash_funcs;
-        ranker.* = ranker_value;
-
-        if (ranker_comp_reader.bytes_read != ranker_len) {
-            ranker.deinit();
-            allocator.destroy(ranker);
-            return ModelError.CorruptedData;
-        }
-
+        errdefer ranker.deinit();
+        if (component.remaining != 0) return ModelError.CorruptedData;
+        model.metadata.ranker_ngrams = ranker.num_ngrams;
+        model.metadata.ranker_lsh_tables = ranker.num_hash_functions;
         model.ranker = ranker;
-        model.metadata.ranker_ngrams = num_weights;
-        model.metadata.ranker_lsh_tables = num_hash_funcs;
-    } else if (has_ranker != 0) {
-        return ModelError.CorruptedData;
     }
 
-    const has_mgt = try reader.readByte();
-    hasher.update(&.{has_mgt});
-
-    if (has_mgt == 1) {
-        const mgt_len = try reader.readInt(u32, .little);
-        hashIntLittleEndian(u32, &hasher, mgt_len);
-
-        if (mgt_len > MAX_COMPONENT_SIZE) return ModelError.CorruptedData;
-        if (mgt_len < 4) return ModelError.CorruptedData;
-
-        var mgt_comp_reader = ComponentReader(@TypeOf(reader)){
-            .inner = reader,
-            .hasher = &hasher,
-            .bytes_read = 0,
-        };
-        var mgt_reader = &mgt_comp_reader;
-
-        const vocab_size = try mgt_reader.readInt(u32, .little);
-        if (vocab_size > 10000000) return ModelError.CorruptedData;
-
-        var words_list = std.ArrayList([]u8).init(allocator);
-        errdefer {
-            for (words_list.items) |w| allocator.free(w);
-            words_list.deinit();
-        }
-
-        var i: u32 = 0;
-        while (i < vocab_size) : (i += 1) {
-            const word_len = try mgt_reader.readInt(u32, .little);
-            if (word_len > 1024 * 1024) return ModelError.CorruptedData;
-            const word = try allocator.alloc(u8, word_len);
-            try mgt_reader.readNoEof(word);
-            try words_list.append(word);
-        }
-
-        const words_const = try allocator.alloc([]const u8, words_list.items.len);
-        errdefer allocator.free(words_const);
-
-        var idx: usize = 0;
-        while (idx < words_list.items.len) : (idx += 1) {
-            words_const[idx] = words_list.items[idx];
-        }
-
-        var mgt = try allocator.create(MGT);
+    if (try componentLength(&payload, version)) |length| {
+        var component = Component{ .inner = payload_reader, .remaining = length };
+        const mgt = try allocator.create(MGT);
         errdefer allocator.destroy(mgt);
-        mgt.* = try MGT.init(allocator, words_const, &.{}, null, .english);
-
-        for (words_list.items) |w| {
-            allocator.free(w);
-        }
-        words_list.deinit();
-        allocator.free(words_const);
-
-        if (mgt_comp_reader.bytes_read != mgt_len) {
-            mgt.deinit();
-            return ModelError.CorruptedData;
-        }
-
+        mgt.* = if (version == LEGACY_VERSION) try readLegacyVocab(allocator, &component) else try readVocab(allocator, &component);
+        errdefer mgt.deinit();
+        if (component.remaining != 0) return ModelError.CorruptedData;
+        model.metadata.mgt_vocab_size = mgt.vocabSize();
         model.mgt = mgt;
-        model.metadata.mgt_vocab_size = @intCast(vocab_size);
-    } else if (has_mgt != 0) {
-        return ModelError.CorruptedData;
     }
 
-    var expected_checksum: [32]u8 = undefined;
-    hasher.final(&expected_checksum);
-
-    var stored_checksum: [32]u8 = undefined;
-    try reader.readNoEof(&stored_checksum);
-
-    if (!constantTimeCompare(expected_checksum[0..], stored_checksum[0..])) {
-        return ModelError.ChecksumMismatch;
+    if (version == LEGACY_VERSION) {
+        if (payload.remaining != 0) return ModelError.CorruptedData;
+        const embedding_path = try std.fmt.allocPrint(allocator, "{s}.embedding", .{path});
+        defer allocator.free(embedding_path);
+        model.embedding = LearnedEmbedding.load(allocator, embedding_path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+    } else if (try componentLength(&payload, version)) |length| {
+        var component = Component{ .inner = payload_reader, .remaining = length };
+        model.embedding = try LearnedEmbedding.readFrom(allocator, &component, length);
+        if (component.remaining != 0) return ModelError.CorruptedData;
     }
-
-    const end_byte = reader.readByte() catch |err| {
-        if (err == error.EndOfStream) {
-            var emb_path_buf: [4096]u8 = undefined;
-            const emb_path = std.fmt.bufPrint(&emb_path_buf, "{s}.embedding", .{path}) catch null;
-            if (emb_path) |ep| {
-                model.embedding = LearnedEmbedding.load(allocator, ep) catch null;
-            }
-            return model;
-        }
-        return err;
-    };
-    _ = end_byte;
-    return ModelError.CorruptedData;
-}
-
-fn constantTimeCompare(a: []const u8, b: []const u8) bool {
-    const max_len = @max(a.len, b.len);
-    var diff: u8 = 0;
-    if (a.len != b.len) diff = 0xFF;
-    var i: usize = 0;
-    while (i < max_len) : (i += 1) {
-        const a_byte: u8 = if (i < a.len) a[i] else 0;
-        const b_byte: u8 = if (i < b.len) b[i] else 0;
-        diff |= a_byte ^ b_byte;
-    }
-    return diff == 0;
+    if (payload.remaining != 0) return ModelError.CorruptedData;
+    return model;
 }
 
 pub fn saveSFDState(optimizer: *const sfd.SFD, path: []const u8) !void {
@@ -701,10 +580,10 @@ pub fn loadSFDState(optimizer: *sfd.SFD, path: []const u8) !void {
 }
 
 pub fn saveNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8) !void {
-    var file = try fs.cwd().createFile(path, .{});
-    defer file.close();
+    var atomic = try fs.cwd().atomicFile(path, .{});
+    defer atomic.deinit();
 
-    var buffered = std.io.bufferedWriter(file.writer());
+    var buffered = std.io.bufferedWriter(atomic.file.writer());
     var writer = buffered.writer();
 
     const node_count: u32 = @intCast(graph.nodes.count());
@@ -748,6 +627,8 @@ pub fn saveNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8) 
     }
 
     try buffered.flush();
+    try atomic.file.sync();
+    try atomic.finish();
 }
 
 pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, allocator: Allocator) !void {
@@ -755,15 +636,18 @@ pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, 
     defer file.close();
 
     var buffered = std.io.bufferedReader(file.reader());
-    var reader = buffered.reader();
+    const raw_reader = buffered.reader();
+    var bounded = BoundedReader(@TypeOf(raw_reader)){ .inner = raw_reader, .remaining = try file.getEndPos() };
+    const reader = &bounded;
 
     const node_count = try reader.readInt(u32, .little);
 
     var i: u32 = 0;
     while (i < node_count) : (i += 1) {
         const id_len = try reader.readInt(u32, .little);
+        if (id_len > reader.remaining) return ModelError.CorruptedData;
         const id = try allocator.alloc(u8, id_len);
-        errdefer allocator.free(id);
+        defer allocator.free(id);
         try reader.readNoEof(id);
 
         var a_re: f64 = undefined;
@@ -780,7 +664,8 @@ pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, 
             .b = std.math.Complex(f64).init(b_re, b_im),
         };
 
-        const node = try nsir.Node.init(allocator, id, &.{}, qubit, 0.0);
+        var node = try nsir.Node.init(graph.allocator, id, &.{}, qubit, 0.0);
+        errdefer node.deinit();
         try graph.addNode(node);
     }
 
@@ -789,11 +674,15 @@ pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, 
     var j: u32 = 0;
     while (j < edge_key_count) : (j += 1) {
         const src_len = try reader.readInt(u32, .little);
+        if (src_len > reader.remaining) return ModelError.CorruptedData;
         const source = try allocator.alloc(u8, src_len);
+        defer allocator.free(source);
         try reader.readNoEof(source);
 
         const tgt_len = try reader.readInt(u32, .little);
+        if (tgt_len > reader.remaining) return ModelError.CorruptedData;
         const target = try allocator.alloc(u8, tgt_len);
+        defer allocator.free(target);
         try reader.readNoEof(target);
 
         const count = try reader.readInt(u32, .little);
@@ -806,7 +695,7 @@ pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, 
             const quality = std.meta.intToEnum(nsir.EdgeQuality, quality_byte) catch return ModelError.CorruptedData;
             if (!std.math.isFinite(weight)) return ModelError.CorruptedData;
 
-            var edge = try nsir.Edge.init(
+            const edge = try nsir.Edge.init(
                 allocator,
                 source,
                 target,
@@ -815,8 +704,8 @@ pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, 
                 std.math.Complex(f64).init(0.0, 0.0),
                 0.0,
             );
-            errdefer edge.deinit();
             try graph.addEdge(source, target, edge);
         }
     }
+    if (reader.remaining != 0) return ModelError.CorruptedData;
 }

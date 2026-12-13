@@ -10,11 +10,6 @@ const BENCH_BATCH: usize = 64;
 const BENCH_WARMUP: usize = 20;
 const BENCH_ITERS: usize = 200;
 
-/// Reports the measured diffusion radius (largest Manhattan distance a nonzero
-/// input coordinate reaches in the output) for a set of layer counts. This is
-/// the quantity Gate 4's comparison must hold constant: a latency comparison
-/// between two diffusion configurations is meaningless unless both mix
-/// information over the same radius.
 fn measureDiffusionRadius(allocator: std.mem.Allocator, dim: usize, layer_counts: []const usize) !void {
     std.debug.print("[diffusion radius]\n", .{});
     std.debug.print("  {s:<8} {s:<10} {s:<10} {s:<10}\n", .{ "layers", "mean_r", "max_r", "max/2" });
@@ -29,12 +24,14 @@ fn measureDiffusionRadius(allocator: std.mem.Allocator, dim: usize, layer_counts
         var out = try Tensor.init(allocator, &shape);
         defer out.deinit();
 
+        var baseline = try Tensor.init(allocator, &shape);
+        defer baseline.deinit();
+        @memset(baseline.data, 0);
+        try model.forward(&baseline);
+
         var sum: f64 = 0.0;
         var max_r: usize = 0;
         var hits: usize = 0;
-        // One impulse per coordinate. The Manhattan index is (half, channel):
-        // crossing the half boundary costs one hop, and each channel step
-        // inside a half costs one hop.
         var c: usize = 0;
         while (c < row_len) : (c += 1) {
             @memset(probe.data, 0.0);
@@ -44,7 +41,7 @@ fn measureDiffusionRadius(allocator: std.mem.Allocator, dim: usize, layer_counts
             const ch: i64 = if (c < dim) 1 else 0;
             const cj: i64 = @intCast(if (c < dim) c else c - dim);
             for (out.data, 0..) |v, j| {
-                if (v == 0.0) continue;
+                if (@abs(v - baseline.data[j]) <= 1e-7) continue;
                 const jh: i64 = if (j < dim) 1 else 0;
                 const jj: i64 = @intCast(if (j < dim) j else j - dim);
                 const r: usize = @intCast(@abs(ch - jh) + @abs(cj - jj));
@@ -53,24 +50,13 @@ fn measureDiffusionRadius(allocator: std.mem.Allocator, dim: usize, layer_counts
                 if (r > max_r) max_r = r;
             }
         }
-        // Mean over the coordinates actually reached, so the figure is a radius
-        // and not a per-impulse spread total.
         const mean = if (hits > 0) sum / @as(f64, @floatFromInt(hits)) else 0.0;
         std.debug.print("  {d:<8} {d:<10.3} {d:<10} {d:<10}\n", .{ layers, mean, max_r, max_r / 2 });
     }
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer {
-        const status = gpa.deinit();
-        if (status == .leak) {
-            std.debug.print("RESULT: FAIL (memory leak detected)\n", .{});
-        }
-    }
-    const allocator = gpa.allocator();
-
+fn run(allocator: std.mem.Allocator) !void {
     const eff = core.effectiveCpuCount();
     const src = core.cgroupSource();
     std.debug.print("[env] effective_cpu={d} cgroup_source={s}\n", .{ eff, src });
@@ -102,15 +88,12 @@ pub fn main() !void {
     var grad_input = try Tensor.init(allocator, &input_shape);
     defer grad_input.deinit();
 
-    // --- Forward benchmark ---
-    // Warmup
     var w: usize = 0;
     while (w < BENCH_WARMUP) : (w += 1) {
         @memcpy(y.data[0..y.shape.totalSize()], x.data[0..x.shape.totalSize()]);
         try model.forward(&y);
     }
 
-    // Timed
     var fwd_timer = try std.time.Timer.start();
     var iter: usize = 0;
     while (iter < BENCH_ITERS) : (iter += 1) {
@@ -131,18 +114,14 @@ pub fn main() !void {
     std.debug.print("  ms per batch:      {d:.2} ms\n", .{fwd_per_iter});
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
 
-    // --- Backward benchmark ---
-    // Prepare valid forward output
     @memcpy(y.data[0..y.shape.totalSize()], x.data[0..x.shape.totalSize()]);
     try model.forward(&y);
 
-    // Warmup
     w = 0;
     while (w < BENCH_WARMUP) : (w += 1) {
         try model.backward(&grad_output, &x, &y, &grad_input);
     }
 
-    // Timed
     var bwd_timer = try std.time.Timer.start();
     iter = 0;
     while (iter < BENCH_ITERS) : (iter += 1) {
@@ -165,9 +144,6 @@ pub fn main() !void {
     std.debug.print("backward/forward time ratio: {d:.2}x\n", .{ratio});
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
 
-    // Per-layer latency breakdown. Gate 4 requires the >= 2x layer-latency
-    // claim to be measured at identical loss, so the forward pass is timed
-    // layer by layer and the achieved loss is reported alongside it.
     var layer_us: [BENCH_LAYERS]f64 = @splat(0.0);
     {
         var l: usize = 0;
@@ -200,7 +176,6 @@ pub fn main() !void {
     }
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
 
-    // Achieved loss, so any latency comparison can be checked at equal loss.
     {
         var probe = try Tensor.init(allocator, &input_shape);
         defer probe.deinit();
@@ -215,11 +190,14 @@ pub fn main() !void {
 
     try measureDiffusionRadius(allocator, BENCH_DIM, &.{ 1, 2, BENCH_LAYERS });
 
-    const invertible = try model.verifyInvertible(&x, 1e-4, 1e-4);
-    if (invertible) {
-        std.debug.print("RESULT: PASS\n", .{});
-    } else {
-        std.debug.print("RESULT: FAIL (invertibility check failed)\n", .{});
-    }
+    if (!try model.verifyInvertible(&x, 1e-4, 1e-4)) return error.InvertibilityCheckFailed;
 }
 
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    const result = run(gpa.allocator());
+    const status = gpa.deinit();
+    try result;
+    if (status == .leak) return error.MemoryLeak;
+    std.debug.print("RESULT: PASS\n", .{});
+}

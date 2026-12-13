@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise -fplugin GHC.TypeLits.KnownNat.Solver -fplugin GHC.TypeLits.Extra.Solver -fconstraint-solver-iterations=16 #-}
+{-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
@@ -196,12 +198,12 @@ computeJaccardHW maskA maskB validBits =
     else
         let validBitsClamped = min 128 (resize validBits :: Unsigned 16)
             v0 = min 64 validBitsClamped
-            maskWord0 = if v0 == 64 then maxBound else (1 .<<. v0) - 1
+            maskWord0 = if v0 == 64 then maxBound else (1 .<<. fromIntegral v0) - 1
             agree0 = complement (head maskA `xor` head maskB) .&. maskWord0
             matches0 = popCount64 agree0
 
             v1 = if validBitsClamped > 64 then validBitsClamped - 64 else 0
-            maskWord1 = if v1 == 64 then maxBound else if v1 == 0 then 0 else (1 .<<. v1) - 1
+            maskWord1 = if v1 == 64 then maxBound else if v1 == 0 then 0 else (1 .<<. fromIntegral v1) - 1
             agree1 = complement (last maskA `xor` last maskB) .&. maskWord1
             matches1 = popCount64 agree1
 
@@ -271,8 +273,8 @@ computeCandidateDiversityAndOverlap qSet cTokens =
                 in (newCSet, newOv, totalToks + (1 :: Unsigned 8))
         (finalCSet, overlapCnt, totalCount) =
             foldl processToken (initTokenSet, 0 :: Unsigned 8, 0 :: Unsigned 8) cTokens
-        cUnique = resize (tsCount finalCSet) :: Unsigned 8
-        qUnique = resize (tsCount qSet) :: Unsigned 8
+        cUnique = fromIntegral (tsCount finalCSet) :: Unsigned 8
+        qUnique = fromIntegral (tsCount qSet) :: Unsigned 8
         maxUnique = max qUnique cUnique
         divScore = if totalCount == 0 then (0.0 :: Fix16)
                    else min 1.0 ((fromIntegral cUnique :: Fix16) / (fromIntegral totalCount :: Fix16))
@@ -402,8 +404,8 @@ rankerEngineT st cmd = case csFSM st of
                     let localMask = extractBitmask nextMH
                         jaccard = computeJaccardHW (csQueryBitmask st) localMask 128
                         prox = calculateProximityScore nextProx
-                        cUnique = resize (tsCount nextCandSet) :: Unsigned 8
-                        qUnique = resize (tsCount (csQueryTokens st)) :: Unsigned 8
+                        cUnique = fromIntegral (tsCount nextCandSet) :: Unsigned 8
+                        qUnique = fromIntegral (tsCount (csQueryTokens st)) :: Unsigned 8
                         maxUnique = max qUnique cUnique
                         totTokens = resize (min 255 (psTokenCnt nextProx)) :: Unsigned 8
                         divScore = if totTokens == 0 then ScoreFix 0.0
@@ -488,8 +490,8 @@ rankerEngineT st cmd = case csFSM st of
                     let localMask = extractBitmask nextMH
                         jaccard = computeJaccardHW (csQueryBitmask st) localMask 128
                         prox = calculateProximityScore nextProx
-                        cUnique = resize (tsCount nextCandSet) :: Unsigned 8
-                        qUnique = resize (tsCount (csQueryTokens st)) :: Unsigned 8
+                        cUnique = fromIntegral (tsCount nextCandSet) :: Unsigned 8
+                        qUnique = fromIntegral (tsCount (csQueryTokens st)) :: Unsigned 8
                         maxUnique = max qUnique cUnique
                         totTokens = resize (min 255 (psTokenCnt nextProx)) :: Unsigned 8
                         divScore = if totTokens == 0 then ScoreFix 0.0

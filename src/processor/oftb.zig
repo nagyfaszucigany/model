@@ -117,8 +117,7 @@ pub const OFTB = struct {
         const layout = self.layout orelse return error.DimensionMismatch;
         if (data.len != self.dim * 2) return error.DimensionMismatch;
         if (!self.diffusionEnabled()) return;
-        // f64 accumulation: the f32 butterfly drifts past the 1e-7 involution
-        // bound on long rows (measured 8.9e-7 at row_len = 98304).
+
         try tensor.diffuseRowAccurateInPlace(data, layout);
     }
 
@@ -130,7 +129,7 @@ pub const OFTB = struct {
     pub fn mixRadixBlocksInPlace(self: OFTB, data: []f32) !void {
         const layout = self.layout orelse return;
         if (data.len != layout.row_len) return error.DimensionMismatch;
-        // Q_1 = I: the radix mix is a no-op for r = 1.
+
         if (layout.radix == 1) return;
         try tensor.mixRadixBlocksInPlace(data, layout);
     }
@@ -157,7 +156,6 @@ pub const OFTB = struct {
         for (copy, data) |a, b| if (@abs(a - b) > 1.0e-6) return false;
         return true;
     }
-
 
     pub fn applyDiffusionRowsInPlace(self: OFTB, rows: []f32, count: usize) void {
         const layout = self.layout orelse return;

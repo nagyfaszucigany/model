@@ -56,11 +56,8 @@ pub fn cloneGraph(allocator: Allocator, source: *const SelfSimilarRelationalGrap
     var edge_iter = source.edges.iterator();
     while (edge_iter.next()) |entry| {
         for (entry.value_ptr.items) |edge| {
-            var cloned_edge = try edge.clone(allocator);
-            var added = false;
-            errdefer if (!added) cloned_edge.deinit();
+            const cloned_edge = try edge.clone(allocator);
             try new_graph.addEdge(cloned_edge.source, cloned_edge.target, cloned_edge);
-            added = true;
         }
     }
 
@@ -1473,11 +1470,8 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
             try new_graph.removeEdge(existing_source, existing_target);
         } else {
             const weight = self.prng.random().float(f64);
-            var edge = try Edge.init(self.allocator, n1, n2, .coherent, weight, Complex(f64).init(0.0, 0.0), 1.5);
-            var edge_added = false;
-            errdefer if (!edge_added) edge.deinit();
+            const edge = try Edge.init(self.allocator, n1, n2, .coherent, weight, Complex(f64).init(0.0, 0.0), 1.5);
             try new_graph.addEdge(n1, n2, edge);
-            edge_added = true;
         }
 
         log.old_graph = old_graph;

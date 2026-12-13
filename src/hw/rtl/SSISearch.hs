@@ -1,3 +1,5 @@
+{-# OPTIONS_GHC -fplugin GHC.TypeLits.Normalise -fplugin GHC.TypeLits.KnownNat.Solver -fplugin GHC.TypeLits.Extra.Solver -fconstraint-solver-iterations=16 #-}
+{-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
@@ -68,15 +70,14 @@ module SSISearch
     ) where
 
 import Clash.Prelude
-import GHC.TypeLits
 
 newtype HashKey64 = HashKey64 { unHashKey64 :: Unsigned 64 }
     deriving stock (Generic, Eq, Ord, Show)
-    deriving anyclass (NFDataX, ShowX, BitPack, Default)
+    deriving anyclass (NFDataX, ShowX, BitPack)
 
 newtype NodeAddr32 = NodeAddr32 { unNodeAddr32 :: Unsigned 32 }
     deriving stock (Generic, Eq, Ord, Show)
-    deriving anyclass (NFDataX, ShowX, BitPack, Default)
+    deriving anyclass (NFDataX, ShowX, BitPack)
 
 data SearchOp
     = OpLookupPosition
@@ -84,14 +85,14 @@ data SearchOp
     | OpSearchSimilarity
     | OpUpdateScore
     deriving stock (Generic, Eq, Show)
-    deriving anyclass (NFDataX, ShowX, BitPack, Default)
+    deriving anyclass (NFDataX, ShowX, BitPack)
 
 data NodeType
     = NodeRoot
     | NodeLeaf
     | NodeCollision
     deriving stock (Generic, Eq, Show)
-    deriving anyclass (NFDataX, ShowX, BitPack, Default)
+    deriving anyclass (NFDataX, ShowX, BitPack)
 
 data SSISegment = SSISegment
     { segPosition   :: Unsigned 64
@@ -101,7 +102,7 @@ data SSISegment = SSISegment
     , segTokenHash  :: Unsigned 64
     , segTokenCount :: Unsigned 8
     } deriving stock (Generic, Eq, Show)
-      deriving anyclass (NFDataX, ShowX, BitPack, Default)
+      deriving anyclass (NFDataX, ShowX, BitPack)
 
 data SearchRequest = SearchRequest
     { searchOp       :: SearchOp
@@ -111,7 +112,7 @@ data SearchRequest = SearchRequest
     , queryScore     :: Unsigned 32
     , rootAddr       :: NodeAddr32
     } deriving stock (Generic, Eq, Show)
-      deriving anyclass (NFDataX, ShowX, BitPack, Default)
+      deriving anyclass (NFDataX, ShowX, BitPack)
 
 data SearchResult = SearchResult
     { foundAddr        :: NodeAddr32
@@ -121,7 +122,7 @@ data SearchResult = SearchResult
     , resultSimilarity :: Unsigned 32
     , resultHash       :: HashKey64
     } deriving stock (Generic, Eq, Show)
-      deriving anyclass (NFDataX, ShowX, BitPack, Default)
+      deriving anyclass (NFDataX, ShowX, BitPack)
 
 data TreeNode = TreeNode
     { nodeKey       :: HashKey64
@@ -133,7 +134,31 @@ data TreeNode = TreeNode
     , rightChild    :: NodeAddr32
     , isValid       :: Bool
     } deriving stock (Generic, Eq, Show)
-      deriving anyclass (NFDataX, ShowX, BitPack, Default)
+      deriving anyclass (NFDataX, ShowX, BitPack)
+
+instance Default HashKey64 where
+    def = HashKey64 0
+
+instance Default NodeAddr32 where
+    def = nullAddr
+
+instance Default SearchOp where
+    def = OpLookupPosition
+
+instance Default NodeType where
+    def = NodeRoot
+
+instance Default SSISegment where
+    def = emptySegment
+
+instance Default SearchRequest where
+    def = SearchRequest def def 0 0 0 def
+
+instance Default SearchResult where
+    def = SearchResult def False 0 def 0 def
+
+instance Default TreeNode where
+    def = TreeNode def def (repeat def) def def def def False
 
 data SearchStatus
     = Searching
@@ -333,15 +358,10 @@ joinU64 lo hi = (resize hi `shiftL` 32) .|. resize lo
 
 findNextBucket :: Vec 64 NodeAddr32 -> Index 64 -> Maybe (Index 64, NodeAddr32)
 findNextBucket buckets startIdx =
-    let searchIndices = indicesI :: Vec 64 (Index 64)
-        step (Found res) _ = Found res
-        step Searching idx =
-            if idx > startIdx && (buckets !! idx) /= nullAddr
-            then Found (idx, buckets !! idx)
-            else Searching
-    in case foldl step Searching searchIndices of
-        Found (i, a) -> Just (i, a)
-        Searching    -> Nothing
+    let active = imap (\idx addr -> idx > startIdx && addr /= nullAddr) buckets
+    in case findIndex id active of
+        Just idx -> Just (idx, buckets !! idx)
+        Nothing -> Nothing
 
 findFirstBucket :: Vec 64 NodeAddr32 -> Maybe (Index 64, NodeAddr32)
 findFirstBucket buckets =

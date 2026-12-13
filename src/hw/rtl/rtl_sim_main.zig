@@ -1,8 +1,8 @@
 const std = @import("std");
 const SSI = @import("jaide").ssi.SSI;
 
-extern fn hs_init(argc: *c_int, argv: *[*c][*c]u8) void;
-extern fn hs_exit() void;
+extern fn jaide_rtl_runtime_init() void;
+extern fn jaide_rtl_runtime_exit() void;
 
 extern fn jaide_rtl_abi_version() c_uint;
 extern fn jaide_rtl_mix_hash(state: c_ulonglong, value: c_ulonglong) c_ulonglong;
@@ -121,10 +121,8 @@ pub fn main() !u8 {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    var argc: c_int = 0;
-    var argv_storage: [*c][*c]u8 = null;
-    hs_init(&argc, &argv_storage);
-    defer hs_exit();
+    jaide_rtl_runtime_init();
+    defer jaide_rtl_runtime_exit();
 
     std.debug.print("JAIDE RTL equivalence checker (MemoryArbiter + RankerCore + SSISearch)\n", .{});
 

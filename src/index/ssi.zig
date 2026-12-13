@@ -343,6 +343,7 @@ pub const SSI = struct {
     fn ensureRoot(self: *SSI) !*Node {
         if (self.root == null) {
             const root = try self.allocator.create(Node);
+            errdefer self.allocator.destroy(root);
             root.* = try Node.init(self.allocator, bucket_width);
             root.is_leaf = false;
             root.height = bucket_width;
@@ -391,23 +392,25 @@ pub const SSI = struct {
             return true;
         }
         if (leaf.segment.?.position == position) {
-            var old = leaf.segment.?;
-            old.deinit(self.allocator);
-            leaf.segment = try Segment.init(self.allocator, tokens, position, score, anchor_hash, latent, log_det, latent_version);
+            const segment = try Segment.init(self.allocator, tokens, position, score, anchor_hash, latent, log_det, latent_version);
+            leaf.segment.?.deinit(self.allocator);
+            leaf.segment = segment;
             refreshHash(leaf);
             return false;
         }
         var chain = leaf.collision_chain;
         while (chain) |c| {
             if (c.seg.position == position) {
+                const segment = try Segment.init(self.allocator, tokens, position, score, anchor_hash, latent, log_det, latent_version);
                 c.seg.deinit(self.allocator);
-                c.seg = try Segment.init(self.allocator, tokens, position, score, anchor_hash, latent, log_det, latent_version);
+                c.seg = segment;
                 refreshHash(leaf);
                 return false;
             }
             chain = c.next;
         }
         const collision = try self.allocator.create(CollisionNode);
+        errdefer self.allocator.destroy(collision);
         collision.* = .{
             .seg = try Segment.init(self.allocator, tokens, position, score, anchor_hash, latent, log_det, latent_version),
             .next = leaf.collision_chain,
@@ -471,12 +474,6 @@ pub const SSI = struct {
         if (self.dim != dim) return Error.RSFModelMismatch;
         const anchor_hash = if (is_anchor) computeAnchorHash(tokens, position) else 0;
         try self.addSequenceWithMetadata(tokens, position, 0.0, anchor_hash, latent, log_det, 1);
-        if (self.size > 0) {
-            const load_factor = @as(f64, @floatFromInt(self.size)) / @as(f64, @floatFromInt(bucket_count));
-            if (load_factor > 8.0) {
-                try self.compact();
-            }
-        }
     }
 
     pub fn addLatent(self: *SSI, model: anytype, state: anytype, tokens: []const u32, position: u64, is_anchor: bool) !void {
@@ -797,7 +794,11 @@ pub const SSI = struct {
     }
 
     fn readBoolFlag(reader: anytype) !bool {
-        return (try reader.readInt(u8, .little)) != 0;
+        return switch (try reader.readInt(u8, .little)) {
+            0 => false,
+            1 => true,
+            else => error.InvalidData,
+        };
     }
 
     fn writeSegment(writer: anytype, seg: Segment) !void {
@@ -833,6 +834,7 @@ pub const SSI = struct {
         var latent_version: u32 = 0;
         var log_det: f32 = 0.0;
         var latent: []f32 = &.{};
+        errdefer allocator.free(latent);
         if (version >= format_version) {
             latent_version = try reader.readInt(u32, .little);
             log_det = bitsToFloat(try reader.readInt(u32, .little));
@@ -840,7 +842,6 @@ pub const SSI = struct {
             if (latent_len_raw > std.math.maxInt(usize)) return error.InvalidData;
             const latent_len: usize = @intCast(latent_len_raw);
             latent = try allocator.alloc(f32, latent_len);
-            errdefer allocator.free(latent);
             for (latent) |*value| {
                 value.* = bitsToFloat(try reader.readInt(u32, .little));
             }
@@ -893,23 +894,18 @@ pub const SSI = struct {
         }
     }
 
-    fn deserializeNode(allocator: Allocator, reader: anytype, version: u32) !*Node {
+    fn deserializeNode(allocator: Allocator, reader: anytype, version: u32, leaf_expected: bool) !*Node {
         const is_leaf = try readBoolFlag(reader);
         const height_raw = try reader.readInt(u64, .little);
-        if (height_raw > std.math.maxInt(usize)) return error.InvalidData;
-        const height: usize = @intCast(height_raw);
+        if (is_leaf != leaf_expected or height_raw != @as(u64, if (is_leaf) 0 else bucket_width)) return error.InvalidData;
         const stored_hash = try reader.readInt(u64, .little);
-        const node = try allocator.create(Node);
-        var cleanup = true;
-        errdefer {
-            if (cleanup) {
-                recursiveDeinit(node, allocator);
-            }
-        }
-        node.* = try Node.init(allocator, if (is_leaf) 0 else height);
-        if (node.is_leaf != is_leaf) {
-            return error.InvalidData;
-        }
+        var initial = try Node.init(allocator, @intCast(height_raw));
+        const node = allocator.create(Node) catch |err| {
+            initial.deinit(allocator);
+            return err;
+        };
+        node.* = initial;
+        errdefer recursiveDeinit(node, allocator);
         if (is_leaf) {
             const has_segment = try readBoolFlag(reader);
             if (has_segment) {
@@ -918,24 +914,23 @@ pub const SSI = struct {
             const chain_len_raw = try reader.readInt(u64, .little);
             if (chain_len_raw > std.math.maxInt(usize)) return error.InvalidData;
             const chain_len: usize = @intCast(chain_len_raw);
-            var head: ?*CollisionNode = null;
             var tail: ?*CollisionNode = null;
             var index: usize = 0;
             while (index < chain_len) : (index += 1) {
                 const collision = try allocator.create(CollisionNode);
+                errdefer allocator.destroy(collision);
                 collision.* = .{
                     .seg = try readSegment(allocator, reader, version),
                     .next = null,
                 };
-                if (head == null) {
-                    head = collision;
+                if (tail == null) {
+                    node.collision_chain = collision;
                     tail = collision;
                 } else {
                     tail.?.next = collision;
                     tail = collision;
                 }
             }
-            node.collision_chain = head;
         } else {
             const children_len_raw = try reader.readInt(u64, .little);
             if (children_len_raw > std.math.maxInt(usize)) return error.InvalidData;
@@ -946,7 +941,7 @@ pub const SSI = struct {
             for (0..children_len) |i| {
                 const has_child = try readBoolFlag(reader);
                 if (has_child) {
-                    node.children.?[i] = try deserializeNode(allocator, reader, version);
+                    node.children.?[i] = try deserializeNode(allocator, reader, version, true);
                 }
             }
         }
@@ -954,7 +949,6 @@ pub const SSI = struct {
         if (node.hash != stored_hash) {
             return error.InvalidData;
         }
-        cleanup = false;
         return node;
     }
 
@@ -982,6 +976,7 @@ pub const SSI = struct {
         var version: u32 = 1;
         if (magic == format_magic) {
             version = @intCast(first >> 32);
+            if (version != format_version) return error.InvalidData;
             const dim_raw = try reader.readInt(u64, .little);
             if (dim_raw > std.math.maxInt(usize)) return error.InvalidData;
             ssi.dim = @intCast(dim_raw);
@@ -989,7 +984,7 @@ pub const SSI = struct {
             ssi.global_diffusion = try readBoolFlag(reader);
             ssi.identity_set = try readBoolFlag(reader);
         } else {
-            ssi.max_height = @intCast(first);
+            ssi.max_height = std.math.cast(usize, first) orelse return error.InvalidData;
         }
         if (magic == format_magic) {
             const max_height_raw = try reader.readInt(u64, .little);
@@ -1012,9 +1007,9 @@ pub const SSI = struct {
         }
         const has_root = try readBoolFlag(reader);
         if (has_root) {
-            ssi.root = try deserializeNode(allocator, reader, version);
+            ssi.root = try deserializeNode(allocator, reader, version, false);
         }
-        if (ssi.countSegments() != ssi.size) {
+        if (!ssi.validate()) {
             return error.InvalidData;
         }
         return ssi;
@@ -1052,14 +1047,14 @@ pub const SSI = struct {
         const offset = row * cols;
         if (dim == 0) {
             tensor.data[offset + 0] = safeFloat(@as(f32, @floatFromInt(seg.tokens.len)));
-            tensor.data[offset + 1] = safeFloat(bitsToFloat(low32(seg.position)));
-            tensor.data[offset + 2] = safeFloat(bitsToFloat(high32(seg.position)));
+            tensor.data[offset + 1] = bitsToFloat(low32(seg.position));
+            tensor.data[offset + 2] = bitsToFloat(high32(seg.position));
             tensor.data[offset + 3] = safeFloat(seg.score);
-            tensor.data[offset + 4] = safeFloat(bitsToFloat(low32(seg.anchor_hash)));
-            tensor.data[offset + 5] = safeFloat(bitsToFloat(high32(seg.anchor_hash)));
+            tensor.data[offset + 4] = bitsToFloat(low32(seg.anchor_hash));
+            tensor.data[offset + 5] = bitsToFloat(high32(seg.anchor_hash));
             var i: usize = 0;
             while (i < seg.tokens.len and i < 128) : (i += 1) {
-                tensor.data[offset + 6 + i] = safeFloat(std.math.clamp(bitsToFloat(seg.tokens[i]), -3.4e38, 3.4e38));
+                tensor.data[offset + 6 + i] = bitsToFloat(seg.tokens[i]);
             }
             return;
         }
@@ -1071,26 +1066,25 @@ pub const SSI = struct {
         }
         tensor.data[offset + latent_len + 0] = safeFloat(seg.score);
         tensor.data[offset + latent_len + 1] = safeFloat(seg.log_det);
-        tensor.data[offset + latent_len + 2] = safeFloat(bitsToFloat(low32(seg.position)));
-        tensor.data[offset + latent_len + 3] = safeFloat(bitsToFloat(high32(seg.position)));
+        tensor.data[offset + latent_len + 2] = bitsToFloat(low32(seg.position));
+        tensor.data[offset + latent_len + 3] = bitsToFloat(high32(seg.position));
     }
 
     pub fn importFromTensor(self: *SSI, tensor: *const Tensor) !void {
-        const saved_dim = self.dim;
-        const saved_model = self.model_id;
-        const saved_gd = self.global_diffusion;
-        const saved_id = self.identity_set;
+        var imported = SSI.init(self.allocator);
+        imported.max_height = self.max_height;
+        errdefer imported.deinit();
+        try self.copyIdentityInto(&imported);
+        try imported.readFromTensor(tensor);
         self.deinit();
-        self.dim = saved_dim;
-        self.model_id = saved_model;
-        self.global_diffusion = saved_gd;
-        self.identity_set = saved_id;
-        if (tensor.shape.dims.len < 2) {
-            return;
-        }
+        self.* = imported;
+    }
+
+    fn readFromTensor(self: *SSI, tensor: *const Tensor) !void {
+        if (tensor.shape.dims.len != 2) return error.InvalidData;
         const cols = tensor.shape.dims[1];
         const rows = tensor.shape.dims[0];
-        if (cols == tensor_width) {
+        if (cols == tensor_width and (!self.identity_set or self.dim == 0)) {
             var tokens_buffer: [128]u32 = undefined;
             var row: usize = 0;
             while (row < rows) : (row += 1) {
@@ -1102,8 +1096,7 @@ pub const SSI = struct {
                 if (!(token_len_float >= 0) or std.math.isInf(token_len_float)) {
                     continue;
                 }
-                const token_len_raw: usize = @intFromFloat(token_len_float);
-                const token_len = @min(token_len_raw, 128);
+                const token_len: usize = @intFromFloat(@min(token_len_float, 128));
                 const position = joinU64(floatToBits(tensor.data[offset + 1]), floatToBits(tensor.data[offset + 2]));
                 const score = tensor.data[offset + 3];
                 const anchor_hash = joinU64(floatToBits(tensor.data[offset + 4]), floatToBits(tensor.data[offset + 5]));
@@ -1154,6 +1147,7 @@ pub const SSI = struct {
 
     pub fn split(self: *SSI, threshold: f32) !SSI {
         var result = SSI.init(self.allocator);
+        errdefer result.deinit();
         result.max_height = self.max_height;
         try self.copyIdentityInto(&result);
         if (self.root == null) {
@@ -1299,7 +1293,7 @@ pub const SSI = struct {
     }
 
     pub fn validate(self: *SSI) bool {
-        const root = self.root orelse return self.size == 0;
+        const root = self.root orelse return self.size == 0 and self.height == 0;
         if (self.height != bucket_width) {
             return false;
         }

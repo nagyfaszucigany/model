@@ -6,15 +6,12 @@ const Thread = std.Thread;
 const Allocator = mem.Allocator;
 const RSF = @import("../processor/rsf.zig").RSF;
 const RSFLatentState = @import("../processor/rsf.zig").RSFLatentState;
-const RSFLayer = @import("../processor/rsf.zig").RSFLayer;
-const Ranker = @import("../ranker/ranker.zig").Ranker;
 const MGT = @import("../tokenizer/mgt.zig").MGT;
 const SSI = @import("../index/ssi.zig").SSI;
 const Tensor = @import("../core/tensor.zig").Tensor;
 const ModelFormat = @import("../core/model_io.zig").ModelFormat;
 const importModel = @import("../core/model_io.zig").importModel;
 const LearnedEmbedding = @import("../core/learned_embedding.zig").LearnedEmbedding;
-const OFTB = @import("../processor/oftb.zig").OFTB;
 const core_relational = @import("../core_relational/mod.zig");
 const ChaosCoreKernel = core_relational.ChaosCoreKernel;
 const CREVPipeline = core_relational.CREVPipeline;
@@ -31,8 +28,6 @@ const RelationalGraphProcessingUnit = core_relational.RelationalGraphProcessingU
 const VPU = core_relational.VPU;
 const FNDSManager = core_relational.FNDSManager;
 const PatternLocation = core_relational.PatternLocation;
-const QuantumTaskAdapter = core_relational.QuantumTaskAdapter;
-const QuantumSubgraph = core_relational.QuantumSubgraph;
 const checkpoint_schema = @import("../distributed/checkpoint_envelope.zig");
 
 const RESERVED_TOKEN_COUNT: usize = 4;
@@ -70,6 +65,14 @@ fn CheckpointReader(comptime ReaderType: type) type {
             try self.inner.readNoEof(&bytes);
             self.crc.update(&bytes);
             return mem.readInt(T, &bytes, endian);
+        }
+
+        const VocabularyReader = std.io.Reader(*Self, ReaderType.Error, read);
+
+        fn read(self: *Self, buffer: []u8) ReaderType.Error!usize {
+            const count = try self.inner.read(buffer);
+            self.crc.update(buffer[0..count]);
+            return count;
         }
 
         fn readNoEof(self: *Self, buffer: []u8) !void {
@@ -193,18 +196,7 @@ fn checkpointSkipGraph(reader: anytype) !void {
     }
 }
 
-fn checkpointWriteTokenizerFile(allocator: Allocator, data: []const u8) ![]u8 {
-    const path = try std.fmt.allocPrint(allocator, ".jaide-inference-tokenizer-{d}.vocab", .{std.time.nanoTimestamp()});
-    errdefer allocator.free(path);
-    const file = try fs.cwd().createFile(path, .{ .truncate = true });
-    errdefer fs.cwd().deleteFile(path) catch {};
-    defer file.close();
-    try file.writeAll(data);
-    try file.sync();
-    return path;
-}
-
-fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8) !ModelFormat {
+fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_target: *?[]f32) !ModelFormat {
     const file = try checkpointOpenReadFile(path);
     defer file.close();
 
@@ -294,12 +286,18 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8) !ModelForma
     model.embedding = try LearnedEmbedding.initWithWeights(allocator, vocab_size, model_dim, embedding_weights);
 
     const has_target_source = try reader.readByte();
-    if (has_target_source > 1) return error.InvalidCheckpointEmbedding;
+    if (has_target_source != @intFromBool(metadata.target_source_frozen)) return error.InvalidCheckpointEmbedding;
+
+    var target_weights: ?[]f32 = null;
+    errdefer if (target_weights) |weights| allocator.free(weights);
     if (has_target_source == 1) {
         const target_vocab = try reader.readInt(u64, .little);
         const target_dim = try reader.readInt(u64, .little);
         if (target_vocab != vocab_size_u64 or target_dim != model_dim_u64) return error.InvalidCheckpointEmbedding;
-        try checkpointValidateExpectedF32Array(&reader, embedding_elements, false);
+        const weights = try allocator.alloc(f32, embedding_elements);
+        target_weights = weights;
+        try checkpointReadExpectedF32Array(&reader, weights, false);
+        for (weights) |*weight| weight.* = checkpointForwardShadow(weight.*);
     }
 
     var nonce: [32]u8 = undefined;
@@ -307,29 +305,21 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8) !ModelForma
     try checkpointSkipGraph(&reader);
     try checkpointSkipGraph(&reader);
 
-    const tokenizer_length_u64 = try reader.readInt(u64, .little);
-    const tokenizer_length = std.math.cast(usize, tokenizer_length_u64) orelse return error.InvalidCheckpointTokenizer;
-    if (tokenizer_length == 0 or tokenizer_length_u64 > stat.size) return error.InvalidCheckpointTokenizer;
-    const tokenizer_data = try allocator.alloc(u8, tokenizer_length);
-    defer allocator.free(tokenizer_data);
-    try reader.readNoEof(tokenizer_data);
+    const tokenizer_length = try reader.readInt(u64, .little);
+    if (tokenizer_length == 0 or tokenizer_length > stat.size) return error.InvalidCheckpointTokenizer;
 
-    const tokenizer_path = try checkpointWriteTokenizerFile(allocator, tokenizer_data);
-    defer {
-        fs.cwd().deleteFile(tokenizer_path) catch {};
-        allocator.free(tokenizer_path);
-    }
     const tokenizer_ptr = try allocator.create(MGT);
     errdefer allocator.destroy(tokenizer_ptr);
     tokenizer_ptr.* = try MGT.init(allocator, &.{}, &.{}, null, .english);
     errdefer tokenizer_ptr.deinit();
-    try tokenizer_ptr.loadVocab(tokenizer_path);
+    try tokenizer_ptr.readVocab(CheckpointReader(@TypeOf(base_reader)).VocabularyReader{ .context = &reader }, tokenizer_length);
     if (tokenizer_ptr.vocabSize() != vocab_size) return error.InvalidCheckpointVocabulary;
     if (try reader.readInt(u32, .little) != checkpoint_schema.TRAILER) return error.InvalidCheckpointTrailer;
     if (reader.crc.final() != try reader.inner.readInt(u32, .little)) return error.CheckpointChecksumMismatch;
     _ = reader.inner.readByte() catch |err| {
         if (err != error.EndOfStream) return err;
         model.setMGT(tokenizer_ptr);
+        frozen_target.* = target_weights;
         return model;
     };
     return error.TrailingCheckpointData;
@@ -351,6 +341,7 @@ pub const ServerConfig = struct {
     max_connections: u32 = 100,
     request_timeout_ms: u64 = 30000,
     batch_size: usize = 32,
+    max_generated_tokens: usize = 1024,
     model_path: ?[]const u8 = null,
     dataset_path: ?[]const u8 = null,
     rate_limit_per_minute: u32 = 10,
@@ -364,84 +355,71 @@ pub const ServerConfig = struct {
 };
 
 const RateLimiter = struct {
-    const RequestLog = struct {
-        timestamps: std.ArrayList(i64),
-        mutex: Thread.Mutex,
-    };
+    const RequestLog = std.ArrayList(i64);
+    const window_seconds = 60;
 
     logs: std.StringHashMap(RequestLog),
-    key_storage: std.ArrayList([]u8),
     allocator: Allocator,
-    mutex: Thread.Mutex,
-    window_seconds: u64,
+    mutex: Thread.Mutex = .{},
     max_requests: u32,
+    last_cleanup: i64 = 0,
 
-    pub fn init(allocator: Allocator, max_requests_per_minute: u32) RateLimiter {
-        return RateLimiter{
+    fn init(allocator: Allocator, max_requests: u32) RateLimiter {
+        return .{
             .logs = std.StringHashMap(RequestLog).init(allocator),
-            .key_storage = std.ArrayList([]u8).init(allocator),
             .allocator = allocator,
-            .mutex = Thread.Mutex{},
-            .window_seconds = 60,
-            .max_requests = max_requests_per_minute,
+            .max_requests = max_requests,
         };
     }
 
-    pub fn deinit(self: *RateLimiter) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-
-        var iter = self.logs.iterator();
-        while (iter.next()) |entry| {
-            entry.value_ptr.timestamps.deinit();
+    fn deinit(self: *RateLimiter) void {
+        var entries = self.logs.iterator();
+        while (entries.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit();
         }
         self.logs.deinit();
-
-        for (self.key_storage.items) |key| {
-            self.allocator.free(key);
-        }
-        self.key_storage.deinit();
     }
 
-    pub fn checkAndRecord(self: *RateLimiter, ip_address: []const u8) !bool {
+    fn checkAndRecord(self: *RateLimiter, ip_address: []const u8) !bool {
         const now = std.time.timestamp();
-        const cutoff = now - @as(i64, @intCast(self.window_seconds));
+        const cutoff = now - window_seconds;
 
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const result = self.logs.getOrPut(ip_address) catch return error.OutOfMemory;
-        if (!result.found_existing) {
-            const owned_key = self.allocator.dupe(u8, ip_address) catch return error.OutOfMemory;
-            self.key_storage.append(owned_key) catch {
-                self.allocator.free(owned_key);
-                return error.OutOfMemory;
-            };
-            result.key_ptr.* = owned_key;
-            result.value_ptr.* = RequestLog{
-                .timestamps = std.ArrayList(i64).init(self.allocator),
-                .mutex = Thread.Mutex{},
-            };
-        }
-
-        var log = result.value_ptr;
-        log.mutex.lock();
-        defer log.mutex.unlock();
-
-        var i: usize = 0;
-        while (i < log.timestamps.items.len) {
-            if (log.timestamps.items[i] < cutoff) {
-                _ = log.timestamps.orderedRemove(i);
-            } else {
-                i += 1;
+        if (now - self.last_cleanup >= window_seconds) {
+            var entries = self.logs.iterator();
+            while (entries.next()) |entry| {
+                const timestamps = entry.value_ptr.items;
+                if (timestamps.len == 0 or timestamps[timestamps.len - 1] <= cutoff) {
+                    const owned_key = entry.key_ptr.*;
+                    entry.value_ptr.deinit();
+                    self.logs.removeByPtr(entry.key_ptr);
+                    self.allocator.free(owned_key);
+                }
             }
+            self.last_cleanup = now;
         }
 
-        if (log.timestamps.items.len >= self.max_requests) {
-            return false;
+        const result = try self.logs.getOrPut(ip_address);
+        if (!result.found_existing) {
+            errdefer _ = self.logs.remove(ip_address);
+            result.key_ptr.* = try self.allocator.dupe(u8, ip_address);
+            result.value_ptr.* = RequestLog.init(self.allocator);
         }
 
-        log.timestamps.append(now) catch return error.OutOfMemory;
+        const log = result.value_ptr;
+        var start: usize = 0;
+        while (start < log.items.len and log.items[start] <= cutoff) : (start += 1) {}
+        if (start > 0) {
+            const remaining = log.items[start..];
+            mem.copyForwards(i64, log.items, remaining);
+            log.shrinkRetainingCapacity(remaining.len);
+        }
+
+        if (log.items.len >= self.max_requests) return false;
+        try log.append(now);
         return true;
     }
 };
@@ -463,18 +441,16 @@ pub const InferenceRequest = struct {
 
         var max_tokens: ?usize = null;
         if (root.object.get("max_tokens")) |mt| {
-            if (mt == .integer) {
-                if (mt.integer < 0) return error.InvalidMaxTokens;
-                if (mt.integer > 1000000) return error.MaxTokensTooLarge;
-                max_tokens = @intCast(mt.integer);
+            if (mt != .null) {
+                if (mt != .integer or mt.integer < 0) return error.InvalidMaxTokens;
+                max_tokens = std.math.cast(usize, mt.integer) orelse return error.InvalidMaxTokens;
             }
         }
 
         var return_embeddings = false;
         if (root.object.get("return_embeddings")) |re| {
-            if (re == .bool) {
-                return_embeddings = re.bool;
-            }
+            if (re != .bool) return error.InvalidReturnEmbeddings;
+            return_embeddings = re.bool;
         }
 
         return InferenceRequest{
@@ -497,65 +473,7 @@ pub const InferenceResponse = struct {
     processing_time_ms: f64,
 
     pub fn toJson(self: *const InferenceResponse, allocator: Allocator) ![]u8 {
-        var list = std.ArrayList(u8).init(allocator);
-        errdefer list.deinit();
-        var writer = list.writer();
-
-        try writer.writeAll("{\"tokens\":[");
-        var i: usize = 0;
-        while (i < self.tokens.len) : (i += 1) {
-            if (i > 0) try writer.writeAll(",");
-            try writer.print("{d}", .{self.tokens[i]});
-        }
-        try writer.writeAll("]");
-
-        if (self.text) |t| {
-            try writer.writeAll(",\"text\":\"");
-            var ci: usize = 0;
-            while (ci < t.len) : (ci += 1) {
-                const c = t[ci];
-                switch (c) {
-                    '"' => try writer.writeAll("\\\""),
-                    '\\' => try writer.writeAll("\\\\"),
-                    '\n' => try writer.writeAll("\\n"),
-                    '\r' => try writer.writeAll("\\r"),
-                    '\t' => try writer.writeAll("\\t"),
-                    else => {
-                        if (c >= 0x20 and c < 0x7f) {
-                            try writer.writeByte(c);
-                        } else {
-                            try writer.print("\\u{d:0>4}", .{@as(u16, @intCast(c))});
-                        }
-                    },
-                }
-            }
-            try writer.writeAll("\"");
-        }
-
-        if (self.input_tokens) |it| {
-            try writer.writeAll(",\"input_tokens\":[");
-            var j: usize = 0;
-            while (j < it.len) : (j += 1) {
-                if (j > 0) try writer.writeAll(",");
-                try writer.print("{d}", .{it[j]});
-            }
-            try writer.writeAll("]");
-        }
-
-        if (self.embeddings) |emb| {
-            try writer.writeAll(",\"embeddings\":[");
-            var j: usize = 0;
-            while (j < emb.len) : (j += 1) {
-                if (j > 0) try writer.writeAll(",");
-                try writer.print("{d:.6}", .{emb[j]});
-            }
-            try writer.writeAll("]");
-        }
-
-        try writer.print(",\"processing_time_ms\":{d:.2}", .{self.processing_time_ms});
-        try writer.writeAll("}");
-
-        return try list.toOwnedSlice();
+        return std.json.stringifyAlloc(allocator, self, .{ .emit_null_optional_fields = false });
     }
 
     pub fn deinit(self: *InferenceResponse, allocator: Allocator) void {
@@ -594,22 +512,6 @@ pub const HealthResponse = struct {
     }
 };
 
-fn boostAboveMean(data: []f32) void {
-    if (data.len == 0) return;
-    var mean: f64 = 0.0;
-    for (data) |v| {
-        mean += @as(f64, v);
-    }
-    mean /= @as(f64, @floatFromInt(data.len));
-    const mean_f32: f32 = @floatCast(mean);
-    var i: usize = 0;
-    while (i < data.len) : (i += 1) {
-        if (data[i] > mean_f32) {
-            data[i] *= 1.05;
-        }
-    }
-}
-
 const ConnectionContext = struct {
     server: *InferenceServer,
     stream: net.Stream,
@@ -620,7 +522,7 @@ const LoadedInferenceState = struct {
     allocator: Allocator,
     model: ?ModelFormat = null,
     ssi: ?SSI = null,
-    ranker: ?Ranker = null,
+    frozen_target: ?[]f32 = null,
     embedding: ?LearnedEmbedding = null,
     nsir_graph: ?SelfSimilarRelationalGraph = null,
     chaos_kernel: ?ChaosCoreKernel = null,
@@ -634,7 +536,6 @@ const LoadedInferenceState = struct {
     vpu: ?VPU = null,
     fnds_manager: ?FNDSManager = null,
     crev_pipeline: ?CREVPipeline = null,
-    quantum_adapter: ?QuantumTaskAdapter = null,
 
     fn deinit(self: *LoadedInferenceState) void {
         if (self.model) |*model| {
@@ -645,17 +546,13 @@ const LoadedInferenceState = struct {
             ssi.deinit();
             self.ssi = null;
         }
-        if (self.ranker) |*ranker| {
-            ranker.deinit();
-            self.ranker = null;
+        if (self.frozen_target) |weights| {
+            self.allocator.free(weights);
+            self.frozen_target = null;
         }
         if (self.embedding) |*embedding| {
             embedding.deinit();
             self.embedding = null;
-        }
-        if (self.quantum_adapter) |*adapter| {
-            adapter.deinit();
-            self.quantum_adapter = null;
         }
         if (self.crev_pipeline) |*pipeline| {
             pipeline.deinit();
@@ -711,41 +608,30 @@ const LoadedInferenceState = struct {
 pub const InferenceServer = struct {
     allocator: Allocator,
     config: ServerConfig,
-    model: ?ModelFormat = null,
-    ssi: ?SSI = null,
-    ranker: ?Ranker = null,
-    request_count: std.atomic.Value(u64),
-    inference_mutex: Thread.Mutex,
+    state: ?*LoadedInferenceState = null,
+    request_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    inference_mutex: Thread.Mutex = .{},
     start_time: i64,
-    running: std.atomic.Value(bool),
-    embedding: ?LearnedEmbedding,
-    nsir_graph: ?SelfSimilarRelationalGraph,
-    chaos_kernel: ?ChaosCoreKernel,
-    esso: ?EntangledStochasticSymmetryOptimizer,
-    surprise_memory: ?SurpriseMemoryManager,
-    temporal_graph: ?TemporalGraph,
-    signal_engine: ?SignalPropagationEngine,
-    z_runtime: ?*ZRuntime,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     rate_limiter: RateLimiter,
     api_key: ?[]const u8,
-    fractal_lpu: ?FractalLPU,
-    r_gpu: ?RelationalGraphProcessingUnit,
-    active_connections: std.atomic.Value(u32),
-    thread_pool: ?*Thread.Pool,
-    vpu: ?VPU,
-    fnds_manager: ?FNDSManager,
-    crev_pipeline: ?CREVPipeline,
-    quantum_adapter: ?QuantumTaskAdapter,
+    active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     pub fn init(allocator: Allocator, config: ServerConfig) !InferenceServer {
-        var api_key: ?[]const u8 = null;
-        if (config.require_api_key) {
-            if (std.posix.getenv("JAIDE_API_KEY")) |env_key| {
-                api_key = try allocator.dupe(u8, env_key);
-            } else {
-                return error.ApiKeyRequired;
-            }
+        if (config.num_worker_threads == 0 or config.max_connections == 0 or
+            config.rate_limit_per_minute == 0 or config.batch_size == 0 or
+            config.max_request_size_bytes < 4 or config.request_timeout_ms == 0 or
+            config.keep_alive_timeout_ms == 0)
+        {
+            return error.InvalidServerConfiguration;
         }
+
+        const api_key = if (config.require_api_key) blk: {
+            const key = std.posix.getenv("JAIDE_API_KEY") orelse return error.ApiKeyRequired;
+            if (key.len == 0) return error.ApiKeyRequired;
+            break :blk try allocator.dupe(u8, key);
+        } else null;
+        errdefer if (api_key) |key| allocator.free(key);
 
         var model_path_owned: ?[]const u8 = null;
         if (config.model_path) |mp| {
@@ -762,102 +648,30 @@ pub const InferenceServer = struct {
         return InferenceServer{
             .allocator = allocator,
             .config = effective_config,
-            .embedding = null,
-            .nsir_graph = null,
-            .chaos_kernel = null,
-            .esso = null,
-            .surprise_memory = null,
-            .temporal_graph = null,
-            .signal_engine = null,
-            .z_runtime = null,
-            .request_count = std.atomic.Value(u64).init(0),
-            .inference_mutex = Thread.Mutex{},
             .start_time = std.time.milliTimestamp(),
-            .running = std.atomic.Value(bool).init(false),
             .rate_limiter = RateLimiter.init(allocator, config.rate_limit_per_minute),
             .api_key = api_key,
-            .fractal_lpu = null,
-            .r_gpu = null,
-            .active_connections = std.atomic.Value(u32).init(0),
-            .thread_pool = null,
-            .vpu = null,
-            .fnds_manager = null,
-            .crev_pipeline = null,
-            .quantum_adapter = null,
         };
     }
 
     pub fn deinit(self: *InferenceServer) void {
-        if (self.model) |*model| {
-            model.deinit();
+        if (self.state) |state| {
+            state.deinit();
+            self.allocator.destroy(state);
         }
-        if (self.ssi) |*ssi| {
-            ssi.deinit();
-        }
-        if (self.ranker) |*r| {
-            r.deinit();
-        }
-        if (self.embedding) |*emb| {
-            emb.deinit();
-        }
-        if (self.quantum_adapter) |*qa| {
-            qa.deinit();
-        }
-        if (self.crev_pipeline) |*cp| {
-            cp.deinit();
-        }
-        if (self.fnds_manager) |*fm| {
-            fm.deinit();
-        }
-        if (self.vpu) |*v| {
-            v.deinit();
-        }
-        if (self.signal_engine) |*se| {
-            se.deinit();
-        }
-        if (self.temporal_graph) |*tg| {
-            tg.deinit();
-        }
-        if (self.surprise_memory) |*sm| {
-            sm.deinit();
-        }
-        if (self.esso) |*esso_opt| {
-            esso_opt.deinit();
-        }
-        if (self.chaos_kernel) |*kernel| {
-            kernel.deinit();
-        }
-        if (self.nsir_graph) |*graph| {
-            graph.deinit();
-        }
-        if (self.z_runtime) |zr| {
-            zr.deinit();
-        }
-        if (self.api_key) |key| {
-            self.allocator.free(key);
-        }
-        if (self.config.model_path) |mp| {
-            self.allocator.free(mp);
-        }
-        if (self.fractal_lpu) |*fl| {
-            fl.deinit();
-        }
-        if (self.r_gpu) |*rg| {
-            rg.deinit();
-        }
-        if (self.thread_pool) |pool| {
-            pool.deinit();
-            self.allocator.destroy(pool);
-        }
+        if (self.api_key) |key| self.allocator.free(key);
+        if (self.config.model_path) |path| self.allocator.free(path);
         self.rate_limiter.deinit();
     }
 
     pub fn loadModel(self: *InferenceServer, path: []const u8) !void {
-        var staged = LoadedInferenceState{ .allocator = self.allocator };
+        const staged = try self.allocator.create(LoadedInferenceState);
+        errdefer self.allocator.destroy(staged);
+        staged.* = .{ .allocator = self.allocator };
         errdefer staged.deinit();
 
         staged.model = if (try isDistributedCheckpoint(path))
-            try loadDistributedCheckpoint(self.allocator, path)
+            try loadDistributedCheckpoint(self.allocator, path, &staged.frozen_target)
         else
             try importModel(path, self.allocator);
 
@@ -867,18 +681,11 @@ pub const InferenceServer = struct {
         staged.ssi = SSI.init(self.allocator);
 
         const base_rsf = staged.model.?.rsf orelse return error.MissingRSFControl;
-        staged.ranker = try Ranker.init(self.allocator, 3, 8, 42, base_rsf);
         const dim = (base_rsf.ctrl orelse return error.MissingRSFControl).dim;
 
-        const source_vocab_size: usize = blk: {
-            if (staged.model.?.mgt) |mgt| {
-                const tokenizer_vocab = mgt.vocabSize();
-                if (tokenizer_vocab > 0) break :blk tokenizer_vocab;
-            }
-            const metadata_vocab = staged.model.?.metadata.mgt_vocab_size;
-            if (metadata_vocab > 0) break :blk metadata_vocab;
-            break :blk 50000;
-        };
+        const tokenizer = staged.model.?.mgt orelse return error.MissingModelTokenizer;
+        const source_vocab_size = tokenizer.vocabSize();
+        if (source_vocab_size <= RESERVED_TOKEN_COUNT) return error.InvalidModelVocabulary;
 
         if (staged.embedding.?.vocab_size != source_vocab_size or staged.embedding.?.dim != dim * 2) return error.ModelEmbeddingShapeMismatch;
 
@@ -904,82 +711,15 @@ pub const InferenceServer = struct {
         if (staged.chaos_kernel) |*chaos_kernel| {
             staged.crev_pipeline = CREVPipeline.init(self.allocator, chaos_kernel) catch null;
         }
-        if (staged.nsir_graph) |*graph| {
-            staged.quantum_adapter = QuantumTaskAdapter.init(self.allocator, graph);
-        }
 
         self.inference_mutex.lock();
         defer self.inference_mutex.unlock();
 
-        var previous = LoadedInferenceState{
-            .allocator = self.allocator,
-            .model = self.model,
-            .ssi = self.ssi,
-            .ranker = self.ranker,
-            .embedding = self.embedding,
-            .nsir_graph = self.nsir_graph,
-            .chaos_kernel = self.chaos_kernel,
-            .esso = self.esso,
-            .surprise_memory = self.surprise_memory,
-            .temporal_graph = self.temporal_graph,
-            .signal_engine = self.signal_engine,
-            .z_runtime = self.z_runtime,
-            .fractal_lpu = self.fractal_lpu,
-            .r_gpu = self.r_gpu,
-            .vpu = self.vpu,
-            .fnds_manager = self.fnds_manager,
-            .crev_pipeline = self.crev_pipeline,
-            .quantum_adapter = self.quantum_adapter,
-        };
-
-        self.model = staged.model;
-        self.ssi = staged.ssi;
-        self.ranker = staged.ranker;
-        self.embedding = staged.embedding;
-        self.nsir_graph = staged.nsir_graph;
-        self.chaos_kernel = staged.chaos_kernel;
-        self.esso = staged.esso;
-        self.surprise_memory = staged.surprise_memory;
-        self.temporal_graph = staged.temporal_graph;
-        self.signal_engine = staged.signal_engine;
-        self.z_runtime = staged.z_runtime;
-        self.fractal_lpu = staged.fractal_lpu;
-        self.r_gpu = staged.r_gpu;
-        self.vpu = staged.vpu;
-        self.fnds_manager = staged.fnds_manager;
-        self.crev_pipeline = staged.crev_pipeline;
-        self.quantum_adapter = staged.quantum_adapter;
-
-        staged.model = null;
-        staged.ssi = null;
-        staged.ranker = null;
-        staged.embedding = null;
-        staged.nsir_graph = null;
-        staged.chaos_kernel = null;
-        staged.esso = null;
-        staged.surprise_memory = null;
-        staged.temporal_graph = null;
-        staged.signal_engine = null;
-        staged.z_runtime = null;
-        staged.fractal_lpu = null;
-        staged.r_gpu = null;
-        staged.vpu = null;
-        staged.fnds_manager = null;
-        staged.crev_pipeline = null;
-        staged.quantum_adapter = null;
-
-        previous.deinit();
-    }
-
-    fn isModelLoaded(self: *const InferenceServer) bool {
-        if (self.model == null) return false;
-        if (self.model.?.mgt == null) return false;
-        if (self.model.?.rsf == null) return false;
-        if (self.model.?.rsf.?.ctrl == null) return false;
-        if (self.embedding == null) return false;
-        if (self.ssi == null) return false;
-        if (self.ranker == null) return false;
-        return true;
+        if (self.state) |previous| {
+            previous.deinit();
+            self.allocator.destroy(previous);
+        }
+        self.state = staged;
     }
 
     pub fn start(self: *InferenceServer) !void {
@@ -992,14 +732,14 @@ pub const InferenceServer = struct {
         };
         defer server.deinit();
 
-        const pool = try self.allocator.create(Thread.Pool);
-        errdefer self.allocator.destroy(pool);
+        var pool: Thread.Pool = undefined;
         try pool.init(.{
             .allocator = self.allocator,
             .n_jobs = @intCast(self.config.num_worker_threads),
         });
-        self.thread_pool = pool;
-        self.running.store(true, .seq_cst);
+        defer pool.deinit();
+        self.running.store(true, .release);
+        defer self.running.store(false, .release);
 
         std.debug.print("Security configuration:\n", .{});
         std.debug.print("   - API key auth: {s}\n", .{if (self.api_key != null) "ENABLED" else "DISABLED"});
@@ -1009,15 +749,18 @@ pub const InferenceServer = struct {
         std.debug.print("\n", .{});
         std.debug.print("Inference server listening on {s}:{d}\n", .{ self.config.host, self.config.port });
 
-        while (self.running.load(.seq_cst)) {
-            const connection = server.accept() catch |err| {
-                std.debug.print("Failed to accept connection: {}\n", .{err});
-                continue;
-            };
+        while (self.running.load(.acquire)) {
+            var poll_fds = [_]std.posix.pollfd{.{
+                .fd = server.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            if (try std.posix.poll(&poll_fds, 250) == 0) continue;
+            if (!self.running.load(.acquire)) break;
+            if (poll_fds[0].revents & std.posix.POLL.IN == 0) return error.ListenerFailed;
+            const connection = try server.accept();
 
-            const active = self.active_connections.load(.monotonic);
-            if (active >= self.config.max_connections) {
-                _ = connection.stream.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 39\r\n\r\n{\"error\":\"Too many connections\"}") catch {};
+            if (self.active_connections.load(.monotonic) >= self.config.max_connections) {
                 connection.stream.close();
                 continue;
             }
@@ -1034,7 +777,7 @@ pub const InferenceServer = struct {
 
             _ = self.active_connections.fetchAdd(1, .monotonic);
 
-            self.thread_pool.?.spawn(handleConnectionWork, .{ctx}) catch {
+            pool.spawn(handleConnectionWork, .{ctx}) catch {
                 self.allocator.destroy(ctx);
                 connection.stream.close();
                 _ = self.active_connections.fetchSub(1, .monotonic);
@@ -1057,175 +800,109 @@ pub const InferenceServer = struct {
         self.running.store(false, .seq_cst);
     }
 
-    fn setSocketTimeout(stream: net.Stream, timeout_ms: u64) void {
-        const sec: i64 = @intCast(timeout_ms / 1000);
-        const usec: i64 = @intCast((timeout_ms % 1000) * 1000);
-        var tv = std.posix.timeval{ .sec = sec, .usec = usec };
-        const optval = std.mem.asBytes(&tv);
-        _ = std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, optval) catch {};
+    fn setReadTimeout(stream: net.Stream, timeout_ms: u64) !void {
+        const tv = std.posix.timeval{
+            .sec = @intCast(timeout_ms / 1000),
+            .usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, mem.asBytes(&tv));
     }
 
     fn handleStreamConnection(self: *InferenceServer, stream: net.Stream, client_addr: net.Address) !void {
         defer stream.close();
 
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const temp_allocator = arena.allocator();
-
+        var ip_addr = client_addr;
+        ip_addr.setPort(0);
         var ip_buf: [128]u8 = undefined;
-        const ip_len = std.fmt.bufPrint(&ip_buf, "{}", .{client_addr}) catch return;
-        const ip_str = try temp_allocator.dupe(u8, ip_len);
+        const ip = try std.fmt.bufPrint(&ip_buf, "{}", .{ip_addr});
 
-        var request_buf = std.ArrayList(u8).init(self.allocator);
-        defer request_buf.deinit();
+        var read_buf: [16 * 1024 + 1]u8 = undefined;
+        var http_server = std.http.Server.init(.{ .stream = stream, .address = client_addr }, &read_buf);
+        const timeout_ms = self.config.request_timeout_ms;
+        const write_timeout = std.posix.timeval{
+            .sec = @intCast(timeout_ms / 1000),
+            .usec = @intCast((timeout_ms % 1000) * 1000),
+        };
+        try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, mem.asBytes(&write_timeout));
+        try setReadTimeout(stream, timeout_ms);
 
-        var tmp_buf = try self.allocator.alloc(u8, 8192);
-        defer self.allocator.free(tmp_buf);
+        while (self.running.load(.acquire)) {
+            var request = http_server.receiveHead() catch |err| switch (err) {
+                error.HttpConnectionClosing, error.HttpHeadersUnreadable => return,
+                error.HttpHeadersOversize => {
+                    try stream.writeAll("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                },
+                else => {
+                    try stream.writeAll("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                },
+            };
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const allocator = arena.allocator();
 
-        var is_first_request = true;
-
-        while (true) {
-            request_buf.clearRetainingCapacity();
-
-            if (is_first_request) {
-                setSocketTimeout(stream, self.config.request_timeout_ms);
-            } else {
-                setSocketTimeout(stream, self.config.keep_alive_timeout_ms);
-            }
-            is_first_request = false;
-
-            var headers_found = false;
-            var total_read: usize = 0;
-            while (total_read < self.config.max_request_size_bytes) {
-                const bytes_read = stream.read(tmp_buf) catch break;
-                if (bytes_read == 0) return;
-                try request_buf.appendSlice(tmp_buf[0..bytes_read]);
-                total_read += bytes_read;
-
-                if (mem.indexOf(u8, request_buf.items, "\r\n\r\n")) |_| {
-                    headers_found = true;
-                    break;
-                }
-            }
-
-            if (!headers_found or request_buf.items.len == 0) return;
-
-            if (request_buf.items.len >= self.config.max_request_size_bytes) {
-                try self.sendError(stream, "Request too large", 413);
+            const headers_len = request.head_end;
+            const size_limit = self.config.max_request_size_bytes;
+            const content_length = request.head.content_length orelse 0;
+            if (headers_len >= read_buf.len or headers_len > size_limit or content_length > size_limit - headers_len) {
+                try sendError(&request, allocator, "Request too large", .payload_too_large);
                 return;
             }
-
-            const request_data = request_buf.items;
-
-            const method_end = mem.indexOf(u8, request_data, " ") orelse return error.InvalidRequest;
-            const method = request_data[0..method_end];
-
-            const path_start = method_end + 1;
-            const path_end = mem.indexOfPos(u8, request_data, path_start, " ") orelse return error.InvalidRequest;
-            const path = request_data[path_start..path_end];
-
-            const headers_end = mem.indexOf(u8, request_data, "\r\n\r\n") orelse return error.InvalidRequest;
-            const headers = request_data[0..headers_end];
-
-            var content_length: usize = 0;
-            var header_lines = mem.splitSequence(u8, headers, "\r\n");
-            while (header_lines.next()) |line| {
-                if (line.len >= 16) {
-                    var lower_buf: [64]u8 = undefined;
-                    const prefix = line[0..@min(line.len, 15)];
-                    var pi: usize = 0;
-                    while (pi < prefix.len) : (pi += 1) {
-                        lower_buf[pi] = std.ascii.toLower(prefix[pi]);
-                    }
-                    if (mem.eql(u8, lower_buf[0..15], "content-length:")) {
-                        const colon_idx = mem.indexOf(u8, line, ":") orelse continue;
-                        const val = mem.trim(u8, line[colon_idx + 1 ..], " \t");
-                        content_length = std.fmt.parseInt(usize, val, 10) catch 0;
-                    }
-                }
+            if (request.head.transfer_encoding != .none or request.head.transfer_compression != .identity) {
+                try sendError(&request, allocator, "Unsupported request encoding", .bad_request);
+                return;
             }
-
-            const body_start = headers_end + 4;
-            const body = if (body_start < request_data.len) request_data[body_start..] else "";
-
-            if (body.len < content_length and content_length <= self.config.max_request_size_bytes) {
-                var total_body_read: usize = body.len;
-                while (total_body_read < content_length) {
-                    const remaining = content_length - total_body_read;
-                    const to_read = @min(remaining, tmp_buf.len);
-                    const bytes_read = stream.read(tmp_buf[0..to_read]) catch break;
-                    if (bytes_read == 0) break;
-                    try request_buf.appendSlice(tmp_buf[0..bytes_read]);
-                    total_body_read += bytes_read;
-                    _ = request_buf.items[body_start..];
-                }
-            }
-
-            var connection_keep_alive = false;
-            var conn_header_lines = mem.splitSequence(u8, headers, "\r\n");
-            while (conn_header_lines.next()) |line| {
-                if (line.len >= 12) {
-                    var lower_buf2: [64]u8 = undefined;
-                    const prefix2 = line[0..@min(line.len, 11)];
-                    var pi2: usize = 0;
-                    while (pi2 < prefix2.len) : (pi2 += 1) {
-                        lower_buf2[pi2] = std.ascii.toLower(prefix2[pi2]);
-                    }
-                    if (mem.eql(u8, lower_buf2[0..11], "connection:")) {
-                        const colon_idx2 = mem.indexOf(u8, line, ":") orelse continue;
-                        const val2 = mem.trim(u8, line[colon_idx2 + 1 ..], " \t");
-                        var lower_val: [32]u8 = undefined;
-                        var vi: usize = 0;
-                        while (vi < @min(val2.len, 31)) : (vi += 1) {
-                            lower_val[vi] = std.ascii.toLower(val2[vi]);
-                        }
-                        if (mem.indexOf(u8, lower_val[0..vi], "keep-alive") != null) {
-                            connection_keep_alive = true;
-                        }
-                    }
-                }
-            }
-
-            if (mem.eql(u8, method, "GET") and mem.eql(u8, path, "/v1/health")) {
-                try self.handleHealth(stream, temp_allocator, connection_keep_alive);
-            } else if (mem.eql(u8, method, "POST") and mem.eql(u8, path, "/v1/inference")) {
-                const rate_allowed = self.rate_limiter.checkAndRecord(ip_str) catch false;
-                if (!rate_allowed) {
-                    try self.sendError(stream, "Rate limit exceeded", 429);
+            if (request.head.expect) |expect| {
+                if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+                    try sendError(&request, allocator, "Unsupported expectation", .expectation_failed);
                     return;
                 }
+                request.head.expect = "100-continue";
+            }
 
-                if (self.api_key) |expected_key| {
-                    const auth_valid = self.checkAuthorization(headers, expected_key);
-                    if (!auth_valid) {
-                        try self.sendError(stream, "Unauthorized - Invalid or missing API key", 401);
+            const is_health = request.head.method == .GET and mem.eql(u8, request.head.target, "/v1/health");
+            const is_inference = request.head.method == .POST and mem.eql(u8, request.head.target, "/v1/inference");
+            const is_batch = request.head.method == .POST and mem.eql(u8, request.head.target, "/v1/batch_inference");
+            if (!is_health and !is_inference and !is_batch) {
+                try sendError(&request, allocator, "Endpoint not found", .not_found);
+                return;
+            }
+            if (!is_health) {
+                if (self.api_key) |expected| {
+                    if (!checkAuthorization(&request, expected)) {
+                        try sendError(&request, allocator, "Invalid or missing API key", .unauthorized);
                         return;
                     }
                 }
-
-                try self.handleInference(stream, body, temp_allocator, connection_keep_alive);
-            } else if (mem.eql(u8, method, "POST") and mem.eql(u8, path, "/v1/batch_inference")) {
-                const rate_allowed = self.rate_limiter.checkAndRecord(ip_str) catch false;
-                if (!rate_allowed) {
-                    try self.sendError(stream, "Rate limit exceeded", 429);
+                if (!try self.rate_limiter.checkAndRecord(ip)) {
+                    try sendError(&request, allocator, "Rate limit exceeded", .too_many_requests);
                     return;
                 }
-
-                if (self.api_key) |expected_key| {
-                    const auth_valid = self.checkAuthorization(headers, expected_key);
-                    if (!auth_valid) {
-                        try self.sendError(stream, "Unauthorized - Invalid or missing API key", 401);
-                        return;
-                    }
-                }
-
-                try self.handleBatchInference(stream, body, temp_allocator, connection_keep_alive);
-            } else {
-                try self.sendNotFound(stream);
-                return;
             }
 
-            if (!connection_keep_alive) return;
+            try setReadTimeout(stream, timeout_ms);
+            const reader = try request.reader();
+            const body = try allocator.alloc(u8, @intCast(content_length));
+            const body_read = reader.readAll(body) catch 0;
+            if (body_read != body.len) {
+                try sendError(&request, allocator, "Incomplete request body", .bad_request);
+                return;
+            }
+            if (body.len == 0) {
+                var empty: [1]u8 = undefined;
+                _ = try reader.read(&empty);
+            }
+
+            if (is_health) {
+                try self.handleHealth(&request, allocator);
+            } else if (is_inference) {
+                try self.handleInference(&request, body, allocator);
+            } else {
+                try self.handleBatchInference(&request, body, allocator);
+            }
+            if (!request.head.keep_alive or http_server.state != .ready) return;
+            try setReadTimeout(stream, self.config.keep_alive_timeout_ms);
         }
     }
 
@@ -1239,145 +916,99 @@ pub const InferenceServer = struct {
         return difference == 0;
     }
 
-    fn checkAuthorization(self: *InferenceServer, headers: []const u8, expected_key: []const u8) bool {
-        _ = self;
-
-        const header_name = "authorization:";
-        var lines = mem.splitSequence(u8, headers, "\r\n");
-        while (lines.next()) |line| {
-            if (line.len < header_name.len) continue;
-
-            var lower_buf: [header_name.len]u8 = undefined;
-            var pi: usize = 0;
-            while (pi < header_name.len) : (pi += 1) {
-                lower_buf[pi] = std.ascii.toLower(line[pi]);
-            }
-
-            if (mem.eql(u8, &lower_buf, header_name)) {
-                const value = mem.trim(u8, line[header_name.len..], " \t");
-
-                if (value.len > 7) {
-                    var prefix_lower: [6]u8 = undefined;
-                    var bi: usize = 0;
-                    while (bi < 6) : (bi += 1) {
-                        prefix_lower[bi] = std.ascii.toLower(value[bi]);
-                    }
-                    if (mem.eql(u8, &prefix_lower, "bearer") and (value[6] == ' ' or value[6] == '\t')) {
-                        const token = mem.trim(u8, value[7..], " \t");
-                        return constantTimeEqual(token, expected_key);
-                    }
-                }
-            }
+    fn checkAuthorization(request: *std.http.Server.Request, expected_key: []const u8) bool {
+        var headers = request.iterateHeaders();
+        var authenticated = false;
+        var found = false;
+        while (headers.next()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
+            if (found) return false;
+            found = true;
+            const value = header.value;
+            if (value.len <= 7 or !std.ascii.eqlIgnoreCase(value[0..6], "bearer")) continue;
+            if (value[6] != ' ' and value[6] != '\t') continue;
+            authenticated = constantTimeEqual(mem.trim(u8, value[7..], " \t"), expected_key);
         }
-
-        return false;
+        return authenticated;
     }
 
-    fn handleHealth(self: *InferenceServer, stream: net.Stream, allocator: Allocator, keep_alive: bool) !void {
+    fn handleHealth(self: *InferenceServer, http: *std.http.Server.Request, allocator: Allocator) !void {
         const start_ms = self.start_time;
         const now_ms = std.time.milliTimestamp();
         const uptime_ms = now_ms - start_ms;
         const uptime_seconds: u64 = if (uptime_ms >= 0) @intCast(@divTrunc(uptime_ms, 1000)) else 0;
 
+        self.inference_mutex.lock();
+        const model_loaded = self.state != null;
+        self.inference_mutex.unlock();
+
         const response = HealthResponse{
             .uptime_seconds = uptime_seconds,
-            .model_loaded = self.isModelLoaded(),
+            .model_loaded = model_loaded,
         };
 
         const json = try response.toJson(allocator);
         defer allocator.free(json);
 
-        var response_buf = std.ArrayList(u8).init(allocator);
-        defer response_buf.deinit();
-        var writer = response_buf.writer();
-
-        try writer.writeAll("HTTP/1.1 200 OK\r\n");
-        try writer.writeAll("Content-Type: application/json\r\n");
-        try writer.writeAll("Cache-Control: no-cache\r\n");
-        try writer.writeAll("Access-Control-Allow-Origin: *\r\n");
-        if (keep_alive) {
-            try writer.writeAll("Connection: keep-alive\r\n");
-        } else {
-            try writer.writeAll("Connection: close\r\n");
-        }
-        try writer.print("Content-Length: {d}\r\n", .{json.len});
-        try writer.writeAll("\r\n");
-        try writer.writeAll(json);
-
-        _ = stream.writeAll(response_buf.items) catch {};
+        try sendJson(http, json, .ok, true);
     }
 
-    fn handleInference(self: *InferenceServer, stream: net.Stream, body: []const u8, allocator: Allocator, keep_alive: bool) !void {
-        if (!self.isModelLoaded()) {
-            try self.sendError(stream, "Model not loaded", 503);
+    fn handleInference(self: *InferenceServer, http: *std.http.Server.Request, body: []const u8, allocator: Allocator) !void {
+        self.inference_mutex.lock();
+        defer self.inference_mutex.unlock();
+
+        if (self.state == null) {
+            try sendError(http, allocator, "Model not loaded", .service_unavailable);
             return;
         }
 
         const start_time = std.time.milliTimestamp();
 
         var request = InferenceRequest.fromJson(allocator, body) catch {
-            try self.sendError(stream, "Invalid JSON request", 400);
+            try sendError(http, allocator, "Invalid JSON request", .bad_request);
             return;
         };
         defer request.deinit(allocator);
 
+        const max_new_tokens = request.max_tokens orelse 32;
+        if (max_new_tokens > self.config.max_generated_tokens) {
+            try sendError(http, allocator, "Requested token count exceeds server limit", .bad_request);
+            return;
+        }
+
         var tokens = std.ArrayList(u32).init(allocator);
         defer tokens.deinit();
-        self.model.?.mgt.?.encode(request.text, &tokens) catch {
-            try self.sendError(stream, "Encoding failed", 500);
+        self.state.?.model.?.mgt.?.encode(request.text, &tokens) catch {
+            try sendError(http, allocator, "Encoding failed", .internal_server_error);
             return;
         };
 
-        const max_tokens = request.max_tokens orelse tokens.items.len;
-        const final_tokens = if (tokens.items.len > max_tokens)
-            tokens.items[0..max_tokens]
-        else
-            tokens.items;
+        const final_tokens = tokens.items;
+        if (final_tokens.len == 0) {
+            try sendError(http, allocator, "Input must contain at least one token", .bad_request);
+            return;
+        }
 
         var embeddings: ?[]f32 = null;
         errdefer if (embeddings) |emb| allocator.free(emb);
 
-        self.inference_mutex.lock();
-        defer self.inference_mutex.unlock();
-
-        if (self.model.?.rsf != null) {
-            const dim = (self.model.?.rsf.?.ctrl orelse {
-                try self.sendError(stream, "RSF not initialized", 500);
+        if (self.state.?.model.?.rsf != null) {
+            const dim = (self.state.?.model.?.rsf.?.ctrl orelse {
+                try sendError(http, allocator, "RSF not initialized", .internal_server_error);
                 return;
             }).dim;
 
-            var emb_tensor = if (self.embedding) |*emb|
-                emb.forward(allocator, final_tokens, final_tokens.len) catch null
-            else
-                null;
-            defer if (emb_tensor) |*t| t.deinit();
-
-            var input_tensor = if (emb_tensor) |et| blk: {
-                var t = try Tensor.init(allocator, &.{ 1, dim * 2 });
-                const copy_len = @min(et.data.len, t.data.len);
-                @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
-                if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
-                break :blk t;
-            } else blk: {
-                var t = try Tensor.init(allocator, &.{ 1, dim * 2 });
-                var k: usize = 0;
-                while (k < t.data.len) : (k += 1) {
-                    t.data[k] = if (k < final_tokens.len)
-                        @as(f32, @floatFromInt(final_tokens[k])) / 1000.0
-                    else
-                        0.0;
-                }
-                break :blk t;
-            };
+            const last_token = final_tokens[final_tokens.len - 1 ..];
+            var input_tensor = try self.state.?.embedding.?.forward(allocator, last_token, 1);
             defer input_tensor.deinit();
 
-            self.model.?.rsf.?.forward(&input_tensor) catch {
-                try self.sendError(stream, "Forward pass failed", 500);
+            self.state.?.model.?.rsf.?.forward(&input_tensor) catch {
+                try sendError(http, allocator, "Forward pass failed", .internal_server_error);
                 return;
             };
 
-            if (self.ssi) |*ssi_idx| {
-                if (self.model.?.rsf) |base_model| {
+            if (self.state.?.ssi) |*ssi_idx| {
+                if (self.state.?.model.?.rsf) |base_model| {
                     var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
                     if (latent_state) |*state| {
                         defer state.deinit();
@@ -1393,13 +1024,13 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (self.nsir_graph) |*graph| {
+            if (self.state.?.nsir_graph) |*graph| {
                 const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
                 _ = graph.encodeInformation(tensor_bytes) catch {};
             }
 
-            if (self.fractal_lpu) |*fl| {
-                if (self.nsir_graph) |*graph| {
+            if (self.state.?.fractal_lpu) |*fl| {
+                if (self.state.?.nsir_graph) |*graph| {
                     var node_iter = graph.nodes.iterator();
                     while (node_iter.next()) |entry| {
                         const node = entry.value_ptr;
@@ -1412,15 +1043,15 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (self.r_gpu) |*rg| {
-                if (self.nsir_graph) |*graph| {
+            if (self.state.?.r_gpu) |*rg| {
+                if (self.state.?.nsir_graph) |*graph| {
                     rg.distributeGraph(graph) catch {};
                 }
             }
 
-            if (self.esso) |*esso_opt| {
-                if (self.nsir_graph) |*graph| {
-                    if (self.chaos_kernel) |*kernel| {
+            if (self.state.?.esso) |*esso_opt| {
+                if (self.state.?.nsir_graph) |*graph| {
+                    if (self.state.?.chaos_kernel) |*kernel| {
                         var orchestrator = ReasoningOrchestrator.init(self.allocator, graph, esso_opt, kernel);
                         defer orchestrator.deinit();
                         var reasoning_cycles: usize = 1;
@@ -1432,14 +1063,14 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (self.surprise_memory) |*sm| {
+            if (self.state.?.surprise_memory) |*sm| {
                 const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
                 _ = sm.storeWithSurprise(tensor_bytes, null) catch {};
             }
 
-            if (self.temporal_graph) |*tg| {
+            if (self.state.?.temporal_graph) |*tg| {
                 const now_ns: i64 = @truncate(std.time.nanoTimestamp());
-                if (self.nsir_graph) |*graph| {
+                if (self.state.?.nsir_graph) |*graph| {
                     var node_iter = graph.nodes.iterator();
                     while (node_iter.next()) |entry| {
                         const node = entry.value_ptr;
@@ -1458,19 +1089,19 @@ pub const InferenceServer = struct {
                 tg.advanceTime(after_ns - now_ns);
             }
 
-            if (self.signal_engine) |*se| {
+            if (self.state.?.signal_engine) |*se| {
                 se.propagateStep() catch {};
             }
 
-            if (self.z_runtime) |zr| {
+            if (self.state.?.z_runtime) |zr| {
                 var name_buf: [64]u8 = undefined;
                 const req_count = self.request_count.load(.monotonic);
                 const var_name = std.fmt.bufPrint(&name_buf, "inf_{}", .{req_count}) catch "inf";
                 _ = zr.createVariable(var_name, null) catch {};
             }
 
-            if (self.vpu) |*v| {
-                if (self.nsir_graph) |*graph| {
+            if (self.state.?.vpu) |*v| {
+                if (self.state.?.nsir_graph) |*graph| {
                     var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
                     if (graph_embeddings_opt) |*embs| {
                         defer embs.deinit();
@@ -1493,7 +1124,7 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (self.fnds_manager) |*fm| {
+            if (self.state.?.fnds_manager) |*fm| {
                 const tree_id_opt = fm.createTree(4, 3) catch null;
                 if (tree_id_opt) |tid| {
                     const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
@@ -1523,233 +1154,63 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (self.crev_pipeline) |*cp| {
+            if (self.state.?.crev_pipeline) |*cp| {
                 _ = cp.processTextStream(request.text) catch {};
             }
 
-            if (self.quantum_adapter) |*qa| {
-                var subgraphs_opt = qa.identifyQuantumSubgraphs() catch null;
-                if (subgraphs_opt) |*sgs| {
-                    defer {
-                        for (sgs.items) |*sg| sg.deinit();
-                        sgs.deinit();
-                    }
-                    for (sgs.items) |*sg| {
-                        var task_result = qa.executeQuantumTask(sg) catch continue;
-                        defer task_result.deinit();
-                        if (task_result.success) {
-                            qa.applyResultsToGraph(sg, &task_result) catch {};
-                        }
-                    }
-                }
-            }
-
-            boostAboveMean(input_tensor.data);
-
-            embeddings = try allocator.alloc(f32, @min(dim, 128));
-            var m: usize = 0;
-            while (m < embeddings.?.len) : (m += 1) {
-                embeddings.?[m] = if (m < input_tensor.data.len) input_tensor.data[m] else 0.0;
-            }
-        }
-        _ = self.request_count.fetchAdd(1, .monotonic);
-
-        var owned_embeddings: ?[]f32 = embeddings;
-        var owned_input_tokens: ?[]u32 = null;
-        var owned_generated_text: ?[]const u8 = null;
-        var owned_generated_tokens: ?[]u32 = null;
-        errdefer {
-            if (owned_embeddings) |emb| allocator.free(emb);
-            if (owned_input_tokens) |it| allocator.free(it);
-            if (owned_generated_text) |gt| allocator.free(gt);
-            if (owned_generated_tokens) |tk| allocator.free(tk);
+            if (request.return_embeddings) embeddings = try allocator.dupe(f32, input_tensor.data[0..@min(dim, 128)]);
         }
 
+        const generated_tokens = self.generateTokens(allocator, final_tokens[final_tokens.len - 1], max_new_tokens) catch {
+            if (embeddings) |values| allocator.free(values);
+            embeddings = null;
+            try sendError(http, allocator, "Generation failed", .internal_server_error);
+            return;
+        };
+        errdefer allocator.free(generated_tokens);
+        const generated_text = try self.decodeGeneratedText(allocator, generated_tokens);
+        errdefer if (generated_text) |value| allocator.free(value);
         const input_tokens_copy = try allocator.dupe(u32, final_tokens);
-        owned_input_tokens = input_tokens_copy;
-
-        var generated = std.ArrayList(u32).init(allocator);
-        defer generated.deinit();
-        try generated.appendSlice(final_tokens);
-
-        const max_new_tokens = request.max_tokens orelse 32;
-        var gen_step: usize = 0;
-        while (gen_step < max_new_tokens) : (gen_step += 1) {
-            var next_token: u32 = 0;
-
-            if (self.model.?.rsf != null and self.embedding != null) {
-                const dim = (self.model.?.rsf.?.ctrl orelse break).dim;
-                const flow_width = dim * 2;
-
-                const context_start = if (generated.items.len > 0) generated.items.len - 1 else 0;
-                const context_tokens = generated.items[context_start..];
-
-                var step_emb = self.embedding.?.forward(allocator, context_tokens, context_tokens.len) catch null;
-                defer if (step_emb) |*t| t.deinit();
-
-                if (step_emb) |et| {
-                    var step_tensor = Tensor.init(allocator, &.{ 1, flow_width }) catch break;
-                    defer step_tensor.deinit();
-
-                    const row_start = if (et.data.len >= flow_width) et.data.len - flow_width else 0;
-                    const source_row = et.data[row_start..];
-                    const copy_len = @min(source_row.len, flow_width);
-                    @memcpy(step_tensor.data[0..copy_len], source_row[0..copy_len]);
-                    if (copy_len < flow_width) @memset(step_tensor.data[copy_len..], 0.0);
-
-                    const forward_ok = if (self.model.?.rsf.?.forward(&step_tensor)) |_| true else |_| false;
-
-                    if (forward_ok) {
-                        if (self.nsir_graph) |*graph| {
-                            const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
-                            _ = graph.encodeInformation(tensor_bytes) catch {};
-                        }
-
-                        const inversion_consistent = self.symplecticInversionDriftPasses(
-                            allocator,
-                            source_row,
-                            copy_len,
-                            flow_width,
-                            step_tensor.data,
-                        );
-                        if (inversion_consistent) {
-                            next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
-                        }
-                    }
-                }
-            }
-
-            if (self.ssi) |*ssi_idx| {
-                if (self.ranker) |*rnk| {
-                    if (self.model.?.rsf) |base_model| {
-                        var query_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                        if (query_state) |*state| {
-                            defer state.deinit();
-                            const top_candidates = rnk.topKHeap(ssi_idx, generated.items, state, base_model, 5, allocator) catch null;
-                            if (top_candidates) |cands| {
-                                defer {
-                                    for (cands) |*c| {
-                                        c.deinit(allocator);
-                                    }
-                                    allocator.free(cands);
-                                }
-                                if (cands.len > 0 and cands[0].tokens.len > 0) {
-                                    next_token = cands[0].tokens[0];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (next_token == 0) {
-                if (self.ssi) |*ssi_idx| {
-                    if (generated.items.len > 0) {
-                        const start_idx = if (generated.items.len > 4) generated.items.len - 4 else 0;
-                        const recent = generated.items[start_idx..];
-                        const candidates = ssi_idx.retrieveTopK(recent, 5, allocator) catch null;
-                        if (candidates) |cands| {
-                            defer {
-                                for (cands) |*c| {
-                                    c.deinit(allocator);
-                                }
-                                allocator.free(cands);
-                            }
-                            if (cands.len > 0) {
-                                var best_score: f64 = -std.math.inf(f64);
-                                var best_token: u32 = 0;
-                                for (cands) |cand| {
-                                    if (cand.tokens.len > 0 and cand.score > best_score) {
-                                        best_score = cand.score;
-                                        best_token = cand.tokens[0];
-                                    }
-                                }
-                                if (best_token != 0) {
-                                    next_token = best_token;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (next_token == 0) break;
-
-            try generated.append(next_token);
-        }
-
-        var generated_text: ?[]const u8 = null;
-        if (generated.items.len > final_tokens.len) {
-            const new_tokens = generated.items[final_tokens.len..];
-            var text_buf = std.ArrayList(u8).init(allocator);
-            self.model.?.mgt.?.decode(new_tokens, &text_buf) catch {};
-            generated_text = try text_buf.toOwnedSlice();
-        }
-        owned_generated_text = generated_text;
-
-        const generated_tokens_slice = if (generated.items.len > final_tokens.len)
-            try allocator.dupe(u32, generated.items[final_tokens.len..])
-        else
-            try allocator.alloc(u32, 0);
-        owned_generated_tokens = generated_tokens_slice;
+        errdefer allocator.free(input_tokens_copy);
+        _ = self.request_count.fetchAdd(1, .monotonic);
 
         const end_time = std.time.milliTimestamp();
         const processing_time = @as(f64, @floatFromInt(end_time - start_time));
 
-        var response = InferenceResponse{
-            .tokens = generated_tokens_slice,
+        const response = InferenceResponse{
+            .tokens = generated_tokens,
             .text = generated_text,
             .input_tokens = input_tokens_copy,
             .embeddings = embeddings,
             .processing_time_ms = processing_time,
         };
-        owned_embeddings = null;
-        owned_input_tokens = null;
-        owned_generated_text = null;
-        owned_generated_tokens = null;
-        defer response.deinit(allocator);
-
         const json = try response.toJson(allocator);
         defer allocator.free(json);
 
-        var response_buf = std.ArrayList(u8).init(allocator);
-        defer response_buf.deinit();
-        var writer = response_buf.writer();
-
-        try writer.writeAll("HTTP/1.1 200 OK\r\n");
-        try writer.writeAll("Content-Type: application/json\r\n");
-        try writer.writeAll("Cache-Control: no-cache\r\n");
-        try writer.writeAll("Access-Control-Allow-Origin: *\r\n");
-        if (keep_alive) {
-            try writer.writeAll("Connection: keep-alive\r\n");
-        } else {
-            try writer.writeAll("Connection: close\r\n");
-        }
-        try writer.print("Content-Length: {d}\r\n", .{json.len});
-        try writer.writeAll("\r\n");
-        try writer.writeAll(json);
-
-        _ = stream.writeAll(response_buf.items) catch {};
+        try sendJson(http, json, .ok, true);
     }
 
-    fn handleBatchInference(self: *InferenceServer, stream: net.Stream, body: []const u8, allocator: Allocator, keep_alive: bool) !void {
-        if (!self.isModelLoaded()) {
-            try self.sendError(stream, "Model not loaded", 503);
+    fn handleBatchInference(self: *InferenceServer, http: *std.http.Server.Request, body: []const u8, allocator: Allocator) !void {
+        self.inference_mutex.lock();
+        defer self.inference_mutex.unlock();
+
+        if (self.state == null) {
+            try sendError(http, allocator, "Model not loaded", .service_unavailable);
             return;
         }
 
         var batch_req = BatchInferenceRequest.fromJson(allocator, body) catch {
-            try self.sendError(stream, "Invalid JSON request", 400);
+            try sendError(http, allocator, "Invalid JSON request", .bad_request);
             return;
         };
         defer batch_req.deinit(allocator);
 
-        var results = std.ArrayList([]u8).init(allocator);
-        defer {
-            for (results.items) |r| {
-                allocator.free(r);
-            }
-            results.deinit();
+        const max_gen_tokens = batch_req.max_tokens orelse 32;
+        if (batch_req.texts.len == 0 or batch_req.texts.len > self.config.batch_size or
+            max_gen_tokens > self.config.max_generated_tokens)
+        {
+            try sendError(http, allocator, "Batch size or token count is outside server limits", .bad_request);
+            return;
         }
 
         var list = std.ArrayList(u8).init(allocator);
@@ -1766,292 +1227,128 @@ pub const InferenceServer = struct {
 
             var tokens = std.ArrayList(u32).init(allocator);
             defer tokens.deinit();
-            self.model.?.mgt.?.encode(batch_req.texts[ti], &tokens) catch {
+            self.state.?.model.?.mgt.?.encode(batch_req.texts[ti], &tokens) catch {
                 try writer.writeAll("{\"error\":\"Encoding failed\"}");
                 continue;
             };
 
-            const max_gen_tokens = batch_req.max_tokens orelse 32;
+            if (tokens.items.len == 0) {
+                try writer.writeAll("{\"error\":\"Input must contain at least one token\"}");
+                continue;
+            }
 
-            self.inference_mutex.lock();
-
-            if (self.model.?.rsf != null) {
-                const dim = (self.model.?.rsf.?.ctrl orelse {
-                    self.inference_mutex.unlock();
-                    try writer.writeAll("{\"error\":\"RSF not initialized\"}");
+            var embeddings: ?[]f32 = null;
+            defer if (embeddings) |values| allocator.free(values);
+            {
+                const rsf_model = self.state.?.model.?.rsf.?;
+                const dim = rsf_model.ctrl.?.dim;
+                const last_token = tokens.items[tokens.items.len - 1 ..];
+                var input_tensor = try self.state.?.embedding.?.forward(allocator, last_token, 1);
+                defer input_tensor.deinit();
+                rsf_model.forward(&input_tensor) catch {
+                    try writer.writeAll("{\"error\":\"Forward pass failed\"}");
                     continue;
-                }).dim;
+                };
+                if (batch_req.return_embeddings) embeddings = try allocator.dupe(f32, input_tensor.data[0..@min(dim, 128)]);
 
-                var emb_tensor = if (self.embedding) |*emb|
-                    emb.forward(allocator, tokens.items, tokens.items.len) catch null
-                else
-                    null;
-                defer if (emb_tensor) |*t| t.deinit();
-
-                if (emb_tensor) |et| {
-                    var input_tensor = blk: {
-                        var t = Tensor.init(allocator, &.{ 1, dim * 2 }) catch break;
-                        const copy_len = @min(et.data.len, t.data.len);
-                        @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
-                        if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
-                        break :blk t;
-                    };
-                    defer input_tensor.deinit();
-
-                    self.model.?.rsf.?.forward(&input_tensor) catch {};
-
-                    if (self.ssi) |*ssi_idx| {
-                        if (self.model.?.rsf) |base_model| {
-                            var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                            if (latent_state) |*state| {
-                                defer state.deinit();
-                                if (input_tensor.data.len >= dim * 2) {
-                                    for (0..dim) |d| {
-                                        state.data.data[d * 2] = input_tensor.data[d];
-                                        state.data.data[d * 2 + 1] = input_tensor.data[dim + d];
-                                    }
-                                    const is_anchor = (self.request_count.load(.monotonic) % 10 == 0);
-                                    ssi_idx.addLatent(base_model, state, tokens.items, self.request_count.load(.monotonic), is_anchor) catch {};
+                if (self.state.?.ssi) |*ssi_idx| {
+                    if (self.state.?.model.?.rsf) |base_model| {
+                        var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
+                        if (latent_state) |*state| {
+                            defer state.deinit();
+                            if (input_tensor.data.len >= dim * 2) {
+                                for (0..dim) |d| {
+                                    state.data.data[d * 2] = input_tensor.data[d];
+                                    state.data.data[d * 2 + 1] = input_tensor.data[dim + d];
                                 }
+                                const is_anchor = (self.request_count.load(.monotonic) % 10 == 0);
+                                ssi_idx.addLatent(base_model, state, tokens.items, self.request_count.load(.monotonic), is_anchor) catch {};
                             }
                         }
                     }
+                }
 
-                    if (self.nsir_graph) |*graph| {
-                        const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                        _ = graph.encodeInformation(tensor_bytes) catch {};
-                    }
+                if (self.state.?.nsir_graph) |*graph| {
+                    const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
+                    _ = graph.encodeInformation(tensor_bytes) catch {};
+                }
 
-                    if (self.vpu) |*v| {
-                        if (self.nsir_graph) |*graph| {
-                            var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
-                            if (graph_embeddings_opt) |*embs| {
-                                defer embs.deinit();
-                                if (embs.items.len > 0) {
-                                    const req_count = self.request_count.load(.monotonic);
-                                    const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
-                                    const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
-                                    v.quantumVectorOps(embs.items, theta, phi);
-                                    if (embs.items.len >= 2) {
-                                        var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
-                                        if (sim_matrix_opt) |*sm| {
-                                            defer {
-                                                for (sm.items) |*row| row.deinit();
-                                                sm.deinit();
-                                            }
+                if (self.state.?.vpu) |*v| {
+                    if (self.state.?.nsir_graph) |*graph| {
+                        var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
+                        if (graph_embeddings_opt) |*embs| {
+                            defer embs.deinit();
+                            if (embs.items.len > 0) {
+                                const req_count = self.request_count.load(.monotonic);
+                                const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
+                                const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
+                                v.quantumVectorOps(embs.items, theta, phi);
+                                if (embs.items.len >= 2) {
+                                    var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
+                                    if (sim_matrix_opt) |*sm| {
+                                        defer {
+                                            for (sm.items) |*row| row.deinit();
+                                            sm.deinit();
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    if (self.fnds_manager) |*fm| {
-                        const tree_id_opt = fm.createTree(4, 3) catch null;
-                        if (tree_id_opt) |tid| {
-                            const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                            var node_id_buf: [64]u8 = undefined;
-                            const req_count = self.request_count.load(.monotonic);
-                            const node_id = std.fmt.bufPrint(&node_id_buf, "batch_{d}_{d}", .{ req_count, ti }) catch "batch_node";
-                            _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
-                            fm.createIndex("batch_inference_patterns") catch {};
-                            const pattern_len = @min(req_bytes.len, 32);
-                            if (pattern_len > 0) {
-                                var loc = PatternLocation.init(
-                                    self.allocator,
-                                    tid,
-                                    0,
-                                    node_id,
-                                    0,
-                                    pattern_len,
-                                    1.0,
-                                ) catch null;
-                                if (loc) |*loc_val| {
-                                    var loc_added = false;
-                                    defer if (!loc_added) loc_val.deinit();
-                                    fm.addPatternToIndex("batch_inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
-                                    loc_added = true;
-                                }
+                if (self.state.?.fnds_manager) |*fm| {
+                    const tree_id_opt = fm.createTree(4, 3) catch null;
+                    if (tree_id_opt) |tid| {
+                        const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
+                        var node_id_buf: [64]u8 = undefined;
+                        const req_count = self.request_count.load(.monotonic);
+                        const node_id = std.fmt.bufPrint(&node_id_buf, "batch_{d}_{d}", .{ req_count, ti }) catch "batch_node";
+                        _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
+                        fm.createIndex("batch_inference_patterns") catch {};
+                        const pattern_len = @min(req_bytes.len, 32);
+                        if (pattern_len > 0) {
+                            var loc = PatternLocation.init(
+                                self.allocator,
+                                tid,
+                                0,
+                                node_id,
+                                0,
+                                pattern_len,
+                                1.0,
+                            ) catch null;
+                            if (loc) |*loc_val| {
+                                var loc_added = false;
+                                defer if (!loc_added) loc_val.deinit();
+                                fm.addPatternToIndex("batch_inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
+                                loc_added = true;
                             }
                         }
                     }
+                }
 
-                    if (self.crev_pipeline) |*cp| {
-                        _ = cp.processTextStream(batch_req.texts[ti]) catch {};
-                    }
-
-                    if (self.quantum_adapter) |*qa| {
-                        var subgraphs_opt = qa.identifyQuantumSubgraphs() catch null;
-                        if (subgraphs_opt) |*sgs| {
-                            defer {
-                                for (sgs.items) |*sg| sg.deinit();
-                                sgs.deinit();
-                            }
-                            for (sgs.items) |*sg| {
-                                var task_result = qa.executeQuantumTask(sg) catch continue;
-                                defer task_result.deinit();
-                                if (task_result.success) {
-                                    qa.applyResultsToGraph(sg, &task_result) catch {};
-                                }
-                            }
-                        }
-                    }
+                if (self.state.?.crev_pipeline) |*cp| {
+                    _ = cp.processTextStream(batch_req.texts[ti]) catch {};
                 }
             }
 
-            var generated = std.ArrayList(u32).init(allocator);
-            defer generated.deinit();
-            try generated.appendSlice(tokens.items);
-
-            var gen_step: usize = 0;
-            while (gen_step < max_gen_tokens) : (gen_step += 1) {
-                var next_token: u32 = 0;
-
-                if (self.model.?.rsf != null and self.embedding != null) {
-                    const dim = (self.model.?.rsf.?.ctrl orelse break).dim;
-                    const flow_width = dim * 2;
-
-                    const context_start = if (generated.items.len > 0) generated.items.len - 1 else 0;
-                    const context_tokens = generated.items[context_start..];
-
-                    var step_emb = self.embedding.?.forward(allocator, context_tokens, context_tokens.len) catch null;
-                    defer if (step_emb) |*t| t.deinit();
-
-                    if (step_emb) |et| {
-                        var step_tensor = Tensor.init(allocator, &.{ 1, flow_width }) catch break;
-                        defer step_tensor.deinit();
-
-                        const row_start = if (et.data.len >= flow_width) et.data.len - flow_width else 0;
-                        const source_row = et.data[row_start..];
-                        const copy_len = @min(source_row.len, flow_width);
-                        @memcpy(step_tensor.data[0..copy_len], source_row[0..copy_len]);
-                        if (copy_len < flow_width) @memset(step_tensor.data[copy_len..], 0.0);
-
-                        const forward_ok = if (self.model.?.rsf.?.forward(&step_tensor)) |_| true else |_| false;
-
-                        if (forward_ok) {
-                            if (self.nsir_graph) |*graph| {
-                                const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
-                                _ = graph.encodeInformation(tensor_bytes) catch {};
-                            }
-
-                            const inversion_consistent = self.symplecticInversionDriftPasses(
-                                allocator,
-                                source_row,
-                                copy_len,
-                                flow_width,
-                                step_tensor.data,
-                            );
-                            if (inversion_consistent) {
-                                next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
-                            }
-                        }
-                    }
-                }
-
-                if (self.ssi) |*ssi_idx| {
-                    if (self.ranker) |*rnk| {
-                        if (self.model.?.rsf) |base_model| {
-                            var query_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                            if (query_state) |*state| {
-                                defer state.deinit();
-                                const top_candidates = rnk.topKHeap(ssi_idx, generated.items, state, base_model, 5, allocator) catch null;
-                                if (top_candidates) |cands| {
-                                    defer {
-                                        for (cands) |*c| {
-                                            c.deinit(allocator);
-                                        }
-                                        allocator.free(cands);
-                                    }
-                                    if (cands.len > 0 and cands[0].tokens.len > 0) {
-                                        next_token = cands[0].tokens[0];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (next_token == 0) {
-                    if (self.ssi) |*ssi_idx| {
-                        if (generated.items.len > 0) {
-                            const start_idx = if (generated.items.len > 4) generated.items.len - 4 else 0;
-                            const recent = generated.items[start_idx..];
-                            const candidates = ssi_idx.retrieveTopK(recent, 5, allocator) catch null;
-                            if (candidates) |cands| {
-                                defer {
-                                    for (cands) |*c| {
-                                        c.deinit(allocator);
-                                    }
-                                    allocator.free(cands);
-                                }
-                                if (cands.len > 0) {
-                                    var best_score: f64 = -std.math.inf(f64);
-                                    var best_token: u32 = 0;
-                                    for (cands) |cand| {
-                                        if (cand.tokens.len > 0 and cand.score > best_score) {
-                                            best_score = cand.score;
-                                            best_token = cand.tokens[0];
-                                        }
-                                    }
-                                    if (best_token != 0) {
-                                        next_token = best_token;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (next_token == 0) break;
-                try generated.append(next_token);
-            }
-
-            self.inference_mutex.unlock();
-
+            const generated_tokens = self.generateTokens(allocator, tokens.items[tokens.items.len - 1], max_gen_tokens) catch {
+                try writer.writeAll("{\"error\":\"Generation failed\"}");
+                continue;
+            };
+            defer allocator.free(generated_tokens);
+            const generated_text = try self.decodeGeneratedText(allocator, generated_tokens);
+            defer if (generated_text) |value| allocator.free(value);
+            try tokens.appendSlice(generated_tokens);
             _ = self.request_count.fetchAdd(1, .monotonic);
 
-            var generated_text: ?[]const u8 = null;
-            if (generated.items.len > tokens.items.len) {
-                const new_tokens = generated.items[tokens.items.len..];
-                var text_buf = std.ArrayList(u8).init(allocator);
-                self.model.?.mgt.?.decode(new_tokens, &text_buf) catch {};
-                generated_text = try text_buf.toOwnedSlice();
-            }
-            defer if (generated_text) |gt| allocator.free(gt);
-
-            const batch_end_time = std.time.milliTimestamp();
-            const processing_time = @as(f64, @floatFromInt(batch_end_time - batch_start_time));
-
-            try writer.writeAll("{\"tokens\":[");
-            var gi: usize = 0;
-            while (gi < generated.items.len) : (gi += 1) {
-                if (gi > 0) try writer.writeAll(",");
-                try writer.print("{d}", .{generated.items[gi]});
-            }
-            try writer.writeAll("]");
-            if (generated_text) |gt| {
-                try writer.writeAll(",\"text\":\"");
-                var ci: usize = 0;
-                while (ci < gt.len) : (ci += 1) {
-                    const c = gt[ci];
-                    switch (c) {
-                        '"' => try writer.writeAll("\\\""),
-                        '\\' => try writer.writeAll("\\\\"),
-                        '\n' => try writer.writeAll("\\n"),
-                        '\r' => try writer.writeAll("\\r"),
-                        '\t' => try writer.writeAll("\\t"),
-                        else => {
-                            if (c >= 0x20 and c < 0x7f) {
-                                try writer.writeByte(c);
-                            }
-                        },
-                    }
-                }
-                try writer.writeAll("\"");
-            }
-            try writer.print(",\"processing_time_ms\":{d:.2}", .{processing_time});
-            try writer.writeByte('}');
+            const response = InferenceResponse{
+                .tokens = tokens.items,
+                .text = generated_text,
+                .embeddings = embeddings,
+                .processing_time_ms = @floatFromInt(std.time.milliTimestamp() - batch_start_time),
+            };
+            try std.json.stringify(response, .{ .emit_null_optional_fields = false }, writer);
         }
 
         try writer.writeAll("]}");
@@ -2059,24 +1356,56 @@ pub const InferenceServer = struct {
         const json = try list.toOwnedSlice();
         defer allocator.free(json);
 
-        var response_buf = std.ArrayList(u8).init(allocator);
-        defer response_buf.deinit();
-        var rwriter = response_buf.writer();
+        try sendJson(http, json, .ok, true);
+    }
 
-        try rwriter.writeAll("HTTP/1.1 200 OK\r\n");
-        try rwriter.writeAll("Content-Type: application/json\r\n");
-        try rwriter.writeAll("Cache-Control: no-cache\r\n");
-        try rwriter.writeAll("Access-Control-Allow-Origin: *\r\n");
-        if (keep_alive) {
-            try rwriter.writeAll("Connection: keep-alive\r\n");
-        } else {
-            try rwriter.writeAll("Connection: close\r\n");
+    fn generateTokens(self: *InferenceServer, allocator: Allocator, prompt_token: u32, max_count: usize) ![]u32 {
+        const state = self.state.?;
+        const embedding = &state.embedding.?;
+        var tensor = try Tensor.init(allocator, &.{ 1, embedding.dim });
+        defer tensor.deinit();
+
+        var generated = std.ArrayList(u32).init(allocator);
+        errdefer generated.deinit();
+        var last_token = prompt_token;
+        for (0..max_count) |_| {
+            if (last_token >= embedding.vocab_size) return error.InvalidInferenceToken;
+            const source = embedding.weight.data[@as(usize, last_token) * embedding.dim ..][0..embedding.dim];
+            @memcpy(tensor.data, source);
+            try state.model.?.rsf.?.forward(&tensor);
+            if (!self.symplecticInversionDriftPasses(allocator, source, source.len, source.len, tensor.data)) {
+                return error.InferenceInversionDrift;
+            }
+
+            last_token = try self.selectTokenFromFlowState(tensor.data);
+            if (last_token == 0) return error.NoValidTokenCandidate;
+            try generated.append(last_token);
         }
-        try rwriter.print("Content-Length: {d}\r\n", .{json.len});
-        try rwriter.writeAll("\r\n");
-        try rwriter.writeAll(json);
+        return generated.toOwnedSlice();
+    }
 
-        _ = stream.writeAll(response_buf.items) catch {};
+    fn decodeGeneratedText(self: *InferenceServer, allocator: Allocator, tokens: []const u32) !?[]const u8 {
+        if (tokens.len == 0) return null;
+        var decoded = std.ArrayList(u8).init(allocator);
+        defer decoded.deinit();
+        try self.state.?.model.?.mgt.?.decode(tokens, &decoded);
+        if (std.unicode.utf8ValidateSlice(decoded.items)) return try decoded.toOwnedSlice();
+
+        var text = std.ArrayList(u8).init(allocator);
+        errdefer text.deinit();
+        var offset: usize = 0;
+        while (offset < decoded.items.len) {
+            const remaining = decoded.items[offset..];
+            const width = std.unicode.utf8ByteSequenceLength(remaining[0]) catch 0;
+            if (width > 0 and width <= remaining.len and std.unicode.utf8ValidateSlice(remaining[0..width])) {
+                try text.appendSlice(remaining[0..width]);
+                offset += width;
+            } else {
+                try text.appendSlice("\u{FFFD}");
+                offset += 1;
+            }
+        }
+        return try text.toOwnedSlice();
     }
 
     fn symplecticInversionDriftPasses(
@@ -2088,7 +1417,7 @@ pub const InferenceServer = struct {
         output: []const f32,
     ) bool {
         if (flow_width == 0 or output.len < flow_width) return false;
-        const model = if (self.model) |*m| m else return false;
+        const model = if (self.state.?.model) |*m| m else return false;
         const rsf = if (model.rsf) |*r| r else return false;
         var check = Tensor.init(allocator, &.{ 1, flow_width }) catch return false;
         defer check.deinit();
@@ -2113,8 +1442,8 @@ pub const InferenceServer = struct {
     }
 
     fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32) !u32 {
-        if (self.embedding == null) return 0;
-        const source = &self.embedding.?;
+        if (self.state.?.embedding == null) return 0;
+        const source = &self.state.?.embedding.?;
         const width = source.dim;
         if (width == 0 or flow_state.len < width) return 0;
         if (source.vocab_size <= RESERVED_TOKEN_COUNT) return 0;
@@ -2136,8 +1465,9 @@ pub const InferenceServer = struct {
         while (token_index < source.vocab_size) : (token_index += 1) {
             const row_start = token_index * width;
             const row_end = row_start + width;
-            if (row_end > source.weight.data.len) break;
-            const candidate_row = source.weight.data[row_start..row_end];
+            const weights = self.state.?.frozen_target orelse source.weight.data;
+            if (row_end > weights.len) return error.InvalidModelEmbedding;
+            const candidate_row = weights[row_start..row_end];
 
             var dot: f64 = 0.0;
             var candidate_norm_sq: f64 = 0.0;
@@ -2183,55 +1513,24 @@ pub const InferenceServer = struct {
         return best_token;
     }
 
-    fn sendError(self: *InferenceServer, stream: net.Stream, message: []const u8, status_code: u16) !void {
-        var json_list = std.ArrayList(u8).init(self.allocator);
-        defer json_list.deinit();
-        var jwriter = json_list.writer();
-
-        try jwriter.writeAll("{\"error\":\"");
-        var mi: usize = 0;
-        while (mi < message.len) : (mi += 1) {
-            const c = message[mi];
-            switch (c) {
-                '"' => try jwriter.writeAll("\\\""),
-                '\\' => try jwriter.writeAll("\\\\"),
-                else => try jwriter.writeByte(c),
-            }
-        }
-        try jwriter.writeAll("\"}");
-
-        const json = json_list.items;
-
-        const status_text = switch (status_code) {
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            404 => "Not Found",
-            413 => "Payload Too Large",
-            429 => "Too Many Requests",
-            500 => "Internal Server Error",
-            503 => "Service Unavailable",
-            else => "Error",
-        };
-
-        var resp_list = std.ArrayList(u8).init(self.allocator);
-        defer resp_list.deinit();
-        var rwriter = resp_list.writer();
-
-        try rwriter.writeAll("HTTP/1.1 ");
-        try rwriter.print("{d} {s}\r\n", .{ status_code, status_text });
-        try rwriter.writeAll("Content-Type: application/json\r\n");
-        try rwriter.writeAll("Cache-Control: no-cache\r\n");
-        try rwriter.writeAll("Access-Control-Allow-Origin: *\r\n");
-        try rwriter.writeAll("Connection: close\r\n");
-        try rwriter.print("Content-Length: {d}\r\n", .{json.len});
-        try rwriter.writeAll("\r\n");
-        try rwriter.writeAll(json);
-
-        _ = stream.writeAll(resp_list.items) catch {};
+    fn sendJson(http: *std.http.Server.Request, json: []const u8, status: std.http.Status, keep_alive: bool) !void {
+        try http.respond(json, .{
+            .status = status,
+            .keep_alive = keep_alive,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/json" },
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+            },
+        });
     }
 
-    fn sendNotFound(self: *InferenceServer, stream: net.Stream) !void {
-        try self.sendError(stream, "Endpoint not found", 404);
+    fn sendError(http: *std.http.Server.Request, allocator: Allocator, message: []const u8, status: std.http.Status) !void {
+        const json = try std.json.stringifyAlloc(allocator, .{ .@"error" = message }, .{});
+        defer allocator.free(json);
+        http.head.expect = null;
+        try sendJson(http, json, status, false);
+        http.server.state = .closing;
     }
 };
 
@@ -2268,18 +1567,16 @@ pub const BatchInferenceRequest = struct {
 
         var max_tokens: ?usize = null;
         if (root.object.get("max_tokens")) |mt| {
-            if (mt == .integer) {
-                if (mt.integer < 0) return error.InvalidMaxTokens;
-                if (mt.integer > 1000000) return error.MaxTokensTooLarge;
-                max_tokens = @intCast(mt.integer);
+            if (mt != .null) {
+                if (mt != .integer or mt.integer < 0) return error.InvalidMaxTokens;
+                max_tokens = std.math.cast(usize, mt.integer) orelse return error.InvalidMaxTokens;
             }
         }
 
         var return_embeddings = false;
         if (root.object.get("return_embeddings")) |re| {
-            if (re == .bool) {
-                return_embeddings = re.bool;
-            }
+            if (re != .bool) return error.InvalidReturnEmbeddings;
+            return_embeddings = re.bool;
         }
 
         return BatchInferenceRequest{

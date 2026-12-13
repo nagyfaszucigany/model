@@ -801,10 +801,41 @@ pub const BackendStatus = enum {
 };
 
 pub const QuantumGateOp = enum {
-    ID, X, Y, Z, H, S, SDG, T, TDG, SX, SXDG, RX, RY, RZ, U1, U2, U3, P,
-    CX, CY, CZ, CH, CRX, CRY, CRZ, CP, ECR, SWAP, ISWAP,
-    CCX, CSWAP, MCX,
-    RESET, MEASURE, BARRIER,
+    ID,
+    X,
+    Y,
+    Z,
+    H,
+    S,
+    SDG,
+    T,
+    TDG,
+    SX,
+    SXDG,
+    RX,
+    RY,
+    RZ,
+    U1,
+    U2,
+    U3,
+    P,
+    CX,
+    CY,
+    CZ,
+    CH,
+    CRX,
+    CRY,
+    CRZ,
+    CP,
+    ECR,
+    SWAP,
+    ISWAP,
+    CCX,
+    CSWAP,
+    MCX,
+    RESET,
+    MEASURE,
+    BARRIER,
 };
 
 pub const QuantumInstruction = struct {
@@ -868,15 +899,41 @@ pub const QuantumInstruction = struct {
 
     pub fn getGateName(self: *const Self) []const u8 {
         return switch (self.gate) {
-            .ID => "id", .X => "x", .Y => "y", .Z => "z", .H => "h",
-            .S => "s", .SDG => "sdg", .T => "t", .TDG => "tdg",
-            .SX => "sx", .SXDG => "sxdg", .RX => "rx", .RY => "ry", .RZ => "rz",
-            .U1 => "u1", .U2 => "u2", .U3 => "u3", .P => "p",
-            .CX => "cx", .CY => "cy", .CZ => "cz", .CH => "ch",
-            .CRX => "crx", .CRY => "cry", .CRZ => "crz", .CP => "cp",
-            .ECR => "ecr", .SWAP => "swap", .ISWAP => "iswap",
-            .CCX => "ccx", .CSWAP => "cswap", .MCX => "mcx",
-            .RESET => "reset", .MEASURE => "measure", .BARRIER => "barrier",
+            .ID => "id",
+            .X => "x",
+            .Y => "y",
+            .Z => "z",
+            .H => "h",
+            .S => "s",
+            .SDG => "sdg",
+            .T => "t",
+            .TDG => "tdg",
+            .SX => "sx",
+            .SXDG => "sxdg",
+            .RX => "rx",
+            .RY => "ry",
+            .RZ => "rz",
+            .U1 => "u1",
+            .U2 => "u2",
+            .U3 => "u3",
+            .P => "p",
+            .CX => "cx",
+            .CY => "cy",
+            .CZ => "cz",
+            .CH => "ch",
+            .CRX => "crx",
+            .CRY => "cry",
+            .CRZ => "crz",
+            .CP => "cp",
+            .ECR => "ecr",
+            .SWAP => "swap",
+            .ISWAP => "iswap",
+            .CCX => "ccx",
+            .CSWAP => "cswap",
+            .MCX => "mcx",
+            .RESET => "reset",
+            .MEASURE => "measure",
+            .BARRIER => "barrier",
         };
     }
 
@@ -1022,12 +1079,12 @@ pub const QuantumCircuit = struct {
     }
 
     pub fn @"u2"(self: *Self, qubit: u32, phi: f64, lam: f64) !void {
-        const inst = try QuantumInstruction.init(self.allocator, .U2, &[_]u32{qubit}, &[_]f64{phi, lam});
+        const inst = try QuantumInstruction.init(self.allocator, .U2, &[_]u32{qubit}, &[_]f64{ phi, lam });
         try self.addInstruction(inst);
     }
 
     pub fn @"u3"(self: *Self, qubit: u32, theta: f64, phi: f64, lam: f64) !void {
-        const inst = try QuantumInstruction.init(self.allocator, .U3, &[_]u32{qubit}, &[_]f64{theta, phi, lam});
+        const inst = try QuantumInstruction.init(self.allocator, .U3, &[_]u32{qubit}, &[_]f64{ theta, phi, lam });
         try self.addInstruction(inst);
     }
 
@@ -1835,7 +1892,7 @@ pub const IBMQuantumClient = struct {
         var cmask: usize = 0;
         for (controls) |c| cmask |= (@as(usize, 1) << @intCast(c));
         const tbit: usize = @as(usize, 1) << @intCast(target);
-        
+
         var i: usize = 0;
         while (i < n) : (i += 1) {
             if ((i & cmask) == cmask and (i & tbit) == 0) {
@@ -1853,71 +1910,43 @@ pub const IBMQuantumClient = struct {
         const gate = inst.gate;
         if (inst.qubits.len == 0) return;
         const q0 = inst.qubits[0];
-        
+
         switch (gate) {
-            .H => apply1QubitGate(state, q0, 
-                Complex.init(std.math.sqrt1_2, 0), Complex.init(std.math.sqrt1_2, 0),
-                Complex.init(std.math.sqrt1_2, 0), Complex.init(-std.math.sqrt1_2, 0)),
-            .X => apply1QubitGate(state, q0, 
-                Complex.init(0, 0), Complex.init(1, 0),
-                Complex.init(1, 0), Complex.init(0, 0)),
-            .Y => apply1QubitGate(state, q0, 
-                Complex.init(0, 0), Complex.init(0, -1),
-                Complex.init(0, 1), Complex.init(0, 0)),
-            .Z => apply1QubitGate(state, q0, 
-                Complex.init(1, 0), Complex.init(0, 0),
-                Complex.init(0, 0), Complex.init(-1, 0)),
-            .S => apply1QubitGate(state, q0, 
-                Complex.init(1, 0), Complex.init(0, 0),
-                Complex.init(0, 0), Complex.init(0, 1)),
-            .SDG => apply1QubitGate(state, q0, 
-                Complex.init(1, 0), Complex.init(0, 0),
-                Complex.init(0, 0), Complex.init(0, -1)),
-            .T => apply1QubitGate(state, q0, 
-                Complex.init(1, 0), Complex.init(0, 0),
-                Complex.init(0, 0), Complex.init(std.math.sqrt1_2, std.math.sqrt1_2)),
-            .TDG => apply1QubitGate(state, q0, 
-                Complex.init(1, 0), Complex.init(0, 0),
-                Complex.init(0, 0), Complex.init(std.math.sqrt1_2, -std.math.sqrt1_2)),
+            .H => apply1QubitGate(state, q0, Complex.init(std.math.sqrt1_2, 0), Complex.init(std.math.sqrt1_2, 0), Complex.init(std.math.sqrt1_2, 0), Complex.init(-std.math.sqrt1_2, 0)),
+            .X => apply1QubitGate(state, q0, Complex.init(0, 0), Complex.init(1, 0), Complex.init(1, 0), Complex.init(0, 0)),
+            .Y => apply1QubitGate(state, q0, Complex.init(0, 0), Complex.init(0, -1), Complex.init(0, 1), Complex.init(0, 0)),
+            .Z => apply1QubitGate(state, q0, Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(-1, 0)),
+            .S => apply1QubitGate(state, q0, Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(0, 1)),
+            .SDG => apply1QubitGate(state, q0, Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(0, -1)),
+            .T => apply1QubitGate(state, q0, Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(std.math.sqrt1_2, std.math.sqrt1_2)),
+            .TDG => apply1QubitGate(state, q0, Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(std.math.sqrt1_2, -std.math.sqrt1_2)),
             .RX => {
                 if (inst.parameters.len == 0) return;
                 const t = inst.parameters[0] / 2.0;
-                apply1QubitGate(state, q0, 
-                    Complex.init(@cos(t), 0), Complex.init(0, -@sin(t)),
-                    Complex.init(0, -@sin(t)), Complex.init(@cos(t), 0));
+                apply1QubitGate(state, q0, Complex.init(@cos(t), 0), Complex.init(0, -@sin(t)), Complex.init(0, -@sin(t)), Complex.init(@cos(t), 0));
             },
             .RY => {
                 if (inst.parameters.len == 0) return;
                 const t = inst.parameters[0] / 2.0;
-                apply1QubitGate(state, q0, 
-                    Complex.init(@cos(t), 0), Complex.init(-@sin(t), 0),
-                    Complex.init(@sin(t), 0), Complex.init(@cos(t), 0));
+                apply1QubitGate(state, q0, Complex.init(@cos(t), 0), Complex.init(-@sin(t), 0), Complex.init(@sin(t), 0), Complex.init(@cos(t), 0));
             },
             .RZ => {
                 if (inst.parameters.len == 0) return;
                 const t = inst.parameters[0] / 2.0;
-                apply1QubitGate(state, q0, 
-                    Complex.init(@cos(t), -@sin(t)), Complex.init(0, 0),
-                    Complex.init(0, 0), Complex.init(@cos(t), @sin(t)));
+                apply1QubitGate(state, q0, Complex.init(@cos(t), -@sin(t)), Complex.init(0, 0), Complex.init(0, 0), Complex.init(@cos(t), @sin(t)));
             },
             .CX => {
                 if (inst.qubits.len < 2) return;
-                applyControlled1QubitGate(state, q0, inst.qubits[1], 
-                    Complex.init(0, 0), Complex.init(1, 0),
-                    Complex.init(1, 0), Complex.init(0, 0));
+                applyControlled1QubitGate(state, q0, inst.qubits[1], Complex.init(0, 0), Complex.init(1, 0), Complex.init(1, 0), Complex.init(0, 0));
             },
             .CZ => {
                 if (inst.qubits.len < 2) return;
-                applyControlled1QubitGate(state, q0, inst.qubits[1], 
-                    Complex.init(1, 0), Complex.init(0, 0),
-                    Complex.init(0, 0), Complex.init(-1, 0));
+                applyControlled1QubitGate(state, q0, inst.qubits[1], Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(-1, 0));
             },
             .CP => {
                 if (inst.qubits.len < 2 or inst.parameters.len == 0) return;
                 const t = inst.parameters[0];
-                applyControlled1QubitGate(state, q0, inst.qubits[1], 
-                    Complex.init(1, 0), Complex.init(0, 0),
-                    Complex.init(0, 0), Complex.init(@cos(t), @sin(t)));
+                applyControlled1QubitGate(state, q0, inst.qubits[1], Complex.init(1, 0), Complex.init(0, 0), Complex.init(0, 0), Complex.init(@cos(t), @sin(t)));
             },
             .SWAP => {
                 if (inst.qubits.len < 2) return;
@@ -1942,9 +1971,9 @@ pub const IBMQuantumClient = struct {
             },
             .MCX => {
                 if (inst.qubits.len < 2) return;
-                applyMCX(state, inst.qubits[0..inst.qubits.len-1], inst.qubits[inst.qubits.len-1]);
+                applyMCX(state, inst.qubits[0 .. inst.qubits.len - 1], inst.qubits[inst.qubits.len - 1]);
             },
-            else => {}
+            else => {},
         }
     }
 
@@ -2573,7 +2602,7 @@ pub const QuantumClassicalHybridOptimizer = struct {
         var current_param: usize = 0;
         var target_inst: ?*QuantumInstruction = null;
         var target_p_idx: usize = 0;
-        
+
         for (circuit.instructions.items) |inst| {
             if (current_param + inst.parameters.len > param_idx) {
                 target_inst = inst;
@@ -2582,19 +2611,19 @@ pub const QuantumClassicalHybridOptimizer = struct {
             }
             current_param += inst.parameters.len;
         }
-        
+
         if (target_inst == null) return error.ParameterNotFound;
-        
+
         const original_val = target_inst.?.parameters[target_p_idx];
-        
+
         target_inst.?.parameters[target_p_idx] = original_val + std.math.pi / 2.0;
         const exp_plus = try self.computeExpectationValue(circuit, observable, options);
-        
+
         target_inst.?.parameters[target_p_idx] = original_val - std.math.pi / 2.0;
         const exp_minus = try self.computeExpectationValue(circuit, observable, options);
-        
+
         target_inst.?.parameters[target_p_idx] = original_val;
-        
+
         return (exp_plus - exp_minus) / 2.0;
     }
 };

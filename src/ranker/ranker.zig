@@ -138,14 +138,6 @@ pub const Ranker = struct {
         return head;
     }
 
-    fn resetHead(self: *Ranker) !void {
-        self.head_sfd.deinit();
-        self.head.deinit();
-        self.head = try createHead(self.allocator, self.seed);
-        errdefer self.head.deinit();
-        self.head_sfd = try SFD.init(self.allocator, &self.head);
-    }
-
     pub fn init(allocator: Allocator, num_ngrams: usize, num_hash_funcs: usize, seed: u64, model: *const RSF) !Ranker {
         if (num_ngrams == 0) return error.InvalidParameter;
         if (num_ngrams > RankerConfig.MAX_NGRAM_ORDER) return error.InvalidParameter;
@@ -164,7 +156,7 @@ pub const Ranker = struct {
             weights[i] = decay;
         }
 
-        const hash_params = try allocator.alloc(u64, num_hash_funcs * 2);
+        const hash_params = try allocator.alloc(u64, try std.math.mul(usize, num_hash_funcs, 2));
         errdefer allocator.free(hash_params);
 
         i = 0;
@@ -1124,7 +1116,7 @@ pub const Ranker = struct {
                             var removed = heap.remove();
                             removed.deinit(allocator);
                             var seg = try types.RankedSegment.init(allocator, window, score, position, false);
-                        applyEvaluation(&seg, evaluated);
+                            applyEvaluation(&seg, evaluated);
                             heap.add(seg) catch |err| {
                                 seg.deinit(allocator);
                                 return err;
@@ -1162,7 +1154,7 @@ pub const Ranker = struct {
                         var removed = heap.remove();
                         removed.deinit(allocator);
                         var seg = try types.RankedSegment.init(allocator, tail, score, position, false);
-                    applyEvaluation(&seg, evaluated);
+                        applyEvaluation(&seg, evaluated);
                         heap.add(seg) catch |err| {
                             seg.deinit(allocator);
                             return err;
@@ -1417,9 +1409,16 @@ pub const Ranker = struct {
     }
 
     pub fn exportModel(self: *const Ranker, path: []const u8) !void {
-        const file = try core_io.createFilePath(path, .{});
-        defer file.close();
-        const writer = file.writer();
+        var file = try std.fs.cwd().atomicFile(path, .{});
+        defer file.deinit();
+        var buffered = std.io.bufferedWriter(file.file.writer());
+        try self.writeTo(buffered.writer());
+        try buffered.flush();
+        try file.file.sync();
+        try file.finish();
+    }
+
+    pub fn writeTo(self: *const Ranker, writer: anytype) !void {
         try writer.writeInt(u8, RankerConfig.EXPORT_VERSION, .little);
         try writer.writeInt(u64, @intCast(self.ngram_weights.len), .little);
         try writer.writeInt(u64, @intCast(self.num_ngrams), .little);
@@ -1437,10 +1436,10 @@ pub const Ranker = struct {
         try writer.writeInt(u64, self.model_id, .little);
         try writer.writeInt(u64, @intCast(self.model_dim), .little);
         try writer.writeByte(if (self.model_global_diffusion) 1 else 0);
-        const head_gd = self.head.globalDiffusionEnabled() catch false;
+        const head_gd = try self.head.globalDiffusionEnabled();
         try writer.writeByte(if (head_gd) 1 else 0);
-        const head_dim = self.head.dim() catch RankerConfig.HEAD_DIM;
-        const head_layers = self.head.layerCount() catch RankerConfig.HEAD_LAYERS;
+        const head_dim = try self.head.dim();
+        const head_layers = try self.head.layerCount();
         try writer.writeInt(u64, @intCast(head_dim), .little);
         try writer.writeInt(u64, @intCast(head_layers), .little);
         const plen = head_pair_len;
@@ -1474,116 +1473,75 @@ pub const Ranker = struct {
     pub fn importModel(self: *Ranker, path: []const u8) !void {
         const file = try core_io.openFilePath(path, .{});
         defer file.close();
-        const reader = file.reader();
-        const version = try reader.readInt(u8, .little);
-        if (version != RankerConfig.EXPORT_VERSION and version != RankerConfig.EXPORT_VERSION_LEGACY) return error.InvalidVersion;
-
-        const num_w = try reader.readInt(u64, .little);
-        const num_ng = try reader.readInt(u64, .little);
-
-        if (num_w == 0 or num_ng == 0) return error.InvalidParameter;
-        if (num_w != num_ng) return error.InvalidParameter;
-        if (num_w > std.math.maxInt(usize)) return error.InvalidParameter;
-        if (num_w > RankerConfig.MAX_NGRAM_ORDER) return error.InvalidParameter;
-
-        const num_w_usize: usize = @intCast(num_w);
-        const num_ng_usize: usize = @intCast(num_ng);
-
-        const new_weights = try self.allocator.alloc(f32, num_w_usize);
-        errdefer self.allocator.free(new_weights);
-
-        var i: usize = 0;
-        while (i < num_w_usize) : (i += 1) {
-            const bits = try reader.readInt(u32, .little);
-            var weight: f32 = @bitCast(bits);
-            if (math.isNan(weight) or math.isInf(weight)) weight = 0.0;
-            new_weights[i] = weight;
-        }
-
-        const num_h = try reader.readInt(u64, .little);
-        if (num_h == 0) return error.InvalidParameter;
-        if (num_h > std.math.maxInt(usize) / 2) return error.InvalidParameter;
-
-        const num_h_usize: usize = @intCast(num_h);
-
-        const new_params = try self.allocator.alloc(u64, num_h_usize * 2);
-        errdefer self.allocator.free(new_params);
-
-        i = 0;
-        while (i < new_params.len) : (i += 1) {
-            new_params[i] = try reader.readInt(u64, .little);
-        }
-        const new_seed = try reader.readInt(u64, .little);
-
-        self.allocator.free(self.ngram_weights);
-        self.allocator.free(self.lsh_hash_params);
-        self.ngram_weights = new_weights;
-        self.lsh_hash_params = new_params;
-        self.num_ngrams = num_ng_usize;
-        self.num_hash_functions = num_h_usize;
-        self.seed = new_seed;
-
-        if (version == RankerConfig.EXPORT_VERSION_LEGACY) {
-            try self.resetHead();
-            return;
-        }
-
-        self.model_id = try reader.readInt(u64, .little);
-        const model_dim_u64 = try reader.readInt(u64, .little);
-        if (model_dim_u64 == 0 or model_dim_u64 > std.math.maxInt(usize)) return error.InvalidParameter;
-        self.model_dim = @intCast(model_dim_u64);
-        const model_gd = try reader.readByte();
-        self.model_global_diffusion = model_gd != 0;
-        const head_gd = try reader.readByte();
-        _ = head_gd;
-        const head_dim_u64 = try reader.readInt(u64, .little);
-        const head_layers_u64 = try reader.readInt(u64, .little);
-        if (head_dim_u64 != RankerConfig.HEAD_DIM) return error.InvalidParameter;
-        if (head_layers_u64 != RankerConfig.HEAD_LAYERS) return error.InvalidParameter;
-
-        const s_len = try reader.readInt(u64, .little);
-        const plen = head_pair_len;
-        if (s_len != plen) return error.InvalidParameter;
-        const s_buf = try self.allocator.alloc(f32, plen);
-        defer self.allocator.free(s_buf);
-        i = 0;
-        while (i < plen) : (i += 1) {
-            const bits = try reader.readInt(u32, .little);
-            var v: f32 = @bitCast(bits);
-            if (math.isNan(v) or math.isInf(v)) v = 0.0;
-            s_buf[i] = v;
-        }
-        const t_len = try reader.readInt(u64, .little);
-        if (t_len != plen) return error.InvalidParameter;
-        const t_buf = try self.allocator.alloc(f32, plen);
-        defer self.allocator.free(t_buf);
-        i = 0;
-        while (i < plen) : (i += 1) {
-            const bits = try reader.readInt(u32, .little);
-            var v: f32 = @bitCast(bits);
-            if (math.isNan(v) or math.isInf(v)) v = 0.0;
-            t_buf[i] = v;
-        }
-        try self.head.writeLayerWeights(0, s_buf, t_buf);
-
-        const flat_len_u64 = try reader.readInt(u64, .little);
-        if (flat_len_u64 > std.math.maxInt(usize)) return error.InvalidParameter;
-        const flat_len: usize = @intCast(flat_len_u64);
-        const flat = try self.allocator.alloc(f32, flat_len);
-        defer self.allocator.free(flat);
-        i = 0;
-        while (i < flat_len) : (i += 1) {
-            const bits = try reader.readInt(u32, .little);
-            var v: f32 = @bitCast(bits);
-            if (math.isNan(v) or math.isInf(v)) v = 0.0;
-            flat[i] = v;
-        }
-        self.head_sfd.importFlatState(flat) catch {
-            try self.head.writeLayerWeights(0, s_buf, t_buf);
-            self.head_sfd.deinit();
-            self.head_sfd = try SFD.init(self.allocator, &self.head);
-            return;
-        };
+        var buffered = std.io.bufferedReader(file.reader());
+        try self.readFrom(buffered.reader(), try file.getEndPos());
     }
 
+    pub fn readFrom(self: *Ranker, reader: anytype, byte_length: u64) !void {
+        const version = try reader.readByte();
+        if (version != RankerConfig.EXPORT_VERSION and version != RankerConfig.EXPORT_VERSION_LEGACY) return error.InvalidVersion;
+
+        const weight_count = try reader.readInt(u64, .little);
+        const ngram_count = try reader.readInt(u64, .little);
+        if (weight_count == 0 or weight_count != ngram_count or weight_count > RankerConfig.MAX_NGRAM_ORDER) return error.InvalidParameter;
+
+        const weights = try self.allocator.alloc(f32, @intCast(weight_count));
+        errdefer self.allocator.free(weights);
+        try readFiniteValues(reader, weights);
+
+        const hash_count = try reader.readInt(u64, .little);
+        if (hash_count == 0 or hash_count > byte_length / 16) return error.InvalidParameter;
+        const hash_count_usize = std.math.cast(usize, hash_count) orelse return error.InvalidParameter;
+        const params = try self.allocator.alloc(u64, try std.math.mul(usize, hash_count_usize, 2));
+        errdefer self.allocator.free(params);
+        for (params) |*param| param.* = try reader.readInt(u64, .little);
+        const seed = try reader.readInt(u64, .little);
+
+        const core_bytes: u64 = 33 + 4 * weight_count + 16 * hash_count;
+        var head = try createHead(self.allocator, seed);
+        errdefer head.deinit();
+        var head_sfd = try SFD.init(self.allocator, &head);
+        errdefer head_sfd.deinit();
+        if (version == RankerConfig.EXPORT_VERSION) {
+            _ = try reader.readInt(u64, .little);
+            if ((try reader.readInt(u64, .little)) != self.model_dim) return Error.RSFModelMismatch;
+            if ((try reader.readByte()) != @intFromBool(self.model_global_diffusion)) return Error.RSFModelMismatch;
+            if ((try reader.readByte()) != @intFromBool(try head.globalDiffusionEnabled())) return error.InvalidParameter;
+            if ((try reader.readInt(u64, .little)) != RankerConfig.HEAD_DIM) return error.InvalidParameter;
+            if ((try reader.readInt(u64, .little)) != RankerConfig.HEAD_LAYERS) return error.InvalidParameter;
+
+            if ((try reader.readInt(u64, .little)) != head_pair_len) return error.InvalidParameter;
+            var scaling: [head_pair_len]f32 = undefined;
+            try readFiniteValues(reader, &scaling);
+            if ((try reader.readInt(u64, .little)) != head_pair_len) return error.InvalidParameter;
+            var translation: [head_pair_len]f32 = undefined;
+            try readFiniteValues(reader, &translation);
+            const state_len = try reader.readInt(u64, .little);
+            const state = try head_sfd.exportFlatState(self.allocator);
+            defer self.allocator.free(state);
+            if (state_len != state.len) return error.InvalidParameter;
+            if (byte_length != core_bytes + 58 + 8 * head_pair_len + 4 * state_len) return error.InvalidParameter;
+            try readFiniteValues(reader, state);
+            try head.writeLayerWeights(0, &scaling, &translation);
+            try head_sfd.importFlatState(state);
+        } else if (byte_length != core_bytes) {
+            return error.InvalidParameter;
+        }
+
+        self.deinit();
+        self.ngram_weights = weights;
+        self.lsh_hash_params = params;
+        self.num_ngrams = @intCast(ngram_count);
+        self.num_hash_functions = hash_count_usize;
+        self.seed = seed;
+        self.head = head;
+        self.head_sfd = head_sfd;
+    }
+
+    fn readFiniteValues(reader: anytype, values: []f32) !void {
+        for (values) |*value| {
+            value.* = @bitCast(try reader.readInt(u32, .little));
+            if (!math.isFinite(value.*)) return error.InvalidParameter;
+        }
+    }
 };

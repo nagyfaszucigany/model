@@ -96,7 +96,7 @@ pub const LearnedEmbedding = struct {
 
     pub fn lookupRows(self: *const LearnedEmbedding, tokens: []const u32, dst: []f32) void {
         var r: usize = 0;
-        while (r < tokens.len) : (r += 1) {
+        while (r < @min(tokens.len, dst.len / self.dim)) : (r += 1) {
             const t = @min(@as(usize, tokens[r]), self.vocab_size - 1);
             const src = self.weight.data[t * self.dim ..][0..self.dim];
             const target = dst[r * self.dim ..][0..self.dim];
@@ -122,7 +122,9 @@ pub const LearnedEmbedding = struct {
     }
 
     pub fn backwardAccumulate(self: *LearnedEmbedding, tokens: []const u32, lengths: []const u32, out_grad: []const f32, padded_seq_len: usize, batch_size: usize) void {
-        const rows = @min(tokens.len / padded_seq_len, batch_size);
+        if (padded_seq_len == 0) return;
+        const grad_tokens = out_grad.len / self.dim;
+        const rows = @min(@min(tokens.len, grad_tokens) / padded_seq_len, batch_size);
         var r: usize = 0;
         while (r < rows) : (r += 1) {
             const valid: usize = if (r < lengths.len) @min(@as(usize, lengths[r]), padded_seq_len) else padded_seq_len;
@@ -317,78 +319,87 @@ pub const LearnedEmbedding = struct {
     }
 
     pub fn save(self: *const LearnedEmbedding, path: []const u8) !void {
-        const file = try core_io.createFilePath(path, .{});
-        defer file.close();
-        var buf_writer = std.io.bufferedWriter(file.writer());
-        const writer = buf_writer.writer();
-        try writer.writeInt(u32, 0x4A454D42, .little);
-        try writer.writeInt(u32, 1, .little);
-        try writer.writeInt(u64, @as(u64, @intCast(self.vocab_size)), .little);
-        try writer.writeInt(u64, @as(u64, @intCast(self.dim)), .little);
-        for (self.weight.data) |w| {
-            try writer.writeInt(u32, @as(u32, @bitCast(w)), .little);
-        }
-        try buf_writer.flush();
+        try self.saveFile(path, false);
     }
 
     pub fn saveWithState(self: *const LearnedEmbedding, path: []const u8) !void {
-        var tmp_buf: [4096]u8 = undefined;
-        if (path.len + 4 > tmp_buf.len) return error.PathTooLong;
-        @memcpy(tmp_buf[0..path.len], path);
-        @memcpy(tmp_buf[path.len..][0..4], ".tmp");
-        const tmp_path = tmp_buf[0 .. path.len + 4];
-        const file = try core_io.createFilePath(tmp_path, .{});
-        defer file.close();
-        var buf_writer = std.io.bufferedWriter(file.writer());
-        const writer = buf_writer.writer();
+        try self.saveFile(path, true);
+    }
+
+    fn saveFile(self: *const LearnedEmbedding, path: []const u8, with_state: bool) !void {
+        var file = try std.fs.cwd().atomicFile(path, .{});
+        defer file.deinit();
+        var buffered = std.io.bufferedWriter(file.file.writer());
+        try self.writeTo(buffered.writer(), with_state);
+        try buffered.flush();
+        try file.file.sync();
+        try file.finish();
+    }
+
+    pub fn writeTo(self: *const LearnedEmbedding, writer: anytype, with_state: bool) !void {
+        const version: u32 = if (with_state) 2 else 1;
         try writer.writeInt(u32, 0x4A454D42, .little);
-        try writer.writeInt(u32, 2, .little);
+        try writer.writeInt(u32, version, .little);
         try writer.writeInt(u64, @as(u64, @intCast(self.vocab_size)), .little);
         try writer.writeInt(u64, @as(u64, @intCast(self.dim)), .little);
         var crc = std.hash.Crc32.init();
-        for (self.weight.data) |w| {
-            const bits: u32 = @bitCast(w);
-            try writer.writeInt(u32, bits, .little);
-            var le: [4]u8 = undefined;
-            std.mem.writeInt(u32, &le, bits, .little);
-            crc.update(&le);
-        }
-        for (self.velocity.data) |v| {
-            const bits: u32 = @bitCast(v);
-            try writer.writeInt(u32, bits, .little);
-            var le: [4]u8 = undefined;
-            std.mem.writeInt(u32, &le, bits, .little);
-            crc.update(&le);
-        }
-        if (self.fisher) |f| {
+        try writeValues(writer, &crc, self.weight.data);
+        if (!with_state) return;
+        try writeValues(writer, &crc, self.velocity.data);
+        if (self.fisher) |fisher| {
             try writer.writeInt(u32, 1, .little);
-            for (f.data) |fv| {
-                const bits: u32 = @bitCast(fv);
-                try writer.writeInt(u32, bits, .little);
-                var le: [4]u8 = undefined;
-                std.mem.writeInt(u32, &le, bits, .little);
-                crc.update(&le);
-            }
+            try writeValues(writer, &crc, fisher.data);
         } else {
             try writer.writeInt(u32, 0, .little);
         }
         try writer.writeInt(u32, crc.final(), .little);
-        try buf_writer.flush();
-        file.sync() catch {};
-        try core_io.renameFilePath(tmp_path, path);
+    }
+
+    fn writeValues(writer: anytype, crc: *std.hash.Crc32, values: []const f32) !void {
+        for (values) |value| {
+            if (!std.math.isFinite(value)) return error.InvalidWeight;
+            var bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &bytes, @bitCast(value), .little);
+            try writer.writeAll(&bytes);
+            crc.update(&bytes);
+        }
+    }
+
+    fn readValues(reader: anytype, crc: *std.hash.Crc32, values: []f32) !void {
+        for (values) |*value| {
+            var bytes: [4]u8 = undefined;
+            try reader.readNoEof(&bytes);
+            value.* = @bitCast(std.mem.readInt(u32, &bytes, .little));
+            if (!std.math.isFinite(value.*)) return error.InvalidWeight;
+            crc.update(&bytes);
+        }
     }
 
     pub fn load(allocator: Allocator, path: []const u8) !LearnedEmbedding {
-        const file = core_io.openFilePath(path, .{}) catch return error.FileNotFound;
+        const file = try core_io.openFilePath(path, .{});
         defer file.close();
-        var buf_reader = std.io.bufferedReader(file.reader());
-        const reader = buf_reader.reader();
+        var buffered = std.io.bufferedReader(file.reader());
+        return readFrom(allocator, buffered.reader(), try file.getEndPos());
+    }
+
+    pub fn readFrom(allocator: Allocator, reader: anytype, byte_length: u64) !LearnedEmbedding {
+        const header_size: u64 = 24;
+        if (byte_length < header_size) return error.InvalidFormat;
         const magic = try reader.readInt(u32, .little);
         if (magic != 0x4A454D42) return error.InvalidFormat;
         const version = try reader.readInt(u32, .little);
         if (version != 1 and version != 2) return error.IncompatibleVersion;
-        const v_size = @as(usize, @intCast(try reader.readInt(u64, .little)));
-        const d = @as(usize, @intCast(try reader.readInt(u64, .little)));
+        const v_size = std.math.cast(usize, try reader.readInt(u64, .little)) orelse return error.InvalidDimensions;
+        const d = std.math.cast(usize, try reader.readInt(u64, .little)) orelse return error.InvalidDimensions;
+        if (v_size == 0 or d == 0) return error.InvalidDimensions;
+        const count = try std.math.mul(u64, v_size, d);
+        const parameter_bytes = try std.math.mul(u64, count, 4);
+        const base_bytes = if (version == 1) header_size else header_size + 8;
+        if (byte_length < base_bytes) return error.InvalidFormat;
+        const payload_bytes = byte_length - base_bytes;
+        const has_fisher_payload = version == 2 and payload_bytes % 3 == 0 and payload_bytes / 3 == parameter_bytes;
+        if (version == 1 and payload_bytes != parameter_bytes) return error.InvalidFormat;
+        if (version == 2 and !has_fisher_payload and (payload_bytes % 2 != 0 or payload_bytes / 2 != parameter_bytes)) return error.InvalidFormat;
         var w = try Tensor.init(allocator, &.{ v_size, d });
         errdefer w.deinit();
         var g = try Tensor.init(allocator, &.{ v_size, d });
@@ -398,38 +409,18 @@ pub const LearnedEmbedding = struct {
         @memset(g.data, 0.0);
         @memset(v.data, 0.0);
         var crc = std.hash.Crc32.init();
-        var i: usize = 0;
-        while (i < w.data.len) : (i += 1) {
-            const bits = try reader.readInt(u32, .little);
-            w.data[i] = @bitCast(bits);
-            var le: [4]u8 = undefined;
-            std.mem.writeInt(u32, &le, bits, .little);
-            crc.update(&le);
-        }
+        try readValues(reader, &crc, w.data);
         var fisher_state: ?Tensor = null;
-        errdefer if (fisher_state) |*f| f.deinit();
+        errdefer if (fisher_state) |*fisher| fisher.deinit();
         if (version == 2) {
-            i = 0;
-            while (i < v.data.len) : (i += 1) {
-                const bits = try reader.readInt(u32, .little);
-                v.data[i] = @bitCast(bits);
-                var le: [4]u8 = undefined;
-                std.mem.writeInt(u32, &le, bits, .little);
-                crc.update(&le);
-            }
+            try readValues(reader, &crc, v.data);
             const has_fisher = try reader.readInt(u32, .little);
-            if (has_fisher == 1) {
-                var f = try Tensor.init(allocator, &.{ v_size, d });
-                errdefer f.deinit();
-                i = 0;
-                while (i < f.data.len) : (i += 1) {
-                    const bits = try reader.readInt(u32, .little);
-                    f.data[i] = @bitCast(bits);
-                    var le: [4]u8 = undefined;
-                    std.mem.writeInt(u32, &le, bits, .little);
-                    crc.update(&le);
-                }
-                fisher_state = f;
+            if (has_fisher != @as(u32, @intFromBool(has_fisher_payload))) return error.InvalidFormat;
+            if (has_fisher_payload) {
+                var fisher = try Tensor.init(allocator, &.{ v_size, d });
+                errdefer fisher.deinit();
+                try readValues(reader, &crc, fisher.data);
+                fisher_state = fisher;
             }
             const expected_crc = try reader.readInt(u32, .little);
             if (crc.final() != expected_crc) return error.ChecksumMismatch;

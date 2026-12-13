@@ -1,14 +1,17 @@
-# Zig build outputs
 .zig-cache/
 zig-out/
 
-# Python bytecode and local environments
 __pycache__/
 *.py[cod]
 .venv/
 .venv-modal/
 
-# Local build artifacts and data produced by the offline tools
 *.tmp
 *.uploading
 *.training
+
+/src/hw/accel/lib/
+
+/src/hw/rtl/build/
+/src/hw/rtl/verilog/
+/src/hw/rtl/librtl_sim.so

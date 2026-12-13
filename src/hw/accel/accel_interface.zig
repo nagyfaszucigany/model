@@ -11,8 +11,8 @@ pub const rsf_coupling_width: usize = 2;
 pub const rsf_fisher_width: usize = 3;
 pub const rsf_bias_column: usize = 1;
 pub const pinned_alignment: usize = 64;
-pub const rsf_default_clip_min: f16 = -5.0;
-pub const rsf_default_clip_max: f16 = 5.0;
+pub const rsf_default_clip_min: f32 = -5.0;
+pub const rsf_default_clip_max: f32 = 5.0;
 pub const rsf_scratch_initial_capacity: usize = 256;
 pub const graph_default_chunk_size: usize = 4096;
 
@@ -175,6 +175,7 @@ pub const ContextOwner = struct {
     allocator: std.mem.Allocator,
     cfg: ?*futhark.struct_futhark_context_config,
     ctx: ?*futhark.struct_futhark_context,
+    cuda_context: cuda.DriverContext = null,
     mutex: ContextMutex = .init,
     refs_mutex: std.Thread.Mutex = .{},
     refs: u32 = 1,
@@ -220,28 +221,61 @@ pub const ContextOwner = struct {
         const ctx = futhark.futhark_context_new(cfg);
         if (ctx == null) return AccelError.FutharkContextFailed;
         self.ctx = ctx;
-        errdefer {
-            futhark.futhark_context_free(ctx);
-            self.ctx = null;
+        errdefer self.freeContext();
+        if (comptime gpu_enabled) {
+            if (cuda.cuCtxPopCurrent_v2(&self.cuda_context) != 0 or self.cuda_context == null) {
+                return AccelError.FutharkContextFailed;
+            }
         }
 
+        if (futhark.futhark_context_get_error(ctx)) |message| {
+            defer std.c.free(message);
+            std.log.err("Futhark context initialization: {s}", .{std.mem.span(message)});
+            return AccelError.FutharkContextFailed;
+        }
         if (futhark.futhark_context_sync(ctx) != 0) {
-            return self.recordFailureUnlocked(AccelError.FutharkSyncFailed);
+            self.restoreCudaContext();
+            if (futhark.futhark_context_get_error(ctx)) |message| {
+                defer std.c.free(message);
+                std.log.err("Futhark context synchronization: {s}", .{std.mem.span(message)});
+            }
+            return AccelError.FutharkSyncFailed;
         }
 
         self.alive = true;
         return self;
     }
 
+    fn freeContext(self: *Self) void {
+        const handle = self.ctx orelse return;
+        if (comptime gpu_enabled) {
+            if (self.cuda_context) |context| {
+                if (cuda.cuCtxPushCurrent_v2(context) != 0) {
+                    std.log.err("Could not activate the Futhark CUDA context for teardown", .{});
+                    return;
+                }
+            }
+        }
+        futhark.futhark_context_free(handle);
+        self.ctx = null;
+        self.cuda_context = null;
+    }
+
+    fn restoreCudaContext(self: *Self) void {
+        if (comptime gpu_enabled) {
+            const context = self.cuda_context orelse return;
+            var current: cuda.DriverContext = null;
+            while (cuda.cuCtxGetCurrent(&current) == 0 and current == context) {
+                if (cuda.cuCtxPopCurrent_v2(&current) != 0) return;
+            }
+        }
+    }
+
     fn destroy(self: *Self) void {
         const allocator = self.allocator;
-        if (self.ctx) |handle| {
-            _ = futhark.futhark_context_clear_caches(handle);
-            futhark.futhark_context_free(handle);
-            self.ctx = null;
-        }
+        self.freeContext();
         if (self.cfg) |cfg| {
-            futhark.futhark_context_config_free(cfg);
+            if (self.ctx == null) futhark.futhark_context_config_free(cfg);
             self.cfg = null;
         }
         self.alive = false;
@@ -294,12 +328,12 @@ pub const ContextOwner = struct {
     }
 
     fn recordFailureUnlocked(self: *Self, failure: AccelError) AccelError {
+        self.restoreCudaContext();
         self.diagnostics.deinit();
         self.diagnostics.code = failure;
         if (self.ctx) |handle| {
-            const raw = futhark.futhark_context_get_error(handle);
-            const maybe: ?[*:0]const u8 = @as(?[*:0]const u8, raw);
-            if (maybe) |pointer| {
+            if (futhark.futhark_context_get_error(handle)) |pointer| {
+                defer std.c.free(pointer);
                 const text: []const u8 = std.mem.span(pointer);
                 if (self.allocator.dupe(u8, text)) |copy| {
                     self.diagnostics.message = copy;
@@ -337,6 +371,7 @@ var detached_context_mutex: ContextMutex = .init;
 pub const FutharkContext = struct {
     owner: ?*ContextOwner,
     mutex: *ContextMutex,
+    owns_reference: bool = false,
 
     const Self = @This();
 
@@ -346,7 +381,7 @@ pub const FutharkContext = struct {
 
     pub fn initWithAllocator(allocator: std.mem.Allocator) AccelError!Self {
         const owner = try ContextOwner.create(allocator);
-        return Self{ .owner = owner, .mutex = &owner.mutex };
+        return Self{ .owner = owner, .mutex = &owner.mutex, .owns_reference = true };
     }
 
     pub fn bind(owner: ?*ContextOwner) Self {
@@ -357,10 +392,11 @@ pub const FutharkContext = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.owner) |owner| {
-            owner.release();
-            self.owner = null;
+        if (self.owns_reference) {
+            if (self.owner) |owner| owner.release();
         }
+        self.owner = null;
+        self.owns_reference = false;
         self.mutex = &detached_context_mutex;
     }
 
@@ -819,13 +855,11 @@ pub const FutharkArray1DF32 = struct {
     }
 
     pub fn deviceBufferUnlocked(self: *const Self) AccelError!DeviceBufferF32 {
-        const has_raw = comptime @hasDecl(futhark, "futhark_values_raw_f32_1d");
-        if (!has_raw) return AccelError.FutharkValuesFailed;
         const owner = self.owner orelse return AccelError.InvalidResourceState;
         const handle = try owner.requireHandleUnlocked();
         const arr = self.arr orelse return AccelError.InvalidResourceState;
         if (self.len == 0) return AccelError.InvalidDimensions;
-        const raw: ?*anyopaque = @as(?*anyopaque, futhark.futhark_values_raw_f32_1d(handle, arr));
+        const raw: ?*anyopaque = futhark.rawBufferPointer(futhark.futhark_values_raw_f32_1d(handle, arr));
         if (raw == null) return owner.recordFailureUnlocked(AccelError.NullPointer);
         owner.retain();
         return DeviceBufferF32{ .ptr = raw.?, .count = self.len, .context_id = owner.id, .owner = owner };
@@ -1535,7 +1569,7 @@ pub const FutharkArray2DF32 = struct {
         const handle = try owner.requireHandleUnlocked();
         const arr = self.arr orelse return AccelError.InvalidResourceState;
         const total = try checkedElementCount2(self.rows, self.cols);
-        const raw: ?*anyopaque = @as(?*anyopaque, futhark.futhark_values_raw_f32_2d(handle, arr));
+        const raw: ?*anyopaque = futhark.rawBufferPointer(futhark.futhark_values_raw_f32_2d(handle, arr));
         if (raw == null) return owner.recordFailureUnlocked(AccelError.NullPointer);
         owner.retain();
         return DeviceBufferF32{ .ptr = raw.?, .count = total, .context_id = owner.id, .owner = owner };
@@ -1726,7 +1760,7 @@ pub const FutharkArray3DF32 = struct {
         const handle = try owner.requireHandleUnlocked();
         const arr = self.arr orelse return AccelError.InvalidResourceState;
         const total = try checkedElementCount3(self.dim0, self.dim1, self.dim2);
-        const raw: ?*anyopaque = @as(?*anyopaque, futhark.futhark_values_raw_f32_3d(handle, arr));
+        const raw: ?*anyopaque = futhark.rawBufferPointer(futhark.futhark_values_raw_f32_3d(handle, arr));
         if (raw == null) return owner.recordFailureUnlocked(AccelError.NullPointer);
         owner.retain();
         return DeviceBufferF32{ .ptr = raw.?, .count = total, .context_id = owner.id, .owner = owner };
@@ -2227,8 +2261,8 @@ pub const RSFAccelerator = struct {
     allocator: std.mem.Allocator,
     model_dim: usize,
     num_layers: usize,
-    clip_min: f16,
-    clip_max: f16,
+    clip_min: f32,
+    clip_max: f32,
     diffusion_enabled: bool,
     diffusion_radix: i64,
     diffusion_block: i64,
@@ -2491,7 +2525,7 @@ pub const RSFAccelerator = struct {
         return self.optimizer_step;
     }
 
-    pub fn clipRange(self: *const Self) [2]f16 {
+    pub fn clipRange(self: *const Self) [2]f32 {
         return .{ self.clip_min, self.clip_max };
     }
 
@@ -2540,8 +2574,8 @@ pub const RSFAccelerator = struct {
         if (self.model_dim == 0 or self.model_dim % 2 != 0) return AccelError.InvalidDimensions;
         if (self.num_layers == 0) return AccelError.InvalidDimensions;
         if (self.scratch_lengths_buf.len != self.scratch_lengths_cap) return AccelError.InvalidResourceState;
-        const minimum: f32 = @floatCast(self.clip_min);
-        const maximum: f32 = @floatCast(self.clip_max);
+        const minimum: f32 = self.clip_min;
+        const maximum: f32 = self.clip_max;
         if (!std.math.isFinite(minimum) or !std.math.isFinite(maximum)) return AccelError.InvalidClipRange;
         if (minimum >= maximum) return AccelError.InvalidClipRange;
         const half = self.model_dim / 2;
@@ -2596,9 +2630,6 @@ pub const RSFAccelerator = struct {
         defer self.allocator.free(weights_t);
         if (weights_s.len != stack_count or weights_t.len != stack_count) return AccelError.InvalidDimensions;
 
-        const clip_min_bits: u16 = @bitCast(self.clip_min);
-        const clip_max_bits: u16 = @bitCast(self.clip_max);
-
         var produced: ?FutharkArray2DF16 = null;
         errdefer if (produced) |*current| current.deinitUnlocked();
         var layer_index: usize = 0;
@@ -2609,7 +2640,7 @@ pub const RSFAccelerator = struct {
             var layer_t = try FutharkArray2DF16.newFromFlatUnlocked(owner, weights_t[start .. start + per_layer], half, columns);
             defer layer_t.deinitUnlocked();
             const source: *const FutharkArray2DF16 = if (produced) |*current| current else input;
-            const next = try rsfForwardLayerUnlocked(owner, source, &layer_s, &layer_t, clip_min_bits, clip_max_bits, self.diffusion_enabled, self.diffusion_radix, self.diffusion_block, self.diffusion_stages);
+            const next = try rsfForwardLayerUnlocked(owner, source, &layer_s, &layer_t, self.clip_min, self.clip_max, self.diffusion_enabled, self.diffusion_radix, self.diffusion_block, self.diffusion_stages);
             if (produced) |*previous| previous.deinitUnlocked();
             produced = next;
         }
@@ -2641,8 +2672,8 @@ pub const RSFAccelerator = struct {
             inputs.arr,
             weights_s.arr,
             weights_t.arr,
-            @bitCast(self.clip_min),
-            @bitCast(self.clip_max),
+            self.clip_min,
+            self.clip_max,
             self.diffusion_enabled,
             self.diffusion_radix,
             self.diffusion_block,
@@ -2679,8 +2710,8 @@ pub const RSFAccelerator = struct {
             outputs.arr,
             weights_s.arr,
             weights_t.arr,
-            @bitCast(self.clip_min),
-            @bitCast(self.clip_max),
+            self.clip_min,
+            self.clip_max,
             self.diffusion_enabled,
             self.diffusion_radix,
             self.diffusion_block,
@@ -2711,7 +2742,7 @@ pub const RSFAccelerator = struct {
         if (!std.math.isFinite(gradient_scale) or gradient_scale < 0.0 or gradient_scale > 1.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(reconstruction_alpha) or reconstruction_alpha < 0.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(forward_scale) or forward_scale < 0.0) return AccelError.InvalidHyperparameter;
-        if (!std.math.isFinite(logdet_weight) or logdet_weight < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(logdet_weight)) return AccelError.InvalidHyperparameter;
         if (inputs.dim0 == 0 or inputs.dim1 == 0 or inputs.dim2 == 0) return AccelError.InvalidDimensions;
         if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
@@ -2728,7 +2759,6 @@ pub const RSFAccelerator = struct {
 
         const lengths_i64 = try self.ensureScratchLengthsUnlocked(sequence_lengths.len);
         for (sequence_lengths, lengths_i64) |length, *target| {
-            if (length == 0) return AccelError.InvalidSequenceLength;
             if (length > inputs.dim1) return AccelError.InvalidSequenceLength;
             target.* = try checkedSigned(length);
         }
@@ -2740,8 +2770,8 @@ pub const RSFAccelerator = struct {
         try weights_s.requireLiveUnlocked();
         try weights_t.requireLiveUnlocked();
         const handle = try owner.requireHandleUnlocked();
-        const clip_min_f32: f32 = @floatCast(self.clip_min);
-        const clip_max_f32: f32 = @floatCast(self.clip_max);
+        const clip_min_f32: f32 = self.clip_min;
+        const clip_max_f32: f32 = self.clip_max;
 
         var final_outputs: ?*futhark.struct_futhark_f16_3d = null;
         const forward_rc = futhark.futhark_entry_rsf_stack_forward(
@@ -2750,8 +2780,8 @@ pub const RSFAccelerator = struct {
             inputs.arr,
             weights_s.arr,
             weights_t.arr,
-            @bitCast(self.clip_min),
-            @bitCast(self.clip_max),
+            self.clip_min,
+            self.clip_max,
             self.diffusion_enabled,
             self.diffusion_radix,
             self.diffusion_block,
@@ -3278,10 +3308,10 @@ pub const RSFAccelerator = struct {
         try self.checkInvariantsUnlocked();
     }
 
-    pub fn setClipRange(self: *Self, clip_min_val: f16, clip_max_val: f16) AccelError!void {
+    pub fn setClipRange(self: *Self, clip_min_val: f32, clip_max_val: f32) AccelError!void {
         if (!self.initialized) return AccelError.UninitializedContext;
-        const minimum: f32 = @floatCast(clip_min_val);
-        const maximum: f32 = @floatCast(clip_max_val);
+        const minimum: f32 = clip_min_val;
+        const maximum: f32 = clip_max_val;
         if (!std.math.isFinite(minimum) or !std.math.isFinite(maximum)) return AccelError.InvalidClipRange;
         if (minimum >= maximum or minimum < -20.0 or maximum > 20.0) return AccelError.InvalidClipRange;
         self.clip_min = clip_min_val;
@@ -3309,7 +3339,7 @@ pub const RSFAccelerator = struct {
         try inputs.requireSameContext(&self.ctx);
         try targets.requireSameContext(&self.ctx);
         if (!std.math.isFinite(gradient_scale) or gradient_scale < 0.0 or gradient_scale > 1.0) return AccelError.InvalidHyperparameter;
-        if (!std.math.isFinite(logdet_weight) or logdet_weight < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(logdet_weight)) return AccelError.InvalidHyperparameter;
         if (inputs.dim0 == 0 or inputs.dim1 == 0 or inputs.dim2 == 0) return AccelError.InvalidDimensions;
         if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
@@ -3323,7 +3353,6 @@ pub const RSFAccelerator = struct {
 
         const lengths_i64 = try self.ensureScratchLengthsUnlocked(sequence_lengths.len);
         for (sequence_lengths, lengths_i64) |length, *target| {
-            if (length == 0) return AccelError.InvalidSequenceLength;
             if (length > inputs.dim1) return AccelError.InvalidSequenceLength;
             target.* = try checkedSigned(length);
         }
@@ -3335,8 +3364,8 @@ pub const RSFAccelerator = struct {
         try weights_s.requireLiveUnlocked();
         try weights_t.requireLiveUnlocked();
         const handle = try owner.requireHandleUnlocked();
-        const clip_min_f32: f32 = @floatCast(self.clip_min);
-        const clip_max_f32: f32 = @floatCast(self.clip_max);
+        const clip_min_f32: f32 = self.clip_min;
+        const clip_max_f32: f32 = self.clip_max;
 
         var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
         const rc = futhark.futhark_entry_rsf_stack_midpoint_fused(
@@ -3461,8 +3490,8 @@ pub const RSFAccelerator = struct {
             mask_arr,
             layer_s.arr,
             layer_t.arr,
-            @floatCast(self.clip_min),
-            @floatCast(self.clip_max),
+            self.clip_min,
+            self.clip_max,
             self.diffusion_enabled,
             self.diffusion_radix,
             self.diffusion_block,
@@ -3510,8 +3539,8 @@ pub const RSFAccelerator = struct {
             mask_arr,
             layer_s.arr,
             layer_t.arr,
-            @floatCast(self.clip_min),
-            @floatCast(self.clip_max),
+            self.clip_min,
+            self.clip_max,
             self.diffusion_enabled,
             self.diffusion_radix,
             self.diffusion_block,
@@ -3568,8 +3597,8 @@ fn rsfForwardLayerUnlocked(
     input: *const FutharkArray2DF16,
     weights_s: *const FutharkArray2DF16,
     weights_t: *const FutharkArray2DF16,
-    clip_min_bits: u16,
-    clip_max_bits: u16,
+    clip_min: f32,
+    clip_max: f32,
     diffusion: bool,
     radix: i64,
     block: i64,
@@ -3588,8 +3617,8 @@ fn rsfForwardLayerUnlocked(
         input.arr,
         weights_s.arr,
         weights_t.arr,
-        clip_min_bits,
-        clip_max_bits,
+        clip_min,
+        clip_max,
         diffusion,
         radix,
         block,
@@ -3948,7 +3977,6 @@ pub const EmbeddingAccelerator = struct {
     fn convertLengthsUnlocked(self: *Self, sequence_lengths: []const usize, sequence_length: usize) AccelError![]i64 {
         const target = try self.ensureScratchLengthsUnlocked(sequence_lengths.len);
         for (sequence_lengths, target) |length, *slot| {
-            if (length == 0) return AccelError.InvalidSequenceLength;
             if (length > sequence_length) return AccelError.InvalidSequenceLength;
             slot.* = try checkedSigned(length);
         }
@@ -4035,12 +4063,16 @@ pub const EmbeddingAccelerator = struct {
         defer length_array.deinitUnlocked();
 
         const handle = try owner.requireHandleUnlocked();
+        const positions = try self.convertPositionsUnlocked(gradient_output.dim1);
+        var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions);
+        defer position_array.deinitUnlocked();
         var new_gradient: ?*futhark.struct_futhark_f32_2d = null;
         const rc = futhark.futhark_entry_embedding_backward_padded(
             handle,
             &new_gradient,
             token_array.arr,
             length_array.arr,
+            position_array.arr,
             gradient_output.arr,
             self.grad_weight.arr,
         );
@@ -4095,7 +4127,7 @@ pub const EmbeddingAccelerator = struct {
 
     pub fn clipGradient(self: *Self, clip_norm: f32) AccelError!void {
         const owner = try self.requireOwnerLive();
-        if (!std.math.isFinite(clip_norm) or clip_norm <= 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(clip_norm) or clip_norm < 0.0) return AccelError.InvalidHyperparameter;
         owner.lock();
         defer owner.unlock();
         try self.checkInvariantsWithOwnerUnlocked(owner);
@@ -4326,7 +4358,6 @@ pub const EmbeddingAccelerator = struct {
         const handle_context = self.context();
         try u.requireSameContext(&handle_context);
         try v.requireSameContext(&handle_context);
-        if (power_iters == 0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(target) or target <= 0.0) return AccelError.InvalidHyperparameter;
         owner.lock();
         defer owner.unlock();
@@ -4336,7 +4367,7 @@ pub const EmbeddingAccelerator = struct {
         if (u.len != self.vocab_size) return AccelError.InvalidDimensions;
         if (v.len != self.dim) return AccelError.InvalidDimensions;
         const handle = try owner.requireHandleUnlocked();
-        const iteration_count = try checkedDimension(power_iters);
+        const iteration_count = try checkedSigned(power_iters);
 
         var tuple: ?*futhark.struct_futhark_opaque_tup5_embedding_spectral = null;
         const rc = futhark.futhark_entry_embedding_spectral_normalize(
@@ -4751,7 +4782,6 @@ pub const FrozenEmbedding = struct {
         }
         const lengths_i64 = try self.ensureScratchLengthsUnlocked(batch);
         for (sequence_lengths, lengths_i64) |length, *slot| {
-            if (length == 0) return AccelError.InvalidSequenceLength;
             if (length > sequence_length) return AccelError.InvalidSequenceLength;
             slot.* = try checkedSigned(length);
         }

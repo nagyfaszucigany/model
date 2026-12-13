@@ -3,7 +3,7 @@ const InferenceServer = @import("api/inference_server.zig").InferenceServer;
 const ServerConfig = @import("api/inference_server.zig").ServerConfig;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -27,7 +27,7 @@ pub fn main() !void {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--port") and i + 1 < args.len) {
             i += 1;
-            config.port = std.fmt.parseInt(u16, args[i], 10) catch 8080;
+            config.port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--host") and i + 1 < args.len) {
             i += 1;
             config.host = args[i];
@@ -52,8 +52,12 @@ pub fn main() !void {
             std.debug.print("  --allow-anonymous   Disable API key requirement\n", .{});
             std.debug.print("  --help              Show this help message\n", .{});
             return;
+        } else {
+            std.debug.print("Invalid or incomplete argument: {s}\n", .{arg});
+            return error.InvalidArgument;
         }
     }
+    if (config.port == 0) return error.InvalidPort;
 
     if (std.posix.getenv("JAIDE_MODEL_PATH")) |model_path| {
         if (config.model_path == null) {
@@ -72,9 +76,6 @@ pub fn main() !void {
     if (config.model_path) |path| {
         server.loadModel(path) catch |err| {
             std.debug.print("Failed to load model from {s}: {}\n", .{ path, err });
-            // A configured model is an explicit startup contract.  Continuing
-            // with an unloaded server makes health checks look successful while
-            // every inference request returns 503.
             return err;
         };
     }
@@ -84,4 +85,3 @@ pub fn main() !void {
         return err;
     };
 }
-

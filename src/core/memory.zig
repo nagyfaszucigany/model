@@ -44,7 +44,7 @@ fn isPow2(x: usize) bool {
 
 fn alignForwardChecked(addr: usize, alignment: usize) ArithmeticError!usize {
     if (!isPow2(alignment)) return error.InvalidAlignment;
-    return mem.alignForward(usize, addr, alignment);
+    return addChecked(addr, (0 -% addr) & (alignment - 1));
 }
 
 fn addChecked(a: usize, b: usize) ArithmeticError!usize {
@@ -81,7 +81,7 @@ pub const Arena = struct {
 
     pub fn init(allocator: Allocator, size: usize) !Arena {
         if (size == 0) return error.InvalidSize;
-        const aligned_size = mem.alignForward(usize, size, PageSize);
+        const aligned_size = try alignForwardChecked(size, PageSize);
         const buffer = try allocator.alignedAlloc(u8, PageSize, aligned_size);
         return .{
             .buffer = buffer,
@@ -113,7 +113,10 @@ pub const Arena = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const aligned_offset = mem.alignForward(usize, self.offset, alignment);
+        const base = @intFromPtr(self.buffer.ptr);
+        const address = addChecked(base, self.offset) catch return null;
+        const aligned = alignForwardChecked(address, alignment) catch return null;
+        const aligned_offset = aligned - base;
         const end = addChecked(aligned_offset, size) catch return null;
         if (end > self.buffer.len) return null;
 
@@ -243,7 +246,7 @@ pub const ArenaAllocator = struct {
     fn alignedPos(self: *ArenaAllocator, alignment: usize) ?usize {
         const base = @intFromPtr(self.current_buffer.ptr);
         const cur = addChecked(base, self.pos) catch return null;
-        const aligned = mem.alignForward(usize, cur, alignment);
+        const aligned = alignForwardChecked(cur, alignment) catch return null;
         return aligned - base;
     }
 
@@ -629,7 +632,7 @@ pub const PoolAllocator = struct {
         if (num_blocks == 0) return error.InvalidBlockCount;
         if (num_pools == 0) return error.InvalidPoolCount;
 
-        const actual_block_size = mem.alignForward(usize, @max(block_size, @sizeOf(?usize)), @alignOf(?usize));
+        const actual_block_size = try alignForwardChecked(@max(block_size, @sizeOf(?usize)), @alignOf(?usize));
         var pools = try parent_allocator.alloc(Pool, num_pools);
         var initialized: usize = 0;
         errdefer {

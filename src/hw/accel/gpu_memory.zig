@@ -61,13 +61,13 @@ pub const Estimate = struct {
 
     pub fn add(self: *Estimate, name: []const u8, bytes: u64, persistent: bool) MemoryError!void {
         if (self.item_count >= self.items.len) return MemoryError.Overflow;
-        self.items[self.item_count] = .{ .name = name, .bytes = bytes, .persistent = persistent };
-        self.item_count += 1;
         if (persistent) {
             self.persistent_bytes = try addU64(self.persistent_bytes, bytes);
         } else {
             self.transient_bytes = try addU64(self.transient_bytes, bytes);
         }
+        self.items[self.item_count] = .{ .name = name, .bytes = bytes, .persistent = persistent };
+        self.item_count += 1;
     }
 
     pub fn finalize(self: *Estimate) MemoryError!void {
@@ -181,7 +181,9 @@ pub fn estimate(config: EstimateConfig) MemoryError!Estimate {
     try out.add("batch_input_delta_f16", act, false);
     try out.add("batch_tokens_i64", try bytesOf(rows, 8), false);
     try out.add("batch_lengths_i64", try bytesOf(@intCast(config.batch_size), 8), false);
-    out.activation_bytes = try mulU64(act, 4);
+    const replay_bytes = try mulU64(act, 8);
+    try out.add("rsf_four_layer_replay_f32", replay_bytes, false);
+    out.activation_bytes = try addU64(try mulU64(act, 4), replay_bytes);
 
     if (config.world_size > 1) {
         try out.add("nccl_rsf_grad_buffers", two_f32, false);
@@ -229,8 +231,15 @@ pub const Admission = struct {
 };
 
 pub fn admit(config: EstimateConfig, device: DeviceMemory) MemoryError!Admission {
+    if (!std.math.isFinite(config.reserve_fraction) or config.reserve_fraction < 0 or config.reserve_fraction > 1) {
+        return MemoryError.InvalidDimensions;
+    }
+    if (device.total_bytes == 0 or device.free_bytes > device.total_bytes) return MemoryError.DeviceQueryFailed;
     const est = try estimate(config);
-    const frac: u64 = @intFromFloat(@as(f64, @floatFromInt(device.total_bytes)) * @as(f64, config.reserve_fraction));
+    const frac: u64 = if (config.reserve_fraction == 1)
+        device.total_bytes
+    else
+        @intFromFloat(@as(f64, @floatFromInt(device.total_bytes)) * @as(f64, config.reserve_fraction));
     const reserve = @max(config.reserve_bytes, frac);
     const budget = if (device.free_bytes > reserve) device.free_bytes - reserve else 0;
     var largest_name: []const u8 = "";

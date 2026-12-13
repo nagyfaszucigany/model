@@ -19,32 +19,17 @@ pub const MGT = struct {
     language: Language,
     max_vocab_size: ?u32,
     allow_dynamic_tokens: bool,
-    sorted_prefix_keys: std.ArrayList([]const u8),
-    sorted_suffix_keys: std.ArrayList([]const u8),
     max_prefix_len: usize,
     max_suffix_len: usize,
-    /// Length of the longest token string currently present in the vocabulary.
-    /// `longestMatch` uses it to bound its scan window, which turns the match
-    /// search from a quadratic walk over the remainder of the input into a
-    /// bounded lookup per input position.
     max_token_len: usize,
     byte_token_ids: [256]?u32,
     byte_token_values: std.AutoHashMap(u32, u8),
-    /// Scratch state reused by the byte-pair encoder. Keeping these buffers on
-    /// the tokenizer removes one hash map and one array allocation per encoded
-    /// fragment, which matters when millions of fragments are encoded.
     bpe_work_tokens: std.ArrayList(u32),
     bpe_output_tokens: std.ArrayList(u32),
     bpe_pair_cache: std.AutoHashMap(u64, BPEMerge),
-    /// Statistics of the most recent root mining pass. `trainBPE` fills it and
-    /// the offline vocabulary trainer reports it, so the share of the
-    /// vocabulary that the morphological layer actually owns is observable.
     root_stats: RootMiningStats,
-    /// Minimum corpus frequency a stem needs before it is mined.
     root_min_frequency: u64,
-    /// Divisor that bounds the root share of the free vocabulary capacity.
     root_capacity_divisor: usize,
-    /// Criterion the miner applies before it accepts a stem.
     root_evidence: RootEvidence,
 
     pub const Language = enum {
@@ -57,9 +42,6 @@ pub const MGT = struct {
         priority: u32,
     };
 
-    /// Affix split of one word: the encoder emits `[prefix][root][suffix]` from
-    /// exactly these offsets, and root mining registers `root` as a vocabulary
-    /// token so the split stays available at encode time.
     const AffixSplit = struct {
         prefix_len: usize,
         suffix_len: usize,
@@ -67,90 +49,40 @@ pub const MGT = struct {
         root_end: usize,
     };
 
-    /// Result of one root mining pass.
     pub const RootMiningStats = struct {
-        /// Number of word occurrences the pass scanned.
         words: u64 = 0,
-        /// Number of distinct stems the affix split produced.
         candidate_stems: usize = 0,
-        /// Number of stems this pass added to the vocabulary.
         added_roots: usize = 0,
-        /// Frequency a stem has to reach before it is mined.
         minimum_frequency: u64 = 0,
-        /// Criterion the pass applied. Under `auto` this is the rule that
-        /// actually produced the root set, not the configured policy.
         evidence: RootEvidence = .auto,
-        /// True when `auto` had to fall back from `paradigm` to `frequency`.
         fell_back: bool = false,
     };
 
-    /// Default share of the remaining capacity the morphological layer may
-    /// claim before byte-pair merges take the rest. Eight means at most one
-    /// eighth of the free slots become roots, so training always has room for
-    /// merges.
     pub const default_root_capacity_divisor: usize = 8;
 
-    /// Default frequency a stem has to reach before it is mined.
     pub const default_root_min_frequency: u64 = 2;
 
-    /// Shortest stem the miner accepts. A two-byte stem is almost always the
-    /// residue of an over-eager affix strip, and the tokens it produces are
-    /// shorter than the affixes that created them.
     pub const minimum_stem_bytes: usize = 3;
 
-    /// Number of distinct affixations the miner remembers per stem. Two are
-    /// enough to prove that a stem is productive; a small bound keeps the
-    /// evidence table proportional to the number of distinct stems.
     pub const maximum_affixations: usize = 4;
 
-    /// Marker for "this word carries no affix on this side".
     const absent_affix: u32 = std.math.maxInt(u32);
 
-    /// Criterion a stem has to satisfy before it becomes a root.
     pub const RootEvidence = enum {
-        /// A stem is mined when the corpus shows it in more than one shape:
-        /// it also occurs as a whole word, or it appears behind at least two
-        /// distinct prefix/suffix combinations. This is the default because it
-        /// never invents a stem out of a single truncated word.
         paradigm,
-        /// A stem is mined as soon as it reaches the minimum frequency. This is
-        /// the right choice for corpora that repeat a fixed phrase list instead
-        /// of natural text, where no stem can ever collect a paradigm; it can
-        /// produce truncations such as `surpr` from `surprise`, which is why it
-        /// is opt-in.
         frequency,
-        /// `paradigm` first, `frequency` only when the corpus proves no
-        /// paradigm at all. This is the default: on natural text it behaves
-        /// exactly like `paradigm`, and on degenerate corpora (a repeated
-        /// phrase list, a keyword dump) it keeps the morphological layer alive
-        /// instead of silently disabling it. The fallback is recorded in
-        /// `RootMiningStats.fell_back`, so a run never silently changes rule.
         auto,
     };
 
-    /// Root mining configuration.
     pub const RootMiningPolicy = struct {
         minimum_frequency: u64 = default_root_min_frequency,
         capacity_divisor: usize = default_root_capacity_divisor,
         evidence: RootEvidence = .auto,
     };
 
-    /// Morphological evidence collected for one candidate stem.
-    ///
-    /// A stem is only mined when the corpus shows it in more than one shape:
-    /// either it also occurs as a whole word, or it appears behind at least two
-    /// distinct prefix/suffix combinations. Requiring a paradigm is what keeps
-    /// the miner from inventing stems such as `surpr` out of a single word like
-    /// `surprise`: a stem that exists in exactly one affixed form is far more
-    /// likely to be a truncation than a real root, and the token it would
-    /// produce encodes nothing the word itself does not already encode.
     const StemEvidence = struct {
-        /// Occurrences of this stem inside affixed words.
         frequency: u64 = 0,
-        /// The stem also occurs as a whole word.
         standalone: bool = false,
-        /// The stem was seen inside at least one affixed word.
-        from_affixed: bool = false,
         signatures: [maximum_affixations]u64 = [_]u64{0} ** maximum_affixations,
         signature_count: usize = 0,
 
@@ -200,7 +132,7 @@ pub const MGT = struct {
         try mgt.initMorphemes();
 
         for (anchors) |anch| {
-            if (!mgt.canAddToken() and !mgt.token_to_id.contains(anch)) break;
+            if (!mgt.canAddToken() and !mgt.token_to_id.contains(anch)) continue;
             const tid = mgt.token_to_id.get(anch) orelse try mgt.addToken(anch);
             const key = mgt.id_to_token.get(tid) orelse return error.InvalidData;
             try mgt.anchors.put(key, @as(u64, tid));
@@ -236,8 +168,6 @@ pub const MGT = struct {
             .language = language,
             .max_vocab_size = max_vocab_size,
             .allow_dynamic_tokens = true,
-            .sorted_prefix_keys = std.ArrayList([]const u8).init(allocator),
-            .sorted_suffix_keys = std.ArrayList([]const u8).init(allocator),
             .max_prefix_len = 0,
             .max_suffix_len = 0,
             .max_token_len = 0,
@@ -259,14 +189,6 @@ pub const MGT = struct {
             return self.token_to_id.count() < @as(usize, max);
         }
         return true;
-    }
-
-    fn reset(self: *MGT) void {
-        const allocator = self.allocator;
-        const mvs = self.max_vocab_size;
-        const lang = self.language;
-        self.deinit();
-        self.* = initEmpty(allocator, mvs, lang);
     }
 
     fn initMorphemes(self: *MGT) !void {
@@ -309,56 +231,30 @@ pub const MGT = struct {
         };
 
         for (prefix_list) |prefix| {
-            if (!self.canAddToken() and !self.token_to_id.contains(prefix)) break;
+            if (!self.canAddToken() and !self.token_to_id.contains(prefix)) continue;
             const id = self.token_to_id.get(prefix) orelse try self.addToken(prefix);
             const key = self.id_to_token.get(id) orelse return error.InvalidData;
             try self.prefixes.put(key, id);
         }
 
         for (suffix_list) |suffix| {
-            if (!self.canAddToken() and !self.token_to_id.contains(suffix)) break;
+            if (!self.canAddToken() and !self.token_to_id.contains(suffix)) continue;
             const id = self.token_to_id.get(suffix) orelse try self.addToken(suffix);
             const key = self.id_to_token.get(id) orelse return error.InvalidData;
             try self.suffixes.put(key, id);
         }
 
-        try self.rebuildSortedMorphemes();
+        self.rebuildMorphemeLengths();
     }
 
-    fn rebuildSortedMorphemes(self: *MGT) !void {
-        self.sorted_prefix_keys.clearRetainingCapacity();
-        var pit = self.prefixes.iterator();
-        while (pit.next()) |entry| {
-            try self.sorted_prefix_keys.append(entry.key_ptr.*);
-        }
-
-        std.mem.sort([]const u8, self.sorted_prefix_keys.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.lessThan);
-
+    fn rebuildMorphemeLengths(self: *MGT) void {
         self.max_prefix_len = 0;
-        for (self.sorted_prefix_keys.items) |key| {
-            self.max_prefix_len = @max(self.max_prefix_len, key.len);
-        }
-
-        self.sorted_suffix_keys.clearRetainingCapacity();
-        var sit = self.suffixes.iterator();
-        while (sit.next()) |entry| {
-            try self.sorted_suffix_keys.append(entry.key_ptr.*);
-        }
-
-        std.mem.sort([]const u8, self.sorted_suffix_keys.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.lessThan);
+        var prefixes = self.prefixes.keyIterator();
+        while (prefixes.next()) |key| self.max_prefix_len = @max(self.max_prefix_len, key.len);
 
         self.max_suffix_len = 0;
-        for (self.sorted_suffix_keys.items) |key| {
-            self.max_suffix_len = @max(self.max_suffix_len, key.len);
-        }
+        var suffixes = self.suffixes.keyIterator();
+        while (suffixes.next()) |key| self.max_suffix_len = @max(self.max_suffix_len, key.len);
     }
 
     pub fn deinit(self: *MGT) void {
@@ -369,8 +265,6 @@ pub const MGT = struct {
         self.roots.deinit();
         self.bpe_pairs.deinit();
         self.anchors.deinit();
-        self.sorted_prefix_keys.deinit();
-        self.sorted_suffix_keys.deinit();
         self.byte_token_values.deinit();
         self.bpe_work_tokens.deinit();
         self.bpe_output_tokens.deinit();
@@ -448,28 +342,11 @@ pub const MGT = struct {
         return sequence_len;
     }
 
-    fn truncateUtf8Input(text: []const u8, maximum_bytes: usize) []const u8 {
-        const length = @min(text.len, maximum_bytes);
-        var boundary = length;
-        while (boundary > 0 and boundary < text.len and (text[boundary] & 0xC0) == 0x80) {
-            boundary -= 1;
-        }
-        return text[0..boundary];
-    }
-
-    /// Span of one word inside an input text.
     const WordSpan = struct {
         start: usize,
         end: usize,
     };
 
-    /// Returns the next `[start, end)` span the encoder treats as a word and
-    /// advances `position` past it.
-    ///
-    /// Whitespace, punctuation and known special tokens separate words, and the
-    /// same UTF-8 validation the encoder applies is used here. Root mining walks
-    /// the corpus with this function, which is what makes the mined stems agree
-    /// with the fragments the encoder looks up at training time.
     fn nextWordSpan(self: *const MGT, text: []const u8, position: *usize) ?WordSpan {
         var cursor = position.*;
 
@@ -533,25 +410,45 @@ pub const MGT = struct {
         try self.emitToken(tid, byte_pos, out_tokens, out_anchors);
     }
 
-    fn appendBPEOrUnknown(self: *MGT, slice: []const u8, byte_pos: usize, out_tokens: *std.ArrayList(u32), out_anchors: ?*std.ArrayList(usize)) !void {
+    fn appendBPEOrUnknown(
+        self: *MGT,
+        slice: []const u8,
+        byte_pos: usize,
+        out_tokens: *std.ArrayList(u32),
+        out_anchors: ?*std.ArrayList(usize),
+        token_limit: usize,
+    ) !void {
         if (slice.len == 0) return;
 
-        try self.encodeBPEInto(slice, &self.bpe_output_tokens);
+        try self.encodeBPEInto(slice, &self.bpe_output_tokens, token_limit - out_tokens.items.len);
 
         if (self.bpe_output_tokens.items.len == 0) {
             try self.appendUnknownForSlice(slice, byte_pos, out_tokens, out_anchors);
             return;
         }
 
+        var position = byte_pos;
         for (self.bpe_output_tokens.items) |tid| {
-            try self.emitToken(tid, byte_pos, out_tokens, out_anchors);
+            try self.emitToken(tid, position, out_tokens, out_anchors);
+            if (self.byte_token_values.contains(tid) or tid == SPECIAL_TOKENS.UNK) {
+                position += 1;
+            } else {
+                const surface = self.id_to_token.get(tid) orelse return error.InvalidData;
+                position += surface.len;
+            }
         }
     }
 
-    fn encodeInternal(self: *MGT, text: []const u8, out_tokens: *std.ArrayList(u32), out_anchors: ?*std.ArrayList(usize)) !void {
+    fn encodeInternal(
+        self: *MGT,
+        text: []const u8,
+        out_tokens: *std.ArrayList(u32),
+        out_anchors: ?*std.ArrayList(usize),
+        token_limit: usize,
+    ) !void {
         var i: usize = 0;
 
-        while (i < text.len) {
+        while (i < text.len and out_tokens.items.len < token_limit) {
             if (self.getKnownSpecialTokenLen(text, i)) |special_len| {
                 const special_token = text[i .. i + special_len];
                 const tid = self.token_to_id.get(special_token) orelse return error.InvalidData;
@@ -563,16 +460,10 @@ pub const MGT = struct {
             if (isWhitespace(text[i])) {
                 const whitespace = text[i .. i + 1];
 
-                // Whitespace falls back to the byte-pair encoder so that a
-                // space, tab or newline is represented by its byte token when
-                // the vocabulary has no dedicated token for it. Emitting the
-                // unknown token here would collapse every separator in the
-                // corpus into a single symbol and destroy the information the
-                // model needs to learn word boundaries.
                 if (self.token_to_id.get(whitespace)) |tid| {
                     try self.emitToken(tid, i, out_tokens, out_anchors);
                 } else {
-                    try self.appendBPEOrUnknown(whitespace, i, out_tokens, out_anchors);
+                    try self.appendBPEOrUnknown(whitespace, i, out_tokens, out_anchors, token_limit);
                 }
 
                 i += 1;
@@ -585,7 +476,7 @@ pub const MGT = struct {
                 if (self.token_to_id.get(punctuation)) |tid| {
                     try self.emitToken(tid, i, out_tokens, out_anchors);
                 } else {
-                    try self.appendBPEOrUnknown(punctuation, i, out_tokens, out_anchors);
+                    try self.appendBPEOrUnknown(punctuation, i, out_tokens, out_anchors, token_limit);
                 }
 
                 i += 1;
@@ -607,19 +498,17 @@ pub const MGT = struct {
             if (word_end == i) {
                 const char_len = safeUtf8SequenceLenAt(text, i);
                 if (char_len == 0 or char_len > text.len - i) return error.InvalidData;
-                try self.appendBPEOrUnknown(text[i .. i + char_len], i, out_tokens, out_anchors);
+                try self.appendBPEOrUnknown(text[i .. i + char_len], i, out_tokens, out_anchors, token_limit);
                 i += char_len;
                 continue;
             }
 
             const word = text[i..word_end];
 
-            if (self.token_to_id.get(word)) |tid| {
+            if (self.getSurfaceToken(word)) |tid| {
                 try self.emitToken(tid, i, out_tokens, out_anchors);
             } else if (!try self.morphDecompose(word, i, out_tokens, out_anchors)) {
-                // Only words that cannot be explained by a known prefix, root
-                // and suffix combination fall through to the subword layer.
-                try self.subwordSplitInto(word, i, out_tokens, out_anchors);
+                try self.subwordSplitInto(word, i, out_tokens, out_anchors, token_limit);
             }
 
             i = word_end;
@@ -627,7 +516,7 @@ pub const MGT = struct {
     }
 
     pub fn encode(self: *MGT, text: []const u8, out_tokens: *std.ArrayList(u32)) !void {
-        try self.encodeInternal(text, out_tokens, null);
+        try self.encodeInternal(text, out_tokens, null, std.math.maxInt(usize));
     }
 
     pub fn encodeBounded(
@@ -636,33 +525,9 @@ pub const MGT = struct {
         max_tokens: usize,
         out_tokens: *std.ArrayList(u32),
     ) !void {
-        if (max_tokens == 0) return;
-        const max_bytes = std.math.mul(usize, max_tokens, 4) catch return error.InputTooLarge;
-        const bounded = truncateUtf8Input(text, max_bytes);
-        const original_len = out_tokens.items.len;
-        try self.encodeInternal(bounded, out_tokens, null);
-        if (out_tokens.items.len - original_len > max_tokens) {
-            out_tokens.shrinkRetainingCapacity(original_len + max_tokens);
-        }
-    }
-
-    fn binarySearchString(sorted: []const []const u8, target: []const u8) bool {
-        var lo: usize = 0;
-        var hi: usize = sorted.len;
-
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-
-            if (std.mem.lessThan(u8, sorted[mid], target)) {
-                lo = mid + 1;
-            } else if (std.mem.lessThan(u8, target, sorted[mid])) {
-                hi = mid;
-            } else {
-                return true;
-            }
-        }
-
-        return false;
+        const token_limit = std.math.add(usize, out_tokens.items.len, max_tokens) catch return error.InputTooLarge;
+        try self.encodeInternal(text, out_tokens, null, token_limit);
+        if (out_tokens.items.len > token_limit) out_tokens.shrinkRetainingCapacity(token_limit);
     }
 
     fn findLongestPrefix(self: *MGT, word: []const u8) ?struct { prefix: []const u8, len: usize } {
@@ -697,14 +562,6 @@ pub const MGT = struct {
         return null;
     }
 
-    /// Splits the longest known affixes off `word`.
-    ///
-    /// The split is the single definition of a morphological decomposition in
-    /// this tokenizer: the encoder and the root miner both use it, so a stem
-    /// that is mined from the corpus is exactly the stem the encoder will look
-    /// up later. A word without a known prefix or suffix, a word shorter than
-    /// four bytes, or a word whose stem would be shorter than two bytes has no
-    /// split.
     fn splitAffixes(self: *MGT, word: []const u8) ?AffixSplit {
         if (word.len < 4) return null;
 
@@ -733,11 +590,8 @@ pub const MGT = struct {
     fn morphDecompose(self: *MGT, word: []const u8, word_start: usize, out_tokens: *std.ArrayList(u32), out_anchors: ?*std.ArrayList(usize)) !bool {
         const split = self.splitAffixes(word) orelse return false;
 
-        // Every part is resolved before the first token is emitted, so a word
-        // is either decomposed completely or not at all. A partial emission
-        // would desynchronise the token stream from the input text.
         const root = word[split.root_start..split.root_end];
-        const root_tid = self.token_to_id.get(root) orelse return false;
+        const root_tid = self.getSurfaceToken(root) orelse return false;
 
         var prefix_tid: ?u32 = null;
         if (split.prefix_len > 0) {
@@ -764,16 +618,11 @@ pub const MGT = struct {
 
     fn addByteToken(self: *MGT, byte: u8) !u32 {
         if (self.byte_token_ids[byte]) |existing| return existing;
-        if (!self.allow_dynamic_tokens) return SPECIAL_TOKENS.UNK;
+        if (!self.allow_dynamic_tokens or !self.canAddToken()) return SPECIAL_TOKENS.UNK;
 
         var buffer: [16]u8 = undefined;
         const byte_string = try std.fmt.bufPrint(&buffer, "<{x:0>2}>", .{byte});
-        const id = try self.addToken(byte_string);
-
-        try self.byte_token_values.put(id, byte);
-        self.byte_token_ids[byte] = id;
-
-        return id;
+        return self.addToken(byte_string);
     }
 
     fn addToken(self: *MGT, token: []const u8) !u32 {
@@ -781,8 +630,11 @@ pub const MGT = struct {
             return existing;
         }
 
-        if (!self.canAddToken()) {
-            return error.VocabularyFull;
+        if (!self.canAddToken()) return error.VocabularyFull;
+        if (token.len == 0) return error.InvalidData;
+        const byte_value = byteLabelValue(token);
+        if (byte_value) |byte| {
+            if (self.byte_token_ids[byte] != null) return error.InvalidData;
         }
 
         const id = self.next_token_id;
@@ -796,7 +648,10 @@ pub const MGT = struct {
         try self.id_to_token.put(id, token_copy);
         errdefer _ = self.id_to_token.remove(id);
 
+        if (byte_value) |byte| try self.byte_token_values.put(id, byte);
+        errdefer _ = self.byte_token_values.remove(id);
         try self.allocated_strings.append(token_copy);
+        if (byte_value) |byte| self.byte_token_ids[byte] = id;
         self.next_token_id = next_id;
         self.max_token_len = @max(self.max_token_len, token_copy.len);
 
@@ -808,8 +663,6 @@ pub const MGT = struct {
         if (self.token_to_id.contains(token) or self.id_to_token.contains(id)) {
             return error.InvalidData;
         }
-
-        errdefer self.allocator.free(token);
 
         try self.token_to_id.put(token, id);
         errdefer _ = self.token_to_id.remove(token);
@@ -825,32 +678,21 @@ pub const MGT = struct {
         self.max_token_len = @max(self.max_token_len, token.len);
     }
 
-    fn getCanonicalTokenForLoad(self: *MGT, raw: []u8, id: u32) ![]const u8 {
-        if (self.id_to_token.get(id)) |canonical| {
-            if (!mem.eql(u8, canonical, raw)) return error.InvalidData;
-            self.allocator.free(raw);
-            return canonical;
-        }
-
-        if (self.token_to_id.get(raw)) |existing_id| {
-            if (existing_id != id) return error.InvalidData;
-            const canonical = self.id_to_token.get(existing_id) orelse return error.InvalidData;
-            self.allocator.free(raw);
-            return canonical;
-        }
-
-        try self.adoptTokenWithId(raw, id);
-        return self.id_to_token.get(id) orelse return error.InvalidData;
+    fn canonicalToken(self: *const MGT, raw: []const u8, id: u32) ![]const u8 {
+        const canonical = self.id_to_token.get(id) orelse return error.InvalidData;
+        if (!mem.eql(u8, canonical, raw)) return error.InvalidData;
+        return canonical;
     }
 
-    /// Encodes one fragment with the trained byte-pair merges and appends the
-    /// resulting token ids to `out`. The working structures live on the
-    /// tokenizer, so steady-state encoding performs no heap allocation and the
-    /// merge cache is reused for the whole fragment instead of one hash map per
-    /// merge pass.
-    fn encodeBPEInto(self: *MGT, text: []const u8, out: *std.ArrayList(u32)) !void {
+    fn encodeBPEInto(self: *MGT, text: []const u8, out: *std.ArrayList(u32), max_tokens: usize) !void {
         out.clearRetainingCapacity();
         if (text.len == 0) return;
+        if (self.bpe_pairs.count() == 0) {
+            for (text[0..@min(max_tokens, text.len)]) |byte| {
+                try out.append(self.byte_token_ids[byte] orelse try self.addByteToken(byte));
+            }
+            return;
+        }
 
         const current = &self.bpe_work_tokens;
         current.clearRetainingCapacity();
@@ -925,15 +767,14 @@ pub const MGT = struct {
             current.shrinkRetainingCapacity(write);
         }
 
-        try out.appendSlice(current.items);
+        try out.appendSlice(current.items[0..@min(max_tokens, current.items.len)]);
     }
 
-    /// Returns an owned token slice for one fragment.
     fn encodeBPE(self: *MGT, text: []const u8) ![]u32 {
         var owned = std.ArrayList(u32).init(self.allocator);
         errdefer owned.deinit();
         try owned.ensureTotalCapacity(text.len);
-        try self.encodeBPEInto(text, &owned);
+        try self.encodeBPEInto(text, &owned, std.math.maxInt(usize));
         return owned.toOwnedSlice();
     }
 
@@ -948,23 +789,23 @@ pub const MGT = struct {
             try validateAllocationCount(u32, text.len);
             total_tokens = std.math.add(usize, total_tokens, text.len) catch return error.CorpusTooLarge;
         }
-        try validateAllocationCount(u32, total_tokens);
+        if (total_tokens > no_node) return error.CorpusTooLarge;
+        try validateAllocationCount(BpeNode, total_tokens);
     }
 
-    /// Returns true when `text` has the exact shape of a byte-token label.
-    fn isByteLabelText(text: []const u8) bool {
-        if (text.len != 4) return false;
-        if (text[0] != '<' or text[3] != '>') return false;
-        _ = std.fmt.parseInt(u8, text[1..3], 16) catch return false;
-        return true;
+    fn byteLabelValue(text: []const u8) ?u8 {
+        if (text.len != 4 or text[0] != '<' or text[3] != '>') return null;
+        if (!std.ascii.isHex(text[1]) or !std.ascii.isHex(text[2])) return null;
+        return std.fmt.parseInt(u8, text[1..3], 16) catch null;
     }
 
-    /// Appends the raw text a token stands for.
-    ///
-    /// Byte tokens are stored as `<xx>` labels, so a byte-pair merge must be
-    /// materialised from the bytes those labels represent. Concatenating the
-    /// labels instead would register tokens whose text is `<74><74>` rather
-    /// than `tt`, which would then decode to the label instead of the bytes.
+    fn getSurfaceToken(self: *const MGT, text: []const u8) ?u32 {
+        if (text.len > self.max_token_len) return null;
+        const id = self.token_to_id.get(text) orelse return null;
+        if (self.byte_token_values.contains(id)) return null;
+        return id;
+    }
+
     fn appendSurfaceText(self: *const MGT, token_id: u32, out: *std.ArrayList(u8)) !void {
         if (self.byte_token_values.get(token_id)) |byte| {
             try out.append(byte);
@@ -988,34 +829,14 @@ pub const MGT = struct {
         return next_priority;
     }
 
-    /// Mines the stems of the corpus and registers them as morphological roots.
-    ///
-    /// The pass counts every word, splits it with the same affix inventory the
-    /// encoder uses and accumulates the frequency of the stem that remains.
-    /// Stems that occur at least `minimum_frequency` times are then registered
-    /// in frequency order (ties broken by the stem text, so the outcome is
-    /// independent of hash-map iteration order). A stem that is already a
-    /// vocabulary token becomes a root immediately; other stems are added as
-    /// tokens while `token_budget` and the vocabulary capacity allow it.
-    ///
-    /// Every registered stem is also an anchor, which is what makes the
-    /// morphological layer observable outside this file: the anchor set is
-    /// saved with the vocabulary, can be exported as a token list and marks the
-    /// token positions the encoder reports through `tokenizeWithAnchors`.
     pub fn mineRoots(self: *MGT, corpus: []const []const u8, token_budget: usize, minimum_frequency: u64) !RootMiningStats {
         if (self.root_evidence != .auto) {
             return self.mineRootsWithEvidence(corpus, token_budget, minimum_frequency, self.root_evidence);
         }
 
-        // `auto` first asks the strict rule. A corpus that proves a paradigm is
-        // the common case on natural text and the strict result is kept as is.
         const strict = try self.mineRootsWithEvidence(corpus, token_budget, minimum_frequency, .paradigm);
         if (strict.candidate_stems > 0) return strict;
 
-        // No stem could be proven productive, so the strict rule has no signal
-        // to work with and the lenient rule decides. The fallback is recorded
-        // rather than hidden: callers report it, and a run that used it is
-        // distinguishable from a run that simply found no stems at all.
         const lenient = try self.mineRootsWithEvidence(corpus, token_budget, minimum_frequency, .frequency);
         var stats = lenient;
         stats.fell_back = true;
@@ -1023,7 +844,6 @@ pub const MGT = struct {
         return stats;
     }
 
-    /// Runs one mining pass with an explicit evidence rule.
     fn mineRootsWithEvidence(
         self: *MGT,
         corpus: []const []const u8,
@@ -1040,9 +860,6 @@ pub const MGT = struct {
             return stats;
         }
 
-        // The frequency tables are transient: they are released before the
-        // merge trainer starts, so the transient allocator returns their pages
-        // instead of holding them for the rest of the run.
         const allocator = transientAllocator();
 
         var word_frequencies = std.StringHashMap(u64).init(allocator);
@@ -1059,10 +876,6 @@ pub const MGT = struct {
             }
         }
 
-        // One pass over the distinct words collects the paradigm evidence of
-        // every candidate stem. Whole words that carry no affix are only
-        // recorded as supporting evidence; a stem is mined from the affixed
-        // words that contain it.
         var stem_evidence_table = std.StringHashMap(StemEvidence).init(allocator);
         defer stem_evidence_table.deinit();
 
@@ -1070,11 +883,9 @@ pub const MGT = struct {
         while (word_iterator.next()) |entry| {
             const word = entry.key_ptr.*;
             const frequency = entry.value_ptr.*;
-            if (frequency < minimum_frequency) continue;
-
             if (self.splitAffixes(word)) |split| {
                 const stem = word[split.root_start..split.root_end];
-                if (stem.len < minimum_stem_bytes) continue;
+                if (stem.len < minimum_stem_bytes or byteLabelValue(stem) != null) continue;
 
                 const prefix_id: u32 = if (split.prefix_len == 0)
                     absent_affix
@@ -1088,18 +899,8 @@ pub const MGT = struct {
                 const stem_entry = try stem_evidence_table.getOrPut(stem);
                 if (!stem_entry.found_existing) stem_entry.value_ptr.* = .{};
                 stem_entry.value_ptr.frequency = std.math.add(u64, stem_entry.value_ptr.frequency, frequency) catch return error.FrequencyOverflow;
-                stem_entry.value_ptr.from_affixed = true;
                 stem_entry.value_ptr.addSignature((@as(u64, prefix_id) << 32) | @as(u64, suffix_id));
                 continue;
-            }
-
-            // A word with no known affix at all proves that its text is a word
-            // in its own right, which is exactly the evidence a stem needs to
-            // be considered productive.
-            if (self.findLongestPrefix(word) == null and self.findLongestSuffix(word) == null) {
-                const stem_entry = try stem_evidence_table.getOrPut(word);
-                if (!stem_entry.found_existing) stem_entry.value_ptr.* = .{};
-                stem_entry.value_ptr.standalone = true;
             }
         }
 
@@ -1113,8 +914,8 @@ pub const MGT = struct {
 
         var evidence_iterator = stem_evidence_table.iterator();
         while (evidence_iterator.next()) |entry| {
-            const stem_evidence = entry.value_ptr.*;
-            if (!stem_evidence.from_affixed) continue;
+            var stem_evidence = entry.value_ptr.*;
+            stem_evidence.standalone = word_frequencies.contains(entry.key_ptr.*);
             if (stem_evidence.frequency < minimum_frequency) continue;
             if (entry.key_ptr.*.len < minimum_stem_bytes) continue;
             if (evidence == .paradigm and !stem_evidence.isProductive()) continue;
@@ -1127,9 +928,6 @@ pub const MGT = struct {
 
         stats.candidate_stems = candidates.items.len;
 
-        // Descending frequency, and the smaller stem text first when two stems
-        // are equally frequent. The comparator never depends on the hash-map
-        // layout, so the mined root set is a pure function of the corpus.
         std.mem.sort(Candidate, candidates.items, {}, struct {
             fn lessThan(_: void, a: Candidate, b: Candidate) bool {
                 if (a.frequency != b.frequency) return a.frequency > b.frequency;
@@ -1163,15 +961,6 @@ pub const MGT = struct {
         return stats;
     }
 
-    /// Returns the allocator used for the large, short-lived structures of
-    /// training and mining.
-    ///
-    /// They are allocated and released millions of times during a run. The C
-    /// allocator returns freed pages to the operating system, which keeps
-    /// resident memory flat at roughly the size of the corpus representation;
-    /// the page allocator retains the freed mappings and grows resident memory
-    /// by gigabytes on the same work. Binaries that use this trainer link libc,
-    /// and the page allocator remains the fallback for any libc-free consumer.
     fn transientAllocator() Allocator {
         return if (@import("builtin").link_libc)
             std.heap.c_allocator
@@ -1181,25 +970,17 @@ pub const MGT = struct {
 
     const no_node: u32 = std.math.maxInt(u32);
 
-    /// One token position inside the linked representation of the training
-    /// corpus. Merges splice nodes out of their sequence instead of shifting
-    /// the surrounding bytes, which keeps every merge proportional to the
-    /// number of occurrences it actually rewrites.
     const BpeNode = struct {
         token: u32,
         prev: u32,
         next: u32,
     };
 
-    /// A candidate merge in the frequency queue.
     const BpeCandidate = struct {
         frequency: u64,
         key: u64,
     };
 
-    /// `std.PriorityQueue` pops the element that compares as `.lt` against the
-    /// rest, so a candidate compares as "less" when it must be merged earlier:
-    /// higher frequency first, and the smallest packed pair key to break ties.
     const BpeCandidateOrder = struct {
         fn lessThan(_: BpeCandidateOrder, a: BpeCandidate, b: BpeCandidate) std.math.Order {
             if (a.frequency != b.frequency) return std.math.order(b.frequency, a.frequency);
@@ -1210,18 +991,6 @@ pub const MGT = struct {
 
     const BpeQueue = std.PriorityQueue(BpeCandidate, BpeCandidateOrder, BpeCandidateOrder.lessThan);
 
-    /// Builds the complete vocabulary on `corpus`.
-    ///
-    /// The order is fixed and deterministic: the four special tokens and the
-    /// morphemes are already present when this is called, every byte receives a
-    /// dedicated token, the morphological layer mines the stems of the corpus
-    /// (`mineRoots`, bounded to one eighth of the free capacity), and byte-pair
-    /// merges fill the remaining slots up to `target_vocab_size`.
-    ///
-    /// Pair frequencies are maintained incrementally: every merge only updates
-    /// the pair counts that touch the rewritten positions, so a full training
-    /// pass costs O(corpus) instead of rescanning the whole corpus for each one
-    /// of the tens of thousands of merges.
     pub fn trainBPE(self: *MGT, corpus: []const []const u8, target_vocab_size: u32) !void {
         const configured_target = if (self.max_vocab_size) |limit|
             @min(target_vocab_size, limit)
@@ -1232,10 +1001,6 @@ pub const MGT = struct {
 
         try validateCorpus(corpus);
 
-        // Every byte gets a dedicated token up front so the resulting
-        // vocabulary can encode arbitrary UTF-8 input without falling back to
-        // the unknown token. The set of byte tokens is therefore identical for
-        // every corpus, which keeps vocabulary construction deterministic.
         var byte_index: u32 = 0;
         while (byte_index < 256) : (byte_index += 1) {
             if (self.canAddToken() == false and self.byte_token_ids[byte_index] == null) break;
@@ -1247,11 +1012,6 @@ pub const MGT = struct {
 
         if (self.vocabSize() >= @as(usize, configured_target)) return;
 
-        // The morphological layer reserves a bounded share of the remaining
-        // capacity for the stems of the corpus. Without this pass the affix
-        // inventory would only ever match words whose stem happened to be a
-        // byte-pair merge, and the decomposition branch would stay unused on
-        // real text.
         const remaining_capacity = @as(usize, configured_target) - self.vocabSize();
         const divisor = @max(self.root_capacity_divisor, 1);
         const root_budget = remaining_capacity / divisor;
@@ -1278,7 +1038,7 @@ pub const MGT = struct {
 
             const sequence_start = nodes.items.len;
             for (text, 0..) |byte, index| {
-                const token = self.byte_token_ids[byte] orelse break;
+                const token = self.byte_token_ids[byte] orelse return error.InvalidData;
                 nodes.appendAssumeCapacity(.{
                     .token = token,
                     .prev = if (index == 0) no_node else @intCast(sequence_start + index - 1),
@@ -1359,17 +1119,14 @@ pub const MGT = struct {
             var selected: ?BpeCandidate = null;
 
             while (queue.removeOrNull()) |candidate| {
+                const queued = queued_frequency.get(candidate.key) orelse continue;
+                if (candidate.frequency != queued) continue;
+                _ = queued_frequency.remove(candidate.key);
                 const current = pair_counts.get(candidate.key) orelse 0;
                 if (current < 2) continue;
                 if (current != candidate.frequency) {
-                    // The entry is stale: only re-queue it when the pair grew
-                    // beyond the frequency that is currently registered.
-                    const queued = try queued_frequency.getOrPut(candidate.key);
-                    if (!queued.found_existing) queued.value_ptr.* = 0;
-                    if (current > queued.value_ptr.*) {
-                        queued.value_ptr.* = current;
-                        try queue.add(.{ .frequency = current, .key = candidate.key });
-                    }
+                    try queued_frequency.put(candidate.key, current);
+                    try queue.add(.{ .frequency = current, .key = candidate.key });
                     continue;
                 }
                 selected = candidate;
@@ -1384,11 +1141,7 @@ pub const MGT = struct {
             try self.appendSurfaceText(first_id, &scratch);
             try self.appendSurfaceText(second_id, &scratch);
 
-            // A merge that spells a byte label would be indistinguishable from a
-            // byte token after the vocabulary is reloaded, so it is not
-            // materialised. The pair stays consumed and the next candidate is
-            // considered.
-            if (isByteLabelText(scratch.items)) {
+            if (byteLabelValue(scratch.items) != null) {
                 if (pair_counts.getPtr(candidate.key)) |count| count.* = 0;
                 continue;
             }
@@ -1415,16 +1168,8 @@ pub const MGT = struct {
         pair_counts: *std.AutoHashMap(u64, u64),
         pair_positions: *std.AutoHashMap(u64, std.ArrayList(u32)),
         queue: *BpeQueue,
-        /// Frequency that is currently queued for a pair. A pair is only
-        /// re-queued when its frequency rises above this value, which keeps the
-        /// queue proportional to the number of distinct pair updates instead of
-        /// the number of merged occurrences.
         queued_frequency: *std.AutoHashMap(u64, u64),
-        /// Pairs whose frequency changed during the merge that is in flight.
         touched: *std.ArrayList(u64),
-        /// Occurrence list of the pair being merged. Reused between merges so
-        /// a long run performs two allocations in total instead of one per
-        /// merge.
         occurrence_scratch: *std.ArrayList(u32),
     };
 
@@ -1444,9 +1189,6 @@ pub const MGT = struct {
         try state.touched.append(key);
     }
 
-    /// Queues every pair whose frequency rose during the merge that just
-    /// finished. Calling this once per merge instead of once per occurrence is
-    /// what keeps the queue small on corpora with millions of tokens.
     fn flushTouchedCandidates(state: BpeMergeState) !void {
         for (state.touched.items) |key| {
             const count = state.pair_counts.get(key) orelse 0;
@@ -1478,16 +1220,9 @@ pub const MGT = struct {
         try entry.value_ptr.append(position);
     }
 
-    /// Rewrites every live occurrence of `key` into `merged_id`. The occurrence
-    /// list is detached from the map before it is walked, so registering the
-    /// pairs that appear around the rewritten positions cannot invalidate the
-    /// iterator.
     fn applyBpeMerge(state: BpeMergeState, key: u64, merged_id: u32) !void {
         const removed = state.pair_positions.fetchRemove(key) orelse return;
 
-        // The detached list becomes the scratch buffer and the previous scratch
-        // storage is released, so a training run reuses one buffer for every
-        // merge instead of allocating a fresh one each time.
         var previous_scratch = removed.value;
         defer previous_scratch.deinit();
         std.mem.swap(std.ArrayList(u32), &previous_scratch, state.occurrence_scratch);
@@ -1496,6 +1231,7 @@ pub const MGT = struct {
         const second: u32 = @truncate(key);
         const nodes = state.nodes;
         const occurrences = state.occurrence_scratch.items;
+        if (first == second) std.mem.sort(u32, occurrences, {}, std.sort.asc(u32));
 
         var index: usize = 0;
         while (index < occurrences.len) : (index += 1) {
@@ -1530,9 +1266,6 @@ pub const MGT = struct {
             }
         }
 
-        // No occurrence of the merged pair can survive this rewrite, and the
-        // merge can never recreate it because both merged token strings are
-        // non-empty, so the merged id always differs from both source ids.
         if (state.pair_counts.getPtr(key)) |count| count.* = 0;
 
         state.occurrence_scratch.clearRetainingCapacity();
@@ -1556,7 +1289,7 @@ pub const MGT = struct {
         if (start >= text.len) return 0;
         if (self.max_token_len == 0) return 0;
 
-        const window_end = @min(text.len, start + self.max_token_len);
+        const window_end = start + @min(text.len - start, self.max_token_len);
         var max_len: usize = 0;
         var end = start;
 
@@ -1566,7 +1299,7 @@ pub const MGT = struct {
 
             end += step;
 
-            if (self.token_to_id.contains(text[start..end])) {
+            if (self.getSurfaceToken(text[start..end]) != null) {
                 max_len = end - start;
             }
         }
@@ -1578,14 +1311,6 @@ pub const MGT = struct {
         return self.token_to_id.count();
     }
 
-    /// Sets the root mining policy.
-    ///
-    /// `minimum_frequency` is the corpus frequency a stem needs, and
-    /// `capacity_divisor` bounds the root share of the free vocabulary capacity
-    /// to `1 / capacity_divisor`. Both must be non-zero; a zero divisor would
-    /// let the morphological layer consume the whole vocabulary and leave the
-    /// byte-pair trainer without room for the merges that make the vocabulary
-    /// useful on unseen words.
     pub fn configureRootMining(self: *MGT, policy: RootMiningPolicy) !void {
         if (policy.minimum_frequency == 0) return error.InvalidRootMiningPolicy;
         if (policy.capacity_divisor == 0) return error.InvalidRootMiningPolicy;
@@ -1594,7 +1319,6 @@ pub const MGT = struct {
         self.root_evidence = policy.evidence;
     }
 
-    /// Returns the active root mining policy.
     pub fn rootMiningPolicy(self: *const MGT) RootMiningPolicy {
         return .{
             .minimum_frequency = self.root_min_frequency,
@@ -1603,39 +1327,31 @@ pub const MGT = struct {
         };
     }
 
-    /// Number of stems the morphological layer owns.
     pub fn rootCount(self: *const MGT) usize {
         return self.roots.count();
     }
 
-    /// Number of anchor tokens in the vocabulary.
     pub fn anchorCount(self: *const MGT) usize {
         return self.anchors.count();
     }
 
-    /// Public entry point of the morphological layer.
-    ///
-    /// Decomposes `word` into `[prefix][root][suffix]` and appends the token ids
-    /// to `out_tokens`. Returns false when the word carries no known affix or
-    /// when the remaining stem is not a vocabulary token, in which case nothing
-    /// is appended and the caller falls back to the subword layer.
     pub fn decompose(self: *MGT, word: []const u8, out_tokens: *std.ArrayList(u32)) !bool {
         return self.morphDecompose(word, 0, out_tokens, null);
     }
 
-    /// Writes the anchor tokens as a newline-separated token list.
-    ///
-    /// This is the format the distributed trainer reads through
-    /// `JAIDE_TOKENIZER_ANCHORS`, so a vocabulary trained offline can hand its
-    /// morphological roots to every rank without the binary vocabulary format.
-    /// Tokens are ordered by id, which makes the file byte-identical for
-    /// identical vocabularies.
-    ///
-    /// Returns false, and writes nothing at all, when the vocabulary has no
-    /// anchors: the token-list reader rejects an empty file, so creating one
-    /// would turn a legitimate "this corpus had no productive stems" outcome
-    /// into a startup failure for whoever points the trainer at it.
     pub fn writeAnchorList(self: *MGT, path: []const u8) !bool {
+        if (self.anchors.count() == 0) return false;
+        var output = try std.fs.cwd().atomicFile(path, .{});
+        defer output.deinit();
+        var buffered = std.io.bufferedWriter(output.file.writer());
+        try self.writeAnchors(buffered.writer());
+        try buffered.flush();
+        try output.file.sync();
+        try output.finish();
+        return true;
+    }
+
+    pub fn writeAnchors(self: *MGT, writer: anytype) !void {
         const AnchorItem = struct {
             key: []const u8,
             value: u64,
@@ -1661,24 +1377,10 @@ pub const MGT = struct {
 
         std.mem.sort(AnchorItem, items.items, AnchorContext{}, AnchorContext.lessThan);
 
-        if (items.items.len == 0) return false;
-
-        var file = try core_io.createFilePath(path, .{ .truncate = true });
-        defer file.close();
-
-        var buffered = std.io.bufferedWriter(file.writer());
-        const writer = buffered.writer();
-
         for (items.items) |item| {
-            // A token that contains a newline could not be read back from a
-            // line-oriented token list, so such a vocabulary is rejected
-            // instead of being written in a form that loses tokens.
-            if (std.mem.indexOfScalar(u8, item.key, '\n') != null) return error.InvalidData;
-            try writer.print("{s}\n", .{item.key});
+            if (std.mem.indexOfAny(u8, item.key, "\r\n") != null) return error.InvalidData;
         }
-
-        try buffered.flush();
-        return true;
+        for (items.items) |item| try writer.print("{s}\n", .{item.key});
     }
 
     pub fn addVocabWord(self: *MGT, word: []const u8, is_anchor: bool) !void {
@@ -1705,6 +1407,18 @@ pub const MGT = struct {
 
         if (self.token_to_id.get(word)) |id| {
             if (self.id_to_token.get(id)) |allocated_pointer| {
+                var removed_merges = std.ArrayList(u64).init(self.allocator);
+                defer removed_merges.deinit();
+                var merges = self.bpe_pairs.iterator();
+                while (merges.next()) |entry| {
+                    const key = entry.key_ptr.*;
+                    const left: u32 = @intCast(key >> 32);
+                    const right: u32 = @truncate(key);
+                    if (entry.value_ptr.token_id == id or left == id or right == id) {
+                        removed_merges.append(key) catch return;
+                    }
+                }
+
                 _ = self.token_to_id.remove(word);
                 _ = self.id_to_token.remove(id);
                 _ = self.anchors.remove(word);
@@ -1715,23 +1429,7 @@ pub const MGT = struct {
                 if (self.byte_token_values.fetchRemove(id)) |entry| {
                     self.byte_token_ids[entry.value] = null;
                 }
-
-                var bpe_remove = std.ArrayList(u64).init(self.allocator);
-                defer bpe_remove.deinit();
-
-                var bpe_iterator = self.bpe_pairs.iterator();
-                while (bpe_iterator.next()) |entry| {
-                    const key = entry.key_ptr.*;
-                    const merge = entry.value_ptr.*;
-
-                    if (merge.token_id == id) {
-                        bpe_remove.append(key) catch return;
-                    }
-                }
-
-                for (bpe_remove.items) |key| {
-                    _ = self.bpe_pairs.remove(key);
-                }
+                for (removed_merges.items) |key| _ = self.bpe_pairs.remove(key);
 
                 var index: usize = 0;
                 while (index < self.allocated_strings.items.len) : (index += 1) {
@@ -1748,7 +1446,7 @@ pub const MGT = struct {
             }
         }
 
-        self.rebuildSortedMorphemes() catch {};
+        self.rebuildMorphemeLengths();
     }
 
     fn recomputeMaxTokenLen(self: *MGT) void {
@@ -1760,7 +1458,7 @@ pub const MGT = struct {
     }
 
     pub fn tokenizeWithAnchors(self: *MGT, text: []const u8, out_tokens: *std.ArrayList(u32), out_anchors: *std.ArrayList(usize)) !void {
-        try self.encodeInternal(text, out_tokens, out_anchors);
+        try self.encodeInternal(text, out_tokens, out_anchors, std.math.maxInt(usize));
     }
 
     pub fn detokenize(self: *MGT, tokens: []const u32) ![]u8 {
@@ -1857,11 +1555,16 @@ pub const MGT = struct {
     }
 
     pub fn saveVocab(self: *MGT, path: []const u8) !void {
-        var file = try core_io.createFilePath(path, .{ .truncate = true });
-        defer file.close();
+        var output = try std.fs.cwd().atomicFile(path, .{});
+        defer output.deinit();
+        var buffered = std.io.bufferedWriter(output.file.writer());
+        try self.writeVocab(buffered.writer());
+        try buffered.flush();
+        try output.file.sync();
+        try output.finish();
+    }
 
-        var writer = file.writer();
-
+    pub fn writeVocab(self: *MGT, writer: anytype) !void {
         const TokenItem = struct {
             id: u32,
             token: []const u8,
@@ -1966,100 +1669,105 @@ pub const MGT = struct {
     }
 
     pub fn loadVocab(self: *MGT, path: []const u8) !void {
-        self.reset();
-
-        var file = try core_io.openFilePath(path, .{});
+        const file = try core_io.openFilePath(path, .{});
         defer file.close();
+        var buffered = std.io.bufferedReader(file.reader());
+        try self.readVocab(buffered.reader(), try file.getEndPos());
+    }
 
-        var reader = file.reader();
+    pub fn readVocab(self: *MGT, reader: anytype, byte_length: u64) !void {
+        var loaded = initEmpty(self.allocator, self.max_vocab_size, self.language);
+        errdefer loaded.deinit();
+        try loaded.configureRootMining(self.rootMiningPolicy());
+
+        var bounded = std.io.limitedReader(reader, byte_length);
+        try loaded.readVocabContents(&bounded);
+        if (bounded.bytes_left != 0) return error.InvalidData;
+
+        self.deinit();
+        self.* = loaded;
+    }
+
+    fn readVocabString(self: *MGT, bounded: anytype, trailer_size: u64) ![]u8 {
+        const reader = bounded.reader();
+        const length = try reader.readInt(u32, .little);
+        if (length == 0 or @as(u64, length) + trailer_size > bounded.bytes_left) {
+            return error.InvalidData;
+        }
+        const buffer = try self.allocator.alloc(u8, length);
+        errdefer self.allocator.free(buffer);
+        try reader.readNoEof(buffer);
+        return buffer;
+    }
+
+    fn readMorphemeMap(self: *MGT, map: *std.StringHashMap(u32), bounded: anytype) !void {
+        const reader = bounded.reader();
+        const count = try reader.readInt(u32, .little);
+        if (count > self.vocabSize()) return error.InvalidData;
+        for (0..count) |_| {
+            const buffer = try self.readVocabString(bounded, @sizeOf(u32));
+            defer self.allocator.free(buffer);
+            const id = try reader.readInt(u32, .little);
+            const canonical = try self.canonicalToken(buffer, id);
+            const entry = try map.getOrPut(canonical);
+            if (entry.found_existing) return error.InvalidData;
+            entry.value_ptr.* = id;
+        }
+    }
+
+    fn readVocabContents(self: *MGT, bounded: anytype) !void {
+        const reader = bounded.reader();
         const token_count = try reader.readInt(u32, .little);
-
+        if (token_count < 4 or @as(u64, token_count) * 9 > bounded.bytes_left) {
+            return error.InvalidData;
+        }
         if (self.max_vocab_size) |limit| {
             if (token_count > limit) return error.VocabularyFull;
         }
 
-        var token_index: u32 = 0;
-        while (token_index < token_count) : (token_index += 1) {
-            const word_len = try reader.readInt(u32, .little);
-            const word_buffer = try self.allocator.alloc(u8, @as(usize, word_len));
-            var word_owned = true;
-            errdefer if (word_owned) self.allocator.free(word_buffer);
-
-            try reader.readNoEof(word_buffer);
+        for (0..token_count) |_| {
+            const word = try self.readVocabString(bounded, @sizeOf(u32));
+            errdefer self.allocator.free(word);
             const id = try reader.readInt(u32, .little);
-
-            if (id == std.math.maxInt(u32) or
-                self.token_to_id.contains(word_buffer) or
-                self.id_to_token.contains(id))
-            {
-                return error.InvalidData;
-            }
-
-            try self.adoptTokenWithId(word_buffer, id);
-            word_owned = false;
+            try self.adoptTokenWithId(word, id);
         }
+
+        const specials = [_][]const u8{ "[PAD]", "[UNK]", "[BOS]", "[EOS]" };
+        for (specials, 0..) |token, id| _ = try self.canonicalToken(token, @intCast(id));
 
         const bpe_count = try reader.readInt(u32, .little);
-        var bpe_index: u32 = 0;
-
-        while (bpe_index < bpe_count) : (bpe_index += 1) {
-            const pair_key = try reader.readInt(u64, .little);
+        if (@as(u64, bpe_count) * 16 > bounded.bytes_left) return error.InvalidData;
+        for (0..bpe_count) |_| {
+            const key = try reader.readInt(u64, .little);
             const token_id = try reader.readInt(u32, .little);
             const priority = try reader.readInt(u32, .little);
-
-            try self.bpe_pairs.put(pair_key, .{
-                .token_id = token_id,
-                .priority = priority,
-            });
+            const left: u32 = @intCast(key >> 32);
+            const right: u32 = @truncate(key);
+            if (!self.id_to_token.contains(left) or !self.id_to_token.contains(right) or
+                !self.id_to_token.contains(token_id)) return error.InvalidData;
+            const entry = try self.bpe_pairs.getOrPut(key);
+            if (entry.found_existing) return error.InvalidData;
+            entry.value_ptr.* = .{ .token_id = token_id, .priority = priority };
         }
 
-        const ReadStringMap = struct {
-            fn read(self_mgt: *MGT, map: *std.StringHashMap(u32), input_reader: anytype) !void {
-                const count = try input_reader.readInt(u32, .little);
-                var index: u32 = 0;
-
-                while (index < count) : (index += 1) {
-                    const length = try input_reader.readInt(u32, .little);
-                    const buffer = try self_mgt.allocator.alloc(u8, @as(usize, length));
-                    var buffer_owned = true;
-                    errdefer if (buffer_owned) self_mgt.allocator.free(buffer);
-
-                    try input_reader.readNoEof(buffer);
-
-                    const id = try input_reader.readInt(u32, .little);
-                    const canonical = try self_mgt.getCanonicalTokenForLoad(buffer, id);
-                    buffer_owned = false;
-
-                    try map.put(canonical, id);
-                }
-            }
-        };
-
-        try ReadStringMap.read(self, &self.prefixes, reader);
-        try ReadStringMap.read(self, &self.suffixes, reader);
-        try ReadStringMap.read(self, &self.roots, reader);
+        try self.readMorphemeMap(&self.prefixes, bounded);
+        try self.readMorphemeMap(&self.suffixes, bounded);
+        try self.readMorphemeMap(&self.roots, bounded);
 
         const anchor_count = try reader.readInt(u32, .little);
-        var anchor_index: u32 = 0;
-
-        while (anchor_index < anchor_count) : (anchor_index += 1) {
-            const key_len = try reader.readInt(u32, .little);
-            const key_buffer = try self.allocator.alloc(u8, @as(usize, key_len));
-            var key_owned = true;
-            errdefer if (key_owned) self.allocator.free(key_buffer);
-
-            try reader.readNoEof(key_buffer);
-
+        if (anchor_count > token_count) return error.InvalidData;
+        for (0..anchor_count) |_| {
+            const key = try self.readVocabString(bounded, @sizeOf(u64));
+            defer self.allocator.free(key);
             const value = try reader.readInt(u64, .little);
-            if (value > std.math.maxInt(u32)) return error.InvalidData;
-
-            const canonical = try self.getCanonicalTokenForLoad(key_buffer, @intCast(value));
-            key_owned = false;
-
-            try self.anchors.put(canonical, value);
+            const id = std.math.cast(u32, value) orelse return error.InvalidData;
+            const canonical = try self.canonicalToken(key, id);
+            const entry = try self.anchors.getOrPut(canonical);
+            if (entry.found_existing) return error.InvalidData;
+            entry.value_ptr.* = value;
         }
 
-        try self.rebuildSortedMorphemes();
+        self.rebuildMorphemeLengths();
         try self.rebuildByteTokenLookup();
         self.allow_dynamic_tokens = false;
     }
@@ -2070,24 +1778,11 @@ pub const MGT = struct {
 
         var iterator = self.id_to_token.iterator();
         while (iterator.next()) |entry| {
-            const token_string = entry.value_ptr.*;
+            const byte = byteLabelValue(entry.value_ptr.*) orelse continue;
+            if (self.byte_token_ids[byte] != null) return error.InvalidData;
             const id = entry.key_ptr.*;
-
-            if (token_string.len == 4 and
-                token_string[0] == '<' and
-                token_string[3] == '>')
-            {
-                const hex = token_string[1..3];
-
-                if (std.fmt.parseInt(u8, hex, 16)) |byte_value| {
-                    if (self.byte_token_ids[byte_value] != null) {
-                        return error.InvalidData;
-                    }
-
-                    self.byte_token_ids[byte_value] = id;
-                    try self.byte_token_values.put(id, byte_value);
-                } else |_| {}
-            }
+            try self.byte_token_values.put(id, byte);
+            self.byte_token_ids[byte] = id;
         }
     }
 
@@ -2097,26 +1792,24 @@ pub const MGT = struct {
         return SPECIAL_TOKENS.UNK;
     }
 
-    /// Splits an out-of-vocabulary word into known vocabulary tokens and
-    /// byte-pair encoded runs.
-    ///
-    /// The scan alternates between two regimes: while the longest vocabulary
-    /// match at the cursor is non-empty the match is emitted directly, and as
-    /// soon as no vocabulary token starts at the cursor the maximal run without
-    /// any vocabulary match is handed to the byte-pair encoder in one piece, so
-    /// trained merges actually apply across the whole unknown fragment instead
-    /// of being limited to isolated characters.
-    fn subwordSplitInto(self: *MGT, word: []const u8, word_start: usize, out_tokens: *std.ArrayList(u32), out_anchors: ?*std.ArrayList(usize)) !void {
+    fn subwordSplitInto(
+        self: *MGT,
+        word: []const u8,
+        word_start: usize,
+        out_tokens: *std.ArrayList(u32),
+        out_anchors: ?*std.ArrayList(usize),
+        token_limit: usize,
+    ) !void {
         if (word.len == 0) return;
 
         var i: usize = 0;
-        while (i < word.len) {
+        while (i < word.len and out_tokens.items.len < token_limit) {
             const match_len = self.longestMatch(word, i);
 
             if (match_len > 0 and match_len <= word.len - i) {
                 const found_word = word[i .. i + match_len];
 
-                if (self.token_to_id.get(found_word)) |tid| {
+                if (self.getSurfaceToken(found_word)) |tid| {
                     try self.emitToken(tid, word_start + i, out_tokens, out_anchors);
                     i += match_len;
                     continue;
@@ -2136,7 +1829,7 @@ pub const MGT = struct {
                 run_end = i + step;
             }
 
-            try self.appendBPEOrUnknown(word[i..run_end], word_start + i, out_tokens, out_anchors);
+            try self.appendBPEOrUnknown(word[i..run_end], word_start + i, out_tokens, out_anchors, token_limit);
             i = run_end;
         }
     }
@@ -2145,7 +1838,7 @@ pub const MGT = struct {
         var tokens = std.ArrayList(u32).init(self.allocator);
         defer tokens.deinit();
 
-        try self.subwordSplitInto(word, 0, &tokens, null);
+        try self.subwordSplitInto(word, 0, &tokens, null, std.math.maxInt(usize));
         return tokens.toOwnedSlice();
     }
 
@@ -2189,11 +1882,7 @@ pub const MGT = struct {
             }
 
             if (isWhitespace(corpus[i]) or isPunctuation(corpus[i])) {
-                const slice = corpus[i .. i + 1];
-
-                if (self.token_to_id.contains(slice) or
-                    (corpus[i] == ' ' and self.token_to_id.contains(" ")))
-                {
+                if (self.getSurfaceToken(corpus[i .. i + 1]) != null or self.byte_token_ids[corpus[i]] != null) {
                     covered = std.math.add(usize, covered, 1) catch return 0.0;
                 }
 
@@ -2240,7 +1929,7 @@ pub const MGT = struct {
 
             const word = corpus[i..word_end];
 
-            if (self.token_to_id.contains(word)) {
+            if (self.getSurfaceToken(word) != null) {
                 covered = std.math.add(usize, covered, word.len) catch return 0.0;
             } else {
                 var temporary = std.ArrayList(u32).init(self.allocator);
@@ -2342,7 +2031,8 @@ pub const MGT = struct {
             if (std.math.isNan(value) or
                 std.math.isInf(value) or
                 value < 0.0 or
-                value > @as(@TypeOf(value), @floatFromInt(std.math.maxInt(u32))))
+                @as(f64, value) > @as(f64, @floatFromInt(std.math.maxInt(u32))) or
+                @trunc(value) != value)
             {
                 tokens[index] = SPECIAL_TOKENS.UNK;
             } else {

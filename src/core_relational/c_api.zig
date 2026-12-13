@@ -102,13 +102,9 @@ pub const GateType = enum(c_int) {
     PauliZ = 4,
 };
 
-const PerturbationRecord = struct {
-    type: enum { Node, Edge },
-    target_id: []const u8,
-    target_id2: []const u8,
-    old_weight: f64,
-    old_real: f64,
-    old_imag: f64,
+const PerturbationRecord = union(enum) {
+    node: struct { ptr: *Node, old: nsir_core.Qubit, register: *nsir_core.Qubit },
+    edge: struct { ptr: *Edge, old: f64 },
 };
 
 pub const OptimizationStatistics = struct {
@@ -178,6 +174,7 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
     prng: std.Random.DefaultPrng,
     allocator: Allocator,
     statistics: OptimizationStatistics,
+    mutex: std.Thread.Mutex = .{},
 
     const Self = @This();
 
@@ -213,6 +210,8 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
     }
 
     pub fn setConfig(self: *Self, key: []const u8, value: f64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         if (!std.math.isFinite(value)) return false;
         if (std.mem.eql(u8, key, "perturb_edge_prob")) {
             if (value < 0.0 or value > 1.0) return false;
@@ -299,21 +298,14 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
 
     fn proposePerturbation(self: *Self, graph: *SelfSimilarRelationalGraph, records: *ArrayList(PerturbationRecord)) !void {
         records.clearRetainingCapacity();
+        errdefer rollbackPerturbation(records.items);
         var edge_iter = graph.edges.iterator();
         while (edge_iter.next()) |entry| {
             for (entry.value_ptr.items) |*edge| {
                 if (self.prng.random().float(f64) < self.perturb_edge_prob) {
                     const perturbation = (self.prng.random().float(f64) - 0.5) * self.temperature * self.perturb_edge_factor;
-                    try records.append(.{
-                        .type = .Edge,
-                        .target_id = edge.source,
-                        .target_id2 = edge.target,
-                        .old_weight = edge.weight,
-                        .old_real = 0.0,
-                        .old_imag = 0.0,
-                    });
-                    const w = edge.weight + perturbation;
-                    edge.weight = @max(0.0, @min(1.0, w));
+                    try records.append(.{ .edge = .{ .ptr = edge, .old = edge.weight } });
+                    edge.weight = clamp01(edge.weight + perturbation);
                 }
             }
         }
@@ -323,36 +315,26 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
                 const state = entry.value_ptr.qubit.a;
                 const angle = self.prng.random().float(f64) * 2.0 * std.math.pi;
                 const perturbation = self.temperature * self.perturb_node_factor;
-                try records.append(.{
-                    .type = .Node,
-                    .target_id = entry.key_ptr.*,
-                    .target_id2 = "",
-                    .old_weight = 0.0,
-                    .old_real = state.re,
-                    .old_imag = state.im,
-                });
+                const register = graph.quantum_register.getPtr(entry.key_ptr.*) orelse return error.InvalidGraphState;
+                try records.append(.{ .node = .{ .ptr = entry.value_ptr, .old = entry.value_ptr.qubit, .register = register } });
                 const new_real = state.re + perturbation * @cos(angle);
                 const new_imag = state.im + perturbation * @sin(angle);
                 if (std.math.isFinite(new_real) and std.math.isFinite(new_imag)) {
                     entry.value_ptr.qubit = nsir_core.Qubit.init(Complex(f64).init(new_real, new_imag), entry.value_ptr.qubit.b);
+                    register.* = entry.value_ptr.qubit;
                 }
             }
         }
     }
 
-    fn rollbackPerturbation(graph: *SelfSimilarRelationalGraph, records: []const PerturbationRecord) void {
-        for (records) |rec| {
-            if (rec.type == .Edge) {
-                const key = EdgeKey{ .source = rec.target_id, .target = rec.target_id2 };
-                if (graph.edges.getPtr(key)) |list| {
-                    if (list.items.len > 0) {
-                        list.items[0].weight = rec.old_weight;
-                    }
-                }
-            } else if (rec.type == .Node) {
-                if (graph.nodes.getPtr(rec.target_id)) |node| {
-                    node.qubit = nsir_core.Qubit.init(Complex(f64).init(rec.old_real, rec.old_imag), node.qubit.b);
-                }
+    fn rollbackPerturbation(records: []const PerturbationRecord) void {
+        for (records) |record| {
+            switch (record) {
+                .edge => |edge| edge.ptr.weight = edge.old,
+                .node => |node| {
+                    node.ptr.qubit = node.old;
+                    node.register.* = node.old;
+                },
             }
         }
     }
@@ -387,6 +369,8 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
     }
 
     pub fn optimize(self: *Self, graph_ctx: *GraphContext) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         graph_ctx.lock.lock();
         defer graph_ctx.lock.unlock();
         const graph = &graph_ctx.inner;
@@ -420,7 +404,7 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
             } else {
                 self.statistics.recordRejected();
                 stagnation_counter += 1;
-                rollbackPerturbation(graph, perturbation_records.items);
+                rollbackPerturbation(perturbation_records.items);
             }
             self.statistics.current_energy = current_energy;
             self.statistics.temperature = self.temperature;
@@ -440,7 +424,9 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
 
 fn getGlobalAllocator() Allocator {
     const GPA = std.heap.GeneralPurposeAllocator(.{ .thread_safe = true });
-    const gpa_state = struct { var gpa: GPA = .{}; };
+    const gpa_state = struct {
+        var gpa: GPA = .{};
+    };
     return gpa_state.gpa.allocator();
 }
 
@@ -499,15 +485,23 @@ export fn jaide_get_error_string(code: c_int) callconv(.C) [*c]const u8 {
     };
 }
 
-export fn jaide_version_major() callconv(.C) c_int { return VERSION_MAJOR; }
-export fn jaide_version_minor() callconv(.C) c_int { return VERSION_MINOR; }
-export fn jaide_version_patch() callconv(.C) c_int { return VERSION_PATCH; }
+export fn jaide_version_major() callconv(.C) c_int {
+    return VERSION_MAJOR;
+}
+export fn jaide_version_minor() callconv(.C) c_int {
+    return VERSION_MINOR;
+}
+export fn jaide_version_patch() callconv(.C) c_int {
+    return VERSION_PATCH;
+}
 
 export fn jaide_create_graph() callconv(.C) ?*CGraph {
     const allocator = getGlobalAllocator();
     const ctx = allocator.create(GraphContext) catch return null;
-    errdefer allocator.destroy(ctx);
-    const inner_graph = SelfSimilarRelationalGraph.init(allocator) catch return null;
+    const inner_graph = SelfSimilarRelationalGraph.init(allocator) catch {
+        allocator.destroy(ctx);
+        return null;
+    };
     ctx.* = GraphContext{
         .inner = inner_graph,
         .lock = .{},
@@ -656,7 +650,7 @@ export fn jaide_add_edge(
     defer ctx.lock.unlock();
     if (ctx.inner.nodes.get(source_slice) == null or ctx.inner.nodes.get(target_slice) == null) return JAIDE_ERROR_NODE_NOT_FOUND;
     if (std.mem.eql(u8, source_slice, target_slice)) return JAIDE_ERROR_SELF_REFERENCE;
-    var edge = Edge.init(
+    const edge = Edge.init(
         ctx.allocator,
         source_slice,
         target_slice,
@@ -665,10 +659,7 @@ export fn jaide_add_edge(
         Complex(f64).init(0.0, 0.0),
         DEFAULT_EDGE_FRACTAL_DIM,
     ) catch return JAIDE_ERROR_OPERATION_FAILED;
-    ctx.inner.addEdge(source_slice, target_slice, edge) catch {
-        edge.deinit();
-        return JAIDE_ERROR_OPERATION_FAILED;
-    };
+    ctx.inner.addEdge(source_slice, target_slice, edge) catch return JAIDE_ERROR_OPERATION_FAILED;
     return JAIDE_SUCCESS;
 }
 
@@ -918,8 +909,8 @@ export fn jaide_get_optimizer_statistics(
 ) callconv(.C) c_int {
     if (opt == null) return JAIDE_ERROR_NULL_POINTER;
     const internal = opt.?.toInternal();
-    internal.statistics.lock.lock();
-    defer internal.statistics.lock.unlock();
+    internal.mutex.lock();
+    defer internal.mutex.unlock();
     if (out_iterations) |ptr| {
         const it = internal.statistics.iterations_completed;
         ptr.* = @intCast(@min(it, @as(usize, @intCast(std.math.maxInt(c_int)))));
@@ -1156,4 +1147,3 @@ export fn jaide_apply_identity_gate(
 ) callconv(.C) c_int {
     return jaide_apply_gate(graph, node_id, 0);
 }
-

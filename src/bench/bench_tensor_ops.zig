@@ -3,7 +3,7 @@ const deps = @import("deps");
 const core = deps.core_tensor;
 const Tensor = deps.core_tensor.Tensor;
 
-const TENSOR_SIZE: usize = 1 << 22; // 4M elements
+const TENSOR_SIZE: usize = 1 << 22;
 const BENCH_ITERS: usize = 500;
 const BENCH_WARMUP: usize = 50;
 
@@ -19,13 +19,11 @@ fn benchFill(allocator: std.mem.Allocator) !BenchResult {
     var t = try Tensor.init(allocator, &shape);
     defer t.deinit();
 
-    // Warmup
     var w: usize = 0;
     while (w < BENCH_WARMUP) : (w += 1) {
         try t.fill(1.0);
     }
 
-    // Timed
     var timer = try std.time.Timer.start();
     var iter: usize = 0;
     while (iter < BENCH_ITERS) : (iter += 1) {
@@ -52,13 +50,11 @@ fn benchAdd(allocator: std.mem.Allocator) !BenchResult {
     try a.fill(1.0);
     try b.fill(0.001);
 
-    // Warmup
     var w: usize = 0;
     while (w < BENCH_WARMUP) : (w += 1) {
         try a.add(&b);
     }
 
-    // Timed
     var timer = try std.time.Timer.start();
     var iter: usize = 0;
     while (iter < BENCH_ITERS) : (iter += 1) {
@@ -68,7 +64,7 @@ fn benchAdd(allocator: std.mem.Allocator) !BenchResult {
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
     const total_ops = @as(f64, @floatFromInt(TENSOR_SIZE)) * @as(f64, @floatFromInt(BENCH_ITERS));
     const ns_per_elem = @as(f64, @floatFromInt(elapsed_ns)) / total_ops;
-    const bytes = @as(f64, @floatFromInt(TENSOR_SIZE)) * @as(f64, @sizeOf(f32)) * @as(f64, @floatFromInt(BENCH_ITERS));
+    const bytes = 3.0 * @as(f64, @floatFromInt(TENSOR_SIZE)) * @as(f64, @sizeOf(f32)) * @as(f64, @floatFromInt(BENCH_ITERS));
     const elapsed_secs = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     const gb_s = if (elapsed_secs > 0) bytes / elapsed_secs / 1_000_000_000.0 else 0;
 
@@ -85,13 +81,11 @@ fn benchMul(allocator: std.mem.Allocator) !BenchResult {
     try a.fill(1.0);
     try b.fill(1.000001);
 
-    // Warmup
     var w: usize = 0;
     while (w < BENCH_WARMUP) : (w += 1) {
         try a.mul(&b);
     }
 
-    // Timed
     var timer = try std.time.Timer.start();
     var iter: usize = 0;
     while (iter < BENCH_ITERS) : (iter += 1) {
@@ -101,23 +95,14 @@ fn benchMul(allocator: std.mem.Allocator) !BenchResult {
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
     const total_ops = @as(f64, @floatFromInt(TENSOR_SIZE)) * @as(f64, @floatFromInt(BENCH_ITERS));
     const ns_per_elem = @as(f64, @floatFromInt(elapsed_ns)) / total_ops;
-    const bytes = @as(f64, @floatFromInt(TENSOR_SIZE)) * @as(f64, @sizeOf(f32)) * @as(f64, @floatFromInt(BENCH_ITERS));
+    const bytes = 3.0 * @as(f64, @floatFromInt(TENSOR_SIZE)) * @as(f64, @sizeOf(f32)) * @as(f64, @floatFromInt(BENCH_ITERS));
     const elapsed_secs = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     const gb_s = if (elapsed_secs > 0) bytes / elapsed_secs / 1_000_000_000.0 else 0;
 
     return .{ .name = "mul", .total_ms = elapsed_ms, .ns_per_element = ns_per_elem, .gb_per_sec = gb_s };
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer {
-        const status = gpa.deinit();
-        if (status == .leak) {
-            std.debug.print("RESULT: FAIL (memory leak detected)\n", .{});
-        }
-    }
-    const allocator = gpa.allocator();
-
+fn run(allocator: std.mem.Allocator) !void {
     const eff = core.effectiveCpuCount();
     const src = core.cgroupSource();
     std.debug.print("[env] effective_cpu={d} cgroup_source={s}\n", .{ eff, src });
@@ -149,7 +134,13 @@ pub fn main() !void {
     std.debug.print("  ns per element:    {d:.2} ns\n", .{mul_result.ns_per_element});
     std.debug.print("  Bandwidth:         {d:.2} GB/s\n", .{mul_result.gb_per_sec});
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
-
-    std.debug.print("RESULT: PASS\n", .{});
 }
 
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    const result = run(gpa.allocator());
+    const status = gpa.deinit();
+    try result;
+    if (status == .leak) return error.MemoryLeak;
+    std.debug.print("RESULT: PASS\n", .{});
+}

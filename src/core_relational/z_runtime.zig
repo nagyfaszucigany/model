@@ -3100,3 +3100,15 @@ test "activation map destruction releases owned keys" {
         map.get("second-node").?,
     );
 }
+
+const runtime_state = @import("z_runtime_state.zig");
+pub const HistoryEntryType = runtime_state.HistoryEntryType;
+pub const HistoryEntry = runtime_state.HistoryEntry;
+pub const ExecutionAction = runtime_state.ExecutionAction;
+pub const ExecutionHistoryEntry = runtime_state.ExecutionHistoryEntry;
+pub const ZVariable = runtime_state.ZVariable;
+pub const RelationalOperationType = runtime_state.RelationalOperationType;
+pub const VariableState = runtime_state.VariableState;
+pub const SystemState = runtime_state.SystemState;
+pub const GateSpec = runtime_state.GateSpec;
+pub const ZRuntime = runtime_state.ZRuntime;

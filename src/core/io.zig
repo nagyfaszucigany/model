@@ -16,18 +16,12 @@ pub const IoConfig = struct {
     pub const MAX_PATH_LEN: usize = 4096;
 };
 
-/// Opens a path independently of whether the caller supplied an absolute or
-/// working-directory-relative path.  Zig's `cwd()` directory handles only
-/// relative paths, so serialization APIs must dispatch explicitly.
 pub fn openFilePath(path: []const u8, flags: fs.File.OpenFlags) !fs.File {
     if (path.len == 0) return error.InvalidPath;
     if (fs.path.isAbsolute(path)) return fs.openFileAbsolute(path, flags);
     return fs.cwd().openFile(path, flags);
 }
 
-/// Creates or truncates a path independently of whether it is absolute or
-/// working-directory-relative.  Parent directories are deliberately not
-/// created here: callers retain control over persistence layout and errors.
 pub fn createFilePath(path: []const u8, flags: fs.File.CreateFlags) !fs.File {
     if (path.len == 0) return error.InvalidPath;
     if (fs.path.isAbsolute(path)) return fs.createFileAbsolute(path, flags);
@@ -40,9 +34,6 @@ pub fn deleteFilePath(path: []const u8) !void {
     return fs.cwd().deleteFile(path);
 }
 
-/// Renaming requires both paths to be rooted in the same directory namespace.
-/// This helper supports absolute-to-absolute and relative-to-relative moves;
-/// mixed forms are rejected instead of silently resolving the wrong target.
 pub fn renameFilePath(old_path: []const u8, new_path: []const u8) !void {
     if (old_path.len == 0 or new_path.len == 0) return error.InvalidPath;
     const old_is_absolute = fs.path.isAbsolute(old_path);
@@ -719,20 +710,8 @@ pub fn copyFileWithProgress(allocator: Allocator, src: []const u8, dst: []const 
     const src_file = try openFilePath(src, .{});
     defer src_file.close();
 
-    const dst_file = try createFilePath(dst, .{ .truncate = true, .mode = IoConfig.SECURE_FILE_MODE });
-    var dst_closed = false;
-    errdefer {
-        if (!dst_closed) {
-            dst_file.close();
-            dst_closed = true;
-        }
-        fs.cwd().deleteFile(dst) catch {};
-    }
-    defer {
-        if (!dst_closed) {
-            dst_file.close();
-        }
-    }
+    var dst_file = try fs.cwd().atomicFile(dst, .{ .mode = IoConfig.SECURE_FILE_MODE });
+    defer dst_file.deinit();
 
     const stat = try src_file.stat();
     const total_size: u64 = stat.size;
@@ -744,14 +723,15 @@ pub fn copyFileWithProgress(allocator: Allocator, src: []const u8, dst: []const 
     while (true) {
         const n = try src_file.read(buffer);
         if (n == 0) break;
-        try dst_file.writeAll(buffer[0..n]);
+        try dst_file.file.writeAll(buffer[0..n]);
         bytes_copied += n;
         if (progress_callback) |cb| {
             cb(.{ .bytes_copied = bytes_copied, .total_bytes = total_size });
         }
     }
 
-    try dst_file.sync();
+    try dst_file.file.sync();
+    try dst_file.finish();
 }
 
 pub fn moveFile(allocator: Allocator, old: []const u8, new: []const u8) !void {
@@ -880,22 +860,11 @@ pub fn sequentialRead(allocator: Allocator, path: []const u8, chunk_callback: *c
 }
 
 pub fn atomicWrite(path: []const u8, data: []const u8) !void {
-    var temp_buf: [IoConfig.MAX_PATH_LEN + 32]u8 = undefined;
-    const temp_path = std.fmt.bufPrint(&temp_buf, "{s}.tmp.{x}", .{ path, std.crypto.random.int(u64) }) catch return IoError.PathTooLong;
-
-    const file = try createFilePath(temp_path, .{ .mode = IoConfig.SECURE_FILE_MODE });
-    var file_closed = false;
-    errdefer {
-        if (!file_closed) file.close();
-        fs.cwd().deleteFile(temp_path) catch {};
-    }
-
-    try file.writeAll(data);
-    try file.sync();
-    file.close();
-    file_closed = true;
-
-    try fs.cwd().rename(temp_path, path);
+    var file = try fs.cwd().atomicFile(path, .{ .mode = IoConfig.SECURE_FILE_MODE });
+    defer file.deinit();
+    try file.file.writeAll(data);
+    try file.file.sync();
+    try file.finish();
 }
 
 pub fn compareFiles(allocator: Allocator, path1: []const u8, path2: []const u8) !bool {

@@ -1,5 +1,3 @@
-const std = @import("std");
-
 pub const ncclResult_t = enum(c_int) {
     ncclSuccess = 0,
     ncclUnhandledCudaError = 1,
@@ -9,7 +7,7 @@ pub const ncclResult_t = enum(c_int) {
     ncclInvalidUsage = 5,
     ncclRemoteError = 6,
     ncclInProgress = 7,
-    ncclNumResults = 8,
+    _,
 };
 
 pub const ncclDataType_t = enum(c_int) {
@@ -47,7 +45,9 @@ pub const ncclUniqueId = extern struct {
 };
 
 pub extern fn ncclGetUniqueId(uniqueId: *ncclUniqueId) ncclResult_t;
-pub extern fn ncclCommInitRank(comm: **ncclComm, nranks: c_int, commId: ncclUniqueId, rank: c_int) ncclResult_t;
+pub extern fn ncclCommInitRank(comm: *?*ncclComm, nranks: c_int, commId: ncclUniqueId, rank: c_int) ncclResult_t;
+pub extern fn ncclCommGetAsyncError(comm: *ncclComm, async_error: *ncclResult_t) ncclResult_t;
+pub extern fn ncclCommAbort(comm: *ncclComm) ncclResult_t;
 pub extern fn ncclCommDestroy(comm: *ncclComm) ncclResult_t;
 pub extern fn ncclCommFinalize(comm: *ncclComm) ncclResult_t;
 
@@ -67,6 +67,7 @@ pub const CudaError = enum(c_int) {
     cudaSuccess = 0,
     cudaErrorInvalidValue = 1,
     cudaErrorMemoryAllocation = 2,
+    cudaErrorNotReady = 600,
     _,
 };
 
@@ -75,8 +76,9 @@ pub extern fn cudaSetDevice(device: c_int) CudaError;
 pub extern fn cudaMalloc(devPtr: *?*anyopaque, size: usize) CudaError;
 pub extern fn cudaFree(devPtr: ?*anyopaque) CudaError;
 pub extern fn cudaMemcpy(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_int) CudaError;
-pub extern fn cudaStreamCreate(pStream: **anyopaque) CudaError;
+pub extern fn cudaStreamCreate(pStream: *?*anyopaque) CudaError;
 pub extern fn cudaStreamDestroy(stream: *anyopaque) CudaError;
+pub extern fn cudaStreamQuery(stream: *anyopaque) CudaError;
 pub extern fn cudaStreamSynchronize(stream: *anyopaque) CudaError;
 pub extern fn cudaGetErrorString(err: CudaError) [*:0]const u8;
 pub extern fn cudaGetLastError() CudaError;
@@ -86,3 +88,22 @@ pub const cudaMemcpyKind = struct {
     pub const cudaMemcpyDeviceToHost: c_int = 2;
     pub const cudaMemcpyDeviceToDevice: c_int = 3;
 };
+
+pub const CudaContext = opaque {};
+pub const CudaDriverResult = c_int;
+pub const cuda_driver_success: CudaDriverResult = 0;
+pub const cuda_pointer_attribute_context: c_int = 1;
+
+pub extern fn cuCtxGetCurrent(context: *?*CudaContext) CudaDriverResult;
+pub extern fn cuCtxPushCurrent_v2(context: *CudaContext) CudaDriverResult;
+pub extern fn cuCtxPopCurrent_v2(context: *?*CudaContext) CudaDriverResult;
+pub extern fn cuPointerGetAttribute(data: *anyopaque, attribute: c_int, pointer: u64) CudaDriverResult;
+pub extern fn cuMemcpyPeerAsync(
+    dst: u64,
+    dst_context: *CudaContext,
+    src: u64,
+    src_context: *CudaContext,
+    size: usize,
+    stream: *anyopaque,
+) CudaDriverResult;
+pub extern fn cuGetErrorString(result: CudaDriverResult, message: *?[*:0]const u8) CudaDriverResult;

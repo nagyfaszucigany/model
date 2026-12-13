@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import hashlib
 import json
@@ -8,7 +9,7 @@ import shutil
 import signal
 import struct
 import subprocess
-import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,33 +17,49 @@ from typing import Any, Dict, List, Optional, Tuple
 import modal
 
 APP_NAME = "jaide-status-bench"
-LOCAL_PROJECT_DIR = Path(__file__).resolve().parents[1]
+SOURCE_PROJECT_DIR = Path(__file__).resolve().parents[1]
+LOCAL_PROJECT_DIR = SOURCE_PROJECT_DIR if (SOURCE_PROJECT_DIR / "build.zig").is_file() else Path.cwd()
 PROJECT_MOUNT_PATH = Path("/workspace/jaide")
 DATA_MOUNT_PATH = Path("/data")
 CHECKPOINT_MOUNT_PATH = Path("/checkpoints")
 REPORT_MOUNT_PATH = Path("/reports")
 BUILD_MOUNT_PATH = Path("/build_artifacts")
+SOURCE_SUFFIXES = {".zig", ".fut", ".hs"}
+SOURCE_FILENAMES = {"futhark.pkg", "futhark_abi_check.c", "jaide.h"}
+
+
+def _is_build_source(path: Path) -> bool:
+    return (
+        path.is_relative_to("src")
+        and not path.is_relative_to("src/hw/accel/lib")
+        and (path.suffix in SOURCE_SUFFIXES or path.name in SOURCE_FILENAMES)
+    )
+
+
+def _ignore_project_path(path: Path) -> bool:
+    local = LOCAL_PROJECT_DIR / path
+    if local.is_symlink():
+        return True
+    if path.is_relative_to("src") and not path.is_relative_to("src/hw/accel/lib"):
+        return not (_is_build_source(path) or local.is_dir())
+    return path.as_posix() not in {"build.zig", "build.zig.zon", "tokenizer.vocab"}
+
+
+BENCH_OVERRIDES: Dict[str, str] = {}
+
+
+def _setting(name: str, default: str) -> str:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    BENCH_OVERRIDES[name] = value
+    return value
+
+
 TOKENIZER_SOURCE_PATH = Path(
-    os.environ.get("JAIDE_BENCH_TOKENIZER_SOURCE_PATH", "/workspace/jaide/tokenizer.vocab")
+    _setting("JAIDE_BENCH_TOKENIZER_SOURCE_PATH", "/workspace/jaide/tokenizer.vocab")
 )
-
-IGNORE_PATTERNS = [
-    ".git",
-    ".zig-cache",
-    ".venv",
-    ".venv-modal",
-    "__pycache__",
-    "*.o",
-    "*.a",
-    "*.bin",
-    ".local",
-    ".cache",
-    ".upm",
-    ".pythonlibs",
-    ".config",
-]
-
-GPU_SPEC = os.environ.get("JAIDE_BENCH_GPU", "B200:1")
+GPU_SPEC = _setting("JAIDE_BENCH_GPU", "B200:1")
 
 
 def _gpu_count_from_spec(spec: str) -> int:
@@ -58,106 +75,78 @@ def _gpu_count_from_spec(spec: str) -> int:
     return count
 
 ALLOCATED_GPU_COUNT = _gpu_count_from_spec(GPU_SPEC)
-TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_TIMEOUT", "86400"))
-CPU_TIMEOUT_SEC = int(os.environ.get("JAIDE_CPU_TIMEOUT", "14400"))
-PRETOKENIZE_TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_PRETOKENIZE_TIMEOUT", "7200"))
-PRETOKENIZE_STALL_TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_PRETOKENIZE_STALL", "300"))
-VOCAB_TRAIN_TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_VOCAB_TIMEOUT", "1800"))
-VOCAB_CORPUS_BYTES = int(os.environ.get("JAIDE_BENCH_VOCAB_CORPUS_BYTES", "10485760"))
-# Root mining criterion of the morphological layer: "paradigm" only accepts a
-# stem that the corpus shows in more than one shape, "frequency" accepts every
-# stem that reaches JAIDE_VOCAB_MIN_ROOT_FREQUENCY, and "auto" (the default)
-# applies the strict rule and falls back to the lenient one only when the corpus
-# proves no paradigm at all. A corpus of repeated fixed phrases therefore still
-# gets a working morphological layer, while natural text never sees a stem that
-# was mined from a single truncation.
-VOCAB_ROOT_EVIDENCE = os.environ.get("JAIDE_BENCH_VOCAB_ROOT_EVIDENCE", "auto")
+TIMEOUT_SEC = int(_setting("JAIDE_BENCH_TIMEOUT", "86400"))
+CPU_TIMEOUT_SEC = int(_setting("JAIDE_CPU_TIMEOUT", "14400"))
+PRETOKENIZE_TIMEOUT_SEC = int(_setting("JAIDE_BENCH_PRETOKENIZE_TIMEOUT", "7200"))
+PRETOKENIZE_STALL_TIMEOUT_SEC = int(_setting("JAIDE_BENCH_PRETOKENIZE_STALL", "300"))
+VOCAB_TRAIN_TIMEOUT_SEC = int(_setting("JAIDE_BENCH_VOCAB_TIMEOUT", "1800"))
+VOCAB_CORPUS_BYTES = int(_setting("JAIDE_BENCH_VOCAB_CORPUS_BYTES", "10485760"))
+
+
+VOCAB_ROOT_EVIDENCE = _setting("JAIDE_BENCH_VOCAB_ROOT_EVIDENCE", "auto")
 if VOCAB_ROOT_EVIDENCE not in ("auto", "paradigm", "frequency"):
     raise ValueError(
         "A JAIDE_BENCH_VOCAB_ROOT_EVIDENCE csak 'auto', 'paradigm' vagy 'frequency' lehet"
     )
-BUILD_TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_BUILD_TIMEOUT", "7200"))
-CPU_REQUEST = float(os.environ.get("JAIDE_BENCH_CPU_REQUEST", "32.0"))
-CPU_LIMIT = float(os.environ.get("JAIDE_BENCH_CPU_LIMIT", "32.0"))
-MEMORY_REQUEST_MB = int(os.environ.get("JAIDE_BENCH_MEMORY_REQUEST", "131072"))
-MEMORY_LIMIT_MB = int(os.environ.get("JAIDE_BENCH_MEMORY_LIMIT", "131072"))
-MODEL_DIM = int(os.environ.get("JAIDE_BENCH_MODEL_DIM", "8192"))
-NUM_LAYERS = int(os.environ.get("JAIDE_BENCH_LAYERS", "24"))
-BATCH_SIZE = int(os.environ.get("JAIDE_BENCH_BATCH", "32"))
-EPOCHS = int(os.environ.get("JAIDE_BENCH_EPOCHS", "1"))
-SAMPLE_CAP = int(os.environ.get("JAIDE_BENCH_SAMPLE_CAP", "50000"))
-MAX_SEQ_LEN = int(os.environ.get("JAIDE_BENCH_MAX_SEQ_LEN", "256"))
-LEARNING_RATE = os.environ.get("JAIDE_BENCH_LR", "0.0003")
-REASONING_CYCLES = int(os.environ.get("JAIDE_BENCH_REASONING_CYCLES", "1"))
-RELATIONAL_PASS_INTERVAL = int(os.environ.get("JAIDE_BENCH_RELATIONAL_PASS_INTERVAL", "1000"))
-JAIDE_RELATIONAL_FAST = os.environ.get("JAIDE_RELATIONAL_FAST", "1")
-NUM_GPUS = int(os.environ.get("JAIDE_BENCH_NUM_GPUS", str(ALLOCATED_GPU_COUNT)))
-RECONSTRUCTION_ALPHA = os.environ.get("JAIDE_BENCH_RECONSTRUCTION_ALPHA", "0.3")
-PHASE_A_STEPS = int(os.environ.get("JAIDE_BENCH_PHASE_A_STEPS", "500"))
-PHASE_B_STEPS = int(os.environ.get("JAIDE_BENCH_PHASE_B_STEPS", "2000"))
-SHUFFLE_TARGET_CONTROL = os.environ.get("JAIDE_BENCH_SHUFFLE_TARGET_CONTROL", "0")
-TARGET_SOURCE_FROZEN = os.environ.get("JAIDE_BENCH_TARGET_SOURCE_FROZEN", "1")
-SPECTRAL_DEPTH_COMPENSATION = os.environ.get("JAIDE_BENCH_SPECTRAL_DEPTH_COMPENSATION", "1")
-INFERENCE_STARTUP_TIMEOUT_SEC = int(os.environ.get("JAIDE_INFERENCE_STARTUP_TIMEOUT", "600"))
-MASTER_ADDR = os.environ.get("JAIDE_BENCH_MASTER_ADDR", "127.0.0.1")
-MASTER_PORT = os.environ.get("JAIDE_BENCH_MASTER_PORT", "29500")
-NCCL_DEBUG = os.environ.get("JAIDE_BENCH_NCCL_DEBUG", "WARN")
+BUILD_TIMEOUT_SEC = int(_setting("JAIDE_BENCH_BUILD_TIMEOUT", "7200"))
+CPU_REQUEST = float(_setting("JAIDE_BENCH_CPU_REQUEST", "32.0"))
+CPU_LIMIT = float(_setting("JAIDE_BENCH_CPU_LIMIT", "32.0"))
+MEMORY_REQUEST_MB = int(_setting("JAIDE_BENCH_MEMORY_REQUEST", "131072"))
+MEMORY_LIMIT_MB = int(_setting("JAIDE_BENCH_MEMORY_LIMIT", "131072"))
+MODEL_DIM = int(_setting("JAIDE_BENCH_MODEL_DIM", "8192"))
+NUM_LAYERS = int(_setting("JAIDE_BENCH_LAYERS", "24"))
+BATCH_SIZE = int(_setting("JAIDE_BENCH_BATCH", "32"))
+EPOCHS = int(_setting("JAIDE_BENCH_EPOCHS", "1"))
+SAMPLE_CAP = int(_setting("JAIDE_BENCH_SAMPLE_CAP", "50000"))
+MAX_SEQ_LEN = int(_setting("JAIDE_BENCH_MAX_SEQ_LEN", "256"))
+LEARNING_RATE = _setting("JAIDE_BENCH_LR", "0.0003")
+REASONING_CYCLES = int(_setting("JAIDE_BENCH_REASONING_CYCLES", "1"))
+RELATIONAL_PASS_INTERVAL = int(_setting("JAIDE_BENCH_RELATIONAL_PASS_INTERVAL", "1000"))
+JAIDE_RELATIONAL_FAST = _setting("JAIDE_RELATIONAL_FAST", "1")
+NUM_GPUS = int(_setting("JAIDE_BENCH_NUM_GPUS", str(ALLOCATED_GPU_COUNT)))
+RECONSTRUCTION_ALPHA = _setting("JAIDE_BENCH_RECONSTRUCTION_ALPHA", "0.3")
+PHASE_A_STEPS = int(_setting("JAIDE_BENCH_PHASE_A_STEPS", "500"))
+PHASE_B_STEPS = int(_setting("JAIDE_BENCH_PHASE_B_STEPS", "2000"))
+SHUFFLE_TARGET_CONTROL = _setting("JAIDE_BENCH_SHUFFLE_TARGET_CONTROL", "0")
+TARGET_SOURCE_FROZEN = _setting("JAIDE_BENCH_TARGET_SOURCE_FROZEN", "1")
+SPECTRAL_DEPTH_COMPENSATION = _setting("JAIDE_BENCH_SPECTRAL_DEPTH_COMPENSATION", "1")
+INFERENCE_STARTUP_TIMEOUT_SEC = int(_setting("JAIDE_INFERENCE_STARTUP_TIMEOUT", "600"))
+MASTER_ADDR = _setting("JAIDE_BENCH_MASTER_ADDR", "127.0.0.1")
+MASTER_PORT = _setting("JAIDE_BENCH_MASTER_PORT", "29500")
+NCCL_DEBUG = _setting("JAIDE_BENCH_NCCL_DEBUG", "WARN")
 MASTER_IS_LOOPBACK = MASTER_ADDR in {"127.0.0.1", "localhost", "::1"}
-NCCL_IB_DISABLE = os.environ.get("JAIDE_BENCH_NCCL_IB_DISABLE", "1" if MASTER_IS_LOOPBACK else "0")
-NCCL_SOCKET_IFNAME = os.environ.get("JAIDE_BENCH_NCCL_SOCKET_IFNAME", "lo" if MASTER_IS_LOOPBACK else "^lo,docker")
-CUDA_DEVICE_ORDER = os.environ.get("JAIDE_BENCH_CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-DATASET_PATH = "/data/dataset/finephrase_bench.jsonl"
-TOKEN_DATASET_PATH = "/data/dataset/finephrase_bench.bin"
-CHECKPOINT_PATH = os.environ.get("JAIDE_BENCH_CHECKPOINT_PATH", "/checkpoints/tokenizer.vocab")
-VOCAB_SIZE = int(os.environ.get("JAIDE_BENCH_VOCAB_SIZE", "32000"))
-SPECTRAL_NORM_TARGET = os.environ.get("JAIDE_BENCH_SPECTRAL_NORM_TARGET", "0.9")
-SPECTRAL_POWER_ITERATIONS = int(os.environ.get("JAIDE_BENCH_SPECTRAL_POWER_ITERATIONS", "10"))
-SEED_OFFSET = int(os.environ.get("JAIDE_BENCH_SEED_OFFSET", "0"))
-GRAD_MEAN = os.environ.get("JAIDE_BENCH_GRAD_MEAN", "true")
-NORMALIZED_GRADIENT_FLOW = os.environ.get("JAIDE_BENCH_NORMALIZED_GRADIENT_FLOW", "true")
-GRADIENT_CLIP_NORM = os.environ.get("JAIDE_BENCH_GRADIENT_CLIP_NORM", "1.0")
-SFD_TRUST_RATIO = os.environ.get("JAIDE_BENCH_SFD_TRUST_RATIO", "0.1")
-SFD_WEIGHT_FLOOR = os.environ.get("JAIDE_BENCH_SFD_WEIGHT_FLOOR", "0.001")
-SPECTRAL_INTERVAL = int(os.environ.get("JAIDE_BENCH_SPECTRAL_INTERVAL", "100"))
-LOGDET_WEIGHT = os.environ.get("JAIDE_BENCH_LOGDET_WEIGHT", "-0.001")
-CLIP_MIN = os.environ.get("JAIDE_BENCH_CLIP_MIN", "-5.0")
-CLIP_MAX = os.environ.get("JAIDE_BENCH_CLIP_MAX", "5.0")
-CHECKPOINT_VERSION = int(os.environ.get("JAIDE_BENCH_CHECKPOINT_VERSION", "7"))
-CHECKPOINT_INTERVAL_EPOCHS = int(os.environ.get("JAIDE_BENCH_CHECKPOINT_INTERVAL_EPOCHS", "5"))
-RESUME_CHECKPOINT = os.environ.get("JAIDE_BENCH_RESUME_CHECKPOINT", "")
-NCU_ENABLE = os.environ.get("JAIDE_BENCH_NCU", "0") == "1"
-FORCE_REBUILD = os.environ.get("JAIDE_BENCH_FORCE_REBUILD", "1") == "1"
-SKIP_PREP = os.environ.get("JAIDE_BENCH_SKIP_PREP", "0") == "1"
-RUN_MODE = os.environ.get("JAIDE_BENCH_RUN_MODE", "all").strip().lower()
-INIT_DEADLINE_SEC = int(os.environ.get("JAIDE_BENCH_INIT_DEADLINE", "1800"))
-IDLE_WATCHDOG_SEC = int(os.environ.get("JAIDE_BENCH_IDLE_WATCHDOG", "900"))
-SKIP_KNOWLEDGE_GRAPH = os.environ.get("JAIDE_BENCH_SKIP_KNOWLEDGE_GRAPH", "1")
-GRAPH_CHUNK_SIZE = os.environ.get("JAIDE_BENCH_GRAPH_CHUNK_SIZE", "4096")
-INIT_SPECTRAL_ITERS = os.environ.get("JAIDE_BENCH_INIT_SPECTRAL_ITERS", "0")
-
-SOURCE_FINGERPRINT_PATHS = (
-    "src/hw/accel/main.fut",
-    "src/hw/accel/futhark_kernels.fut",
-    "src/hw/accel/accel_interface.zig",
-    "src/hw/accel/futhark_bindings.zig",
-    "src/hw/accel/cuda_bindings.zig",
-    "src/hw/accel/gpu_memory.zig",
-    "src/hw/accel/compact_batch.zig",
-    "src/hw/accel/futhark_abi_check.c",
-    "src/hw/accel/tensor_core_matmul.zig",
-    "src/distributed/distributed_trainer_futhark.zig",
-    "src/tokenizer/mgt.zig",
-    "src/tools/pretokenize.zig",
-    "src/tools/train_vocab.zig",
-    "src/tools/dataset_text.zig",
-    "src/pretokenize_main.zig",
-    "src/train_vocab_main.zig",
-    "src/distributed/checkpoint_envelope.zig",
-    "src/distributed/nccl_bindings.zig",
-    "src/main_distributed_futhark.zig",
-    "src/api/inference_server.zig",
-    "build.zig",
-)
+NCCL_IB_DISABLE = _setting("JAIDE_BENCH_NCCL_IB_DISABLE", "1" if MASTER_IS_LOOPBACK else "0")
+NCCL_SOCKET_IFNAME = _setting("JAIDE_BENCH_NCCL_SOCKET_IFNAME", "lo" if MASTER_IS_LOOPBACK else "^lo,docker")
+CUDA_DEVICE_ORDER = _setting("JAIDE_BENCH_CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+DATASET_PATH = _setting("JAIDE_BENCH_DATASET_PATH", "/data/dataset/finephrase_bench.jsonl")
+TOKEN_DATASET_PATH = _setting("JAIDE_BENCH_TOKEN_DATASET_PATH", str(Path(DATASET_PATH).with_suffix(".bin")))
+PRETOKENIZE_WORKERS = int(_setting("JAIDE_BENCH_PRETOKENIZE_WORKERS", "16"))
+CHECKPOINT_PATH = _setting("JAIDE_BENCH_CHECKPOINT_PATH", "/checkpoints/tokenizer.vocab")
+VOCAB_SIZE = int(_setting("JAIDE_BENCH_VOCAB_SIZE", "32000"))
+SPECTRAL_NORM_TARGET = _setting("JAIDE_BENCH_SPECTRAL_NORM_TARGET", "0.9")
+SPECTRAL_POWER_ITERATIONS = int(_setting("JAIDE_BENCH_SPECTRAL_POWER_ITERATIONS", "10"))
+SEED_OFFSET = int(_setting("JAIDE_BENCH_SEED_OFFSET", "0"))
+GRAD_MEAN = _setting("JAIDE_BENCH_GRAD_MEAN", "true")
+NORMALIZED_GRADIENT_FLOW = _setting("JAIDE_BENCH_NORMALIZED_GRADIENT_FLOW", "true")
+GRADIENT_CLIP_NORM = _setting("JAIDE_BENCH_GRADIENT_CLIP_NORM", "1.0")
+SFD_TRUST_RATIO = _setting("JAIDE_BENCH_SFD_TRUST_RATIO", "0.1")
+SFD_WEIGHT_FLOOR = _setting("JAIDE_BENCH_SFD_WEIGHT_FLOOR", "0.001")
+SPECTRAL_INTERVAL = int(_setting("JAIDE_BENCH_SPECTRAL_INTERVAL", "100"))
+LOGDET_WEIGHT = _setting("JAIDE_BENCH_LOGDET_WEIGHT", "-0.001")
+CLIP_MIN = _setting("JAIDE_BENCH_CLIP_MIN", "-5.0")
+CLIP_MAX = _setting("JAIDE_BENCH_CLIP_MAX", "5.0")
+CHECKPOINT_VERSION = int(_setting("JAIDE_BENCH_CHECKPOINT_VERSION", "7"))
+CHECKPOINT_INTERVAL_EPOCHS = int(_setting("JAIDE_BENCH_CHECKPOINT_INTERVAL_EPOCHS", "5"))
+RESUME_CHECKPOINT = _setting("JAIDE_BENCH_RESUME_CHECKPOINT", "")
+NCU_ENABLE = _setting("JAIDE_BENCH_NCU", "0") == "1"
+FORCE_REBUILD = _setting("JAIDE_BENCH_FORCE_REBUILD", "1") == "1"
+SKIP_PREP = _setting("JAIDE_BENCH_SKIP_PREP", "0") == "1"
+RUN_MODE = _setting("JAIDE_BENCH_RUN_MODE", "all").strip().lower()
+INIT_DEADLINE_SEC = int(_setting("JAIDE_BENCH_INIT_DEADLINE", "1800"))
+IDLE_WATCHDOG_SEC = int(_setting("JAIDE_BENCH_IDLE_WATCHDOG", "900"))
+SKIP_KNOWLEDGE_GRAPH = _setting("JAIDE_BENCH_SKIP_KNOWLEDGE_GRAPH", "1")
+GRAPH_CHUNK_SIZE = _setting("JAIDE_BENCH_GRAPH_CHUNK_SIZE", "4096")
+INIT_SPECTRAL_ITERS = _setting("JAIDE_BENCH_INIT_SPECTRAL_ITERS", "0")
 
 app = modal.App(APP_NAME)
 
@@ -179,17 +168,20 @@ image = (
         "libnccl2 libnccl-dev opencl-headers ocl-icd-opencl-dev jq",
         "rm -rf /var/lib/apt/lists/*",
     )
-    .pip_install("pyarrow", "requests", "zstandard")
     .run_commands(
         "mkdir -p /opt",
         "curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz "
-        "| tar -xJ -C /opt",
+        "-o /tmp/zig.tar.xz",
+        "echo '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  /tmp/zig.tar.xz' | sha256sum -c -",
+        "tar -xJf /tmp/zig.tar.xz -C /opt",
+        "rm /tmp/zig.tar.xz",
         "ln -sf /opt/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig",
         "zig version",
     )
     .run_commands(
         "curl -fsSL https://github.com/diku-dk/futhark/releases/download/v0.26.4/"
         "futhark-0.26.4-linux-x86_64.tar.xz -o /tmp/futhark.tar.xz",
+        "echo 'bd07eba4c8f2b39ed7b494bf880a3fc5fe46254cd0cabd8ca1a63e5cf240f300  /tmp/futhark.tar.xz' | sha256sum -c -",
         "mkdir -p /opt/futhark",
         "tar -xJf /tmp/futhark.tar.xz -C /opt/futhark --strip-components=1",
         "ln -sf /opt/futhark/bin/futhark /usr/local/bin/futhark",
@@ -201,16 +193,14 @@ image = (
         {
             "PATH": "/opt/zig-x86_64-linux-0.14.1:/opt/futhark/bin:"
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "LD_LIBRARY_PATH": "/usr/local/cuda/lib64:/usr/local/cuda/lib64/stubs",
-            "HF_HOME": "/data/hf_home",
-            "HF_DATASETS_CACHE": "/data/hf_datasets_cache",
-            "HF_XET_HIGH_PERFORMANCE": "1",
+            "LD_LIBRARY_PATH": "/usr/local/cuda/lib64:/usr/local/nvidia/lib64:/usr/local/nvidia/lib",
+            **BENCH_OVERRIDES,
         }
     )
     .add_local_dir(
         str(LOCAL_PROJECT_DIR),
         remote_path=str(PROJECT_MOUNT_PATH),
-        ignore=IGNORE_PATTERNS,
+        ignore=_ignore_project_path,
     )
 )
 
@@ -229,17 +219,16 @@ def _safe_unlink(path: Path) -> None:
 
 def _source_fingerprint(root: Path = LOCAL_PROJECT_DIR) -> str:
     digest = hashlib.sha256()
-    digest.update(b"zig-0.14.1\n")
-    digest.update(b"futhark-0.26.4-cuda-sm100\n")
-    digest.update(b"checkpoint-v7\n")
-    digest.update(b"rsf-coupling-2-stack-only\n")
-    for relative in SOURCE_FINGERPRINT_PATHS:
-        path = root / relative
-        digest.update(relative.encode("utf-8"))
+    digest.update(b"zig-0.14.1;futhark-0.26.4;cuda-12.8.1;ReleaseSafe\n")
+    sources = [root / "build.zig", root / "build.zig.zon"]
+    sources.extend(
+        path for path in (root / "src").rglob("*")
+        if path.is_file() and _is_build_source(path.relative_to(root))
+    )
+    for path in sorted(sources):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
         digest.update(b"\0")
-        if path.is_file():
-            digest.update(path.read_bytes())
-        digest.update(b"\n")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -249,12 +238,12 @@ def _fingerprint_sidecar(path: Path) -> Path:
 
 def _write_fingerprint(path: Path, fingerprint: str) -> None:
     sidecar = _fingerprint_sidecar(path)
-    sidecar.write_text(fingerprint + "\n", encoding="utf-8")
+    _write_bytes_atomic(sidecar, (fingerprint + "\n").encode("utf-8"))
 
 
 def _fingerprint_matches(path: Path, fingerprint: str) -> bool:
     sidecar = _fingerprint_sidecar(path)
-    if not sidecar.is_file():
+    if not path.is_file() or path.stat().st_size == 0 or not sidecar.is_file():
         return False
     try:
         stored = sidecar.read_text(encoding="utf-8").strip()
@@ -266,19 +255,17 @@ def _fingerprint_matches(path: Path, fingerprint: str) -> bool:
 def _find_latest_binary(name: str, fingerprint: Optional[str] = None) -> Optional[Path]:
     if not BUILD_MOUNT_PATH.exists():
         return None
-    candidates: List[Path] = []
+    candidates = []
     for path in BUILD_MOUNT_PATH.rglob(name):
         try:
             if path.is_file() and path.stat().st_size > 0:
                 if fingerprint is not None and not _fingerprint_matches(path, fingerprint):
                     continue
-                candidates.append(path)
+                candidates.append((path.stat().st_mtime_ns, path.as_posix(), path))
         except OSError:
             continue
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: (p.stat().st_mtime_ns, str(p)), reverse=True)
-    return candidates[0]
+    newest = max(candidates, default=None)
+    return newest[-1] if newest is not None else None
 
 
 def _classify_training_failure(output: str, timed_out: bool, init_seen: bool) -> str:
@@ -313,25 +300,20 @@ def _clear_rank_coordination_files(nccl_id_path: str) -> None:
 
 
 def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
+    except ProcessLookupError:
+        proc.poll()
         return
     try:
-        proc.wait(timeout=10)
-        return
+        proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        return
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=5)
 
 
 def _run(
@@ -340,7 +322,6 @@ def _run(
     env: Optional[Dict[str, str]] = None,
     check: bool = True,
     timeout: int = 900,
-    input_bytes: Optional[bytes] = None,
 ) -> Tuple[int, str, float]:
     if timeout <= 0:
         raise ValueError("Az időkorlátnak pozitívnak kell lennie")
@@ -349,73 +330,41 @@ def _run(
     _log(f">>> {' '.join(cmd)}  (munkakönyvtár={cwd})")
     t0 = time.monotonic()
     deadline = t0 + timeout
-    stdin_mode = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
+    output = bytearray()
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        stdin=stdin_mode,
+        stdin=subprocess.DEVNULL,
         bufsize=0,
         start_new_session=True,
     )
-    if proc.stdout is None:
-        _terminate_process_group(proc)
-        raise RuntimeError("A folyamat szabványos kimeneti csöve nem jött létre")
-    if input_bytes is not None:
-        if proc.stdin is None:
-            _terminate_process_group(proc)
-            raise RuntimeError("A folyamat szabványos bemeneti csöve nem jött létre")
-        try:
-            proc.stdin.write(input_bytes)
-            proc.stdin.flush()
-        finally:
-            proc.stdin.close()
-    selector = selectors.DefaultSelector()
-    selector.register(proc.stdout, selectors.EVENT_READ)
-    output_chunks: List[bytes] = []
-    timed_out = False
     try:
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                _terminate_process_group(proc)
-                break
-            if proc.poll() is not None:
-                remaining = proc.stdout.read()
-                if remaining:
-                    print(remaining.decode("utf-8", errors="replace"), end="", flush=True)
-                    output_chunks.append(remaining)
-                break
-            events = selector.select(timeout=max(0.0, min(1.0, deadline - now)))
-            for key, _ in events:
-                try:
+        assert proc.stdout is not None
+        with proc.stdout, selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while selector.get_map() or proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=bytes(output))
+                for key, _ in selector.select(timeout=min(1.0, remaining)):
                     chunk = os.read(key.fd, 65536)
-                except OSError:
-                    chunk = b""
-                if not chunk:
-                    try:
+                    if chunk:
+                        output.extend(chunk)
+                        print(chunk.decode("utf-8", errors="replace"), end="", flush=True)
+                    else:
                         selector.unregister(key.fileobj)
-                    except Exception:
-                        pass
-                    continue
-                print(chunk.decode("utf-8", errors="replace"), end="", flush=True)
-                output_chunks.append(chunk)
-        if proc.poll() is None:
-            proc.wait()
-    finally:
-        selector.close()
-        proc.stdout.close()
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
     dt = time.monotonic() - t0
-    out = b"".join(output_chunks).decode("utf-8", errors="replace")
-    _log(f"<<< kilépési kód={proc.returncode}  időtartam={dt:.2f}s")
-    if timed_out:
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out.encode("utf-8"))
-    if check and proc.returncode != 0:
-        raise SystemExit(f"A parancs hibával fejeződött be (kód={proc.returncode}): {' '.join(cmd)}")
-    return int(proc.returncode or 0), out, dt
+    rc = proc.wait()
+    _log(f"<<< kilépési kód={rc}  időtartam={dt:.2f}s")
+    if check and rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, output=bytes(output))
+    return rc, output.decode("utf-8", errors="replace"), dt
 
 
 def _run_multirank(
@@ -437,125 +386,103 @@ def _run_multirank(
         raise ValueError("A parancs nem lehet üres")
 
     _log(f">>> több-GPU futtatás {' '.join(cmd)} GPU-szám={num_gpus} (munkakönyvtár={cwd})")
-    t0 = time.monotonic()
-    deadline = t0 + timeout
-
+    t0 = last_output = time.monotonic()
     _clear_rank_coordination_files(nccl_id_path)
-
-    rank_envs: List[Dict[str, str]] = []
-    for rank_index in range(num_gpus):
-        rank_env = base_env.copy()
-        rank_env["WORLD_SIZE"] = str(num_gpus)
-        rank_env["RANK"] = str(rank_index)
-        rank_env["LOCAL_RANK"] = str(rank_index)
-        rank_env["JAIDE_NCCL_ID_PATH"] = nccl_id_path
-        rank_envs.append(rank_env)
-
     procs: List[subprocess.Popen[Any]] = []
-    fd_to_rank: Dict[int, int] = {}
-    output_chunks: List[bytes] = []
-    selector = selectors.DefaultSelector()
-    timed_out = False
-    last_output = time.monotonic()
+    rank_buffers = [bytearray() for _ in range(num_gpus)]
+    output_chunks: List[str] = []
     init_seen = False
     stall_reason = None
+    failed_rank = None
+
+    def emit(rank: int, data: bytes) -> None:
+        nonlocal init_seen
+        decoded = data.decode("utf-8", errors="replace")
+        init_seen = init_seen or init_marker in decoded
+        line = f"[GPU-{rank}] {decoded}"
+        output_chunks.append(line)
+        print(line, end="", flush=True)
 
     try:
-        for rank_index in range(num_gpus):
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                env=rank_envs[rank_index],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                bufsize=0,
-                start_new_session=True,
-            )
-            if proc.stdout is None:
+        with selectors.DefaultSelector() as selector:
+            for rank in range(num_gpus):
+                rank_env = dict(
+                    base_env,
+                    WORLD_SIZE=str(num_gpus),
+                    RANK=str(rank),
+                    LOCAL_RANK=str(rank),
+                    JAIDE_NCCL_ID_PATH=nccl_id_path,
+                )
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    env=rank_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    bufsize=0,
+                    start_new_session=True,
+                )
                 procs.append(proc)
-                for started in procs:
-                    _terminate_process_group(started)
-                raise RuntimeError(f"A(z) {rank_index}. rangú folyamat kimeneti csöve nem jött létre")
-            procs.append(proc)
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            fd_to_rank[proc.stdout.fileno()] = rank_index
+                assert proc.stdout is not None
+                selector.register(proc.stdout, selectors.EVENT_READ, rank)
 
-        open_streams = num_gpus
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                stall_reason = "global_timeout"
-                for proc in procs:
-                    _terminate_process_group(proc)
-                break
-            if not init_seen and init_deadline_sec is not None and (now - t0) >= init_deadline_sec:
-                timed_out = True
-                stall_reason = "init_deadline"
-                for proc in procs:
-                    _terminate_process_group(proc)
-                break
-            if idle_watchdog_sec is not None and (now - last_output) >= idle_watchdog_sec:
-                timed_out = True
-                stall_reason = "idle_watchdog"
-                for proc in procs:
-                    _terminate_process_group(proc)
-                break
-
-            if open_streams == 0 and all(proc.poll() is not None for proc in procs):
-                break
-
-            events = selector.select(timeout=max(0.05, min(1.0, deadline - now)))
-            if not events:
-                if open_streams == 0 and all(proc.poll() is not None for proc in procs):
+            while selector.get_map() or any(proc.poll() is None for proc in procs):
+                now = time.monotonic()
+                deadlines = {"global_timeout": t0 + timeout}
+                if not init_seen and init_deadline_sec is not None:
+                    deadlines["init_deadline"] = t0 + init_deadline_sec
+                if idle_watchdog_sec is not None:
+                    deadlines["idle_watchdog"] = last_output + idle_watchdog_sec
+                watchdog = min(deadlines, key=deadlines.__getitem__)
+                remaining = deadlines[watchdog] - now
+                if remaining <= 0:
+                    stall_reason = watchdog
                     break
-                continue
-
-            for key, _ in events:
-                rank_index = fd_to_rank.get(key.fd, -1)
-                try:
+                for key, _ in selector.select(timeout=min(1.0, remaining)):
+                    rank = key.data
                     chunk = os.read(key.fd, 65536)
-                except OSError:
-                    chunk = b""
-                if not chunk:
-                    try:
+                    if not chunk:
                         selector.unregister(key.fileobj)
-                    except Exception:
-                        pass
-                    open_streams -= 1
-                    continue
-                last_output = now
-                decoded = chunk.decode("utf-8", errors="replace")
-                if init_marker in decoded:
-                    init_seen = True
-                prefix = f"[GPU-{rank_index}] ".encode("utf-8")
-                for line in chunk.splitlines(keepends=True):
-                    output_chunks.append(prefix + line)
-                for line in chunk.splitlines(keepends=True):
-                    sys.stdout.buffer.write(prefix + line)
-                sys.stdout.buffer.flush()
-
-        for proc in procs:
-            if proc.poll() is None:
-                proc.wait()
+                        if rank_buffers[rank]:
+                            emit(rank, bytes(rank_buffers[rank]) + b"\n")
+                            rank_buffers[rank].clear()
+                        continue
+                    last_output = time.monotonic()
+                    rank_buffers[rank].extend(chunk)
+                    lines = rank_buffers[rank].split(b"\n")
+                    rank_buffers[rank] = lines.pop()
+                    for line in lines:
+                        emit(rank, line + b"\n")
+                open_ranks = {key.data for key in selector.get_map().values()}
+                failed_rank = next(
+                    (rank for rank, proc in enumerate(procs)
+                     if proc.poll() not in (0, None) and rank not in open_ranks),
+                    None,
+                )
+                if failed_rank is not None:
+                    break
     finally:
-        selector.close()
-        for proc in procs:
-            if proc.stdout:
-                try:
+        try:
+            for rank, proc in enumerate(procs):
+                if stall_reason or failed_rank is not None or proc.poll() is None:
+                    _terminate_process_group(proc)
+                if proc.stdout is not None:
                     proc.stdout.close()
-                except OSError:
-                    pass
+                if rank_buffers[rank]:
+                    emit(rank, bytes(rank_buffers[rank]) + b"\n")
+        finally:
+            _clear_rank_coordination_files(nccl_id_path)
 
     dt = time.monotonic() - t0
-    combined_out = b"".join(output_chunks).decode("utf-8", errors="replace")
+    combined_out = "".join(output_chunks)
     returncodes = [proc.returncode for proc in procs]
-    failures = [int(code) for code in returncodes if code not in (None, 0)]
-    combined_rc = 0 if not failures else max(failures)
-    classification = _classify_training_failure(combined_out, timed_out, init_seen)
+    combined_rc = next((code for code in returncodes if code), 0)
+    if failed_rank is not None:
+        combined_rc = procs[failed_rank].returncode
+    classification = _classify_training_failure(combined_out, stall_reason is not None, init_seen)
     _log(f"<<< több-GPU futtatás GPU-szám={num_gpus} kódok={returncodes} időtartam={dt:.2f}s class={classification} init_seen={init_seen} stall={stall_reason}")
-    if timed_out:
+    if stall_reason is not None:
         raise RuntimeError(
             f"training_watchdog class={classification} stall={stall_reason} init_seen={init_seen}\n{combined_out}"
         )
@@ -570,13 +497,59 @@ def _write_report(report_dir: Path, name: str, content: str) -> None:
     _log(f"Jelentés elmentve: {fp}")
 
 
-def _count_nonempty_lines(path: Path) -> int:
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _corpus_fingerprint(path: Path, limit: int) -> Tuple[str, int]:
+    digest = hashlib.sha256()
     count = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if line.strip():
-                count += 1
-    return count
+    with path.open("rb") as source:
+        for line in source:
+            if not line.strip(b" \t\n\r"):
+                continue
+            digest.update(line)
+            count += 1
+            if count == limit:
+                break
+    return digest.hexdigest(), count
+
+
+def _dataset_signature(source_fp: str) -> Dict[str, Any]:
+    corpus_digest, sample_count = _corpus_fingerprint(Path(DATASET_PATH), SAMPLE_CAP)
+    return {
+        "source_fingerprint": source_fp,
+        "corpus_sha256": corpus_digest,
+        "vocabulary_sha256": _file_sha256(Path(CHECKPOINT_PATH)),
+        "sample_count": sample_count,
+        "sample_cap": SAMPLE_CAP,
+        "maximum_sequence_length": MAX_SEQ_LEN,
+        "vocabulary_size": VOCAB_SIZE,
+    }
+
+
+def _dataset_manifest_path(path: Path) -> Path:
+    return path.with_name(path.name + ".manifest.json")
+
+
+def _verified_dataset(path: Path, signature: Dict[str, Any]) -> Optional[Dict[str, int]]:
+    meta = _read_token_dataset_meta(path)
+    if meta is None:
+        return None
+    if (
+        meta["total_tokens"] != signature["sample_count"] * (MAX_SEQ_LEN + 1)
+        or meta["vocabulary_size"] != VOCAB_SIZE
+        or meta["maximum_sequence_length"] != MAX_SEQ_LEN
+    ):
+        return None
+    try:
+        manifest = json.loads(_dataset_manifest_path(path).read_text(encoding="utf-8"))
+        if manifest == dict(signature, dataset_sha256=_file_sha256(path)):
+            return meta
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _read_token_dataset_meta(path: Path) -> Optional[Dict[str, int]]:
@@ -607,12 +580,6 @@ def _read_token_dataset_meta(path: Path) -> Optional[Dict[str, int]]:
 
 
 def _tail_new_log_bytes(log_path: Path, offset: int, prefix: str) -> Tuple[int, bool]:
-    """Kiírja a worker naplójának offset óta keletkezett új sorait.
-
-    A visszatérési érték az új olvasási pozíció, valamint hogy történt-e
-    előrelépés. Az előrelépés-figyelés ezen alapul: ha egy worker hosszú ideig
-    nem ír semmit, akkor a folyamat megakadt, és nem szabad tovább várni rá.
-    """
     try:
         size = log_path.stat().st_size
     except OSError:
@@ -636,7 +603,6 @@ def _merge_pretokenized_parts(
     output_tmp: Path,
     max_seq_len: int,
 ) -> Tuple[int, int]:
-    """A worker kimenetek fejléceit ellenőrzi és egyetlen adathalmazzá fűzi."""
     part_meta: List[Dict[str, int]] = []
     total_tokens = 0
     vocabulary_size = 0
@@ -701,14 +667,13 @@ def _split_pretokenize_input(
     samples_per_worker: int,
     sample_cap: int,
 ) -> List[int]:
-    """A korpusz első `sample_cap` nem üres rekordját worker részekre osztja."""
     part_counts = [0] * len(part_inputs)
-    handles = [path.open("wb") for path in part_inputs]
     written = 0
-    try:
+    with contextlib.ExitStack() as stack:
+        handles = [stack.enter_context(path.open("wb")) for path in part_inputs]
         with input_path.open("rb") as source:
             for raw_line in source:
-                if not raw_line.strip():
+                if not raw_line.strip(b" \t\n\r"):
                     continue
                 if written >= sample_cap:
                     break
@@ -716,9 +681,6 @@ def _split_pretokenize_input(
                 handles[part_index].write(raw_line)
                 part_counts[part_index] += 1
                 written += 1
-    finally:
-        for handle in handles:
-            handle.close()
     if written == 0:
         raise RuntimeError("A bemeneti dataset nem tartalmaz nem üres rekordot")
     if written != sample_cap:
@@ -752,14 +714,6 @@ def _parallel_pretokenize(
     timeout: int,
     stall_timeout: int,
 ) -> Tuple[int, int, float]:
-    """A korpuszt párhuzamos worker folyamatokkal tokenizálja.
-
-    A függvény folyamatosan figyeli a worker naplókat: minden új sort kiír a
-    Modal naplóba (így a futás soha nem tűnik némán megakadtnak), és ha egy
-    worker a megadott időn belül egyáltalán nem termel kimenetet, akkor leállítja
-    az összes workert és hibát dob a naplók mellékelésével, ahelyett hogy a
-    GPU/CPU foglalás órákig ücsörögne egy megakadt folyamatra várva.
-    """
     if sample_cap <= 0:
         raise ValueError("A minta-korlátnak pozitívnak kell lennie")
     if timeout <= 0:
@@ -767,11 +721,9 @@ def _parallel_pretokenize(
     if stall_timeout <= 0:
         raise ValueError("A megakadás-figyelő időkorlátnak pozitívnak kell lennie")
 
-    worker_setting = int(os.environ.get("JAIDE_BENCH_PRETOKENIZE_WORKERS", "16"))
-    worker_count = max(1, min(worker_setting, os.cpu_count() or 1, sample_cap))
+    worker_count = min(PRETOKENIZE_WORKERS, os.cpu_count() or 1, sample_cap)
     samples_per_worker = (sample_cap + worker_count - 1) // worker_count
-    work_dir = Path("/tmp") / f"jaide-pretokenize-{os.getpid()}-{int(time.time() * 1000)}"
-    work_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="jaide-pretokenize-"))
     part_inputs = [work_dir / f"input-{index:03d}.jsonl" for index in range(worker_count)]
     part_outputs = [work_dir / f"output-{index:03d}.bin" for index in range(worker_count)]
     log_paths = [work_dir / f"worker-{index:03d}.log" for index in range(worker_count)]
@@ -809,15 +761,27 @@ def _parallel_pretokenize(
             )
 
         deadline = time.monotonic() + timeout
-        last_progress = time.monotonic()
+        last_progress = [time.monotonic()] * worker_count
         last_heartbeat = 0.0
 
         while True:
-            running = [process for process in processes if process is not None and process.poll() is None]
+            running = {
+                index: process for index, process in enumerate(processes)
+                if process is not None and process.poll() is None
+            }
+            failures = [
+                (index, process.returncode)
+                for index, process in enumerate(processes)
+                if process is not None and process.returncode not in (0, None)
+            ]
+            if failures:
+                raise RuntimeError(
+                    f"Előtokenizálási hiba: {failures}\n{_worker_logs(work_dir, worker_count)}"
+                )
             if not running:
                 break
 
-            progressed = False
+            now = time.monotonic()
             for index in range(worker_count):
                 if processes[index] is None:
                     continue
@@ -827,26 +791,23 @@ def _parallel_pretokenize(
                     f"[pretokenize-{index:03d}]",
                 )
                 log_offsets[index] = new_offset
-                progressed = progressed or worker_progressed
-
-            now = time.monotonic()
-            if progressed:
-                last_progress = now
+                if worker_progressed:
+                    last_progress[index] = now
 
             if now >= deadline:
-                for process in running:
+                for process in running.values():
                     _terminate_process_group(process)
                 raise RuntimeError(
                     "Az előtokenizálás túllépte a teljes időkorlátot "
                     f"({timeout}s), a workerek leállítva\n{_worker_logs(work_dir, worker_count)}"
                 )
 
-            if now - last_progress >= stall_timeout:
-                for process in running:
+            stalled = [index for index in running if now - last_progress[index] >= stall_timeout]
+            if stalled:
+                for process in running.values():
                     _terminate_process_group(process)
                 raise RuntimeError(
-                    "Az előtokenizálás megakadt: "
-                    f"{stall_timeout}s óta egyetlen worker sem írt kimenetet\n"
+                    f"Az előtokenizálás megakadt: {stalled} worker {stall_timeout}s óta nem írt kimenetet\n"
                     f"{_worker_logs(work_dir, worker_count)}"
                 )
 
@@ -872,20 +833,6 @@ def _parallel_pretokenize(
                 f"[pretokenize-{index:03d}]",
             )
             log_offsets[index] = new_offset
-
-        failures = [
-            (index, process.returncode)
-            for index, process in enumerate(processes)
-            if process is not None and process.returncode not in (0, None)
-        ]
-        if failures:
-            for process in processes:
-                if process is not None and process.poll() is None:
-                    _terminate_process_group(process)
-            raise RuntimeError(
-                f"{len(failures)} előtokenizáló worker hibával állt le: {failures}\n"
-                f"{_worker_logs(work_dir, worker_count)}"
-            )
 
         total_tokens, vocabulary_size = _merge_pretokenized_parts(
             part_outputs,
@@ -913,136 +860,113 @@ def _parallel_pretokenize(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _is_current_vocab_format(path: Path) -> bool:
-    try:
-        with path.open("rb") as source:
-            raw = source.read(4)
-            if len(raw) != 4:
-                return False
-            token_count = int.from_bytes(raw, "little")
-            if token_count == 0 or token_count > VOCAB_SIZE:
-                return False
-            for _ in range(token_count):
-                length_raw = source.read(4)
-                if len(length_raw) != 4:
-                    return False
-                token_length = int.from_bytes(length_raw, "little")
-                if token_length > 16 * 1024 * 1024:
-                    return False
-                if len(source.read(token_length + 4)) != token_length + 4:
-                    return False
-            bpe_count_raw = source.read(4)
-            if len(bpe_count_raw) != 4:
-                return False
-            bpe_count = int.from_bytes(bpe_count_raw, "little")
-            if bpe_count == 0:
-                return True
-            first_record = source.read(8)
-            if len(first_record) != 8:
-                return False
-            legacy_key_length = int.from_bytes(first_record[:4], "little")
-            if legacy_key_length <= 4096 and legacy_key_length > 0:
-                legacy_key = first_record[4:] + source.read(max(0, legacy_key_length - 4))
-                if len(legacy_key) == legacy_key_length and all(32 <= byte < 127 for byte in legacy_key):
-                    return False
-            return True
-    except (OSError, ValueError):
-        return False
-
-
-def _reformat_legacy_vocab(path: Path) -> bool:
+def _read_vocab(path: Path, legacy: bool = False) -> Tuple[int, bytes]:
     data = path.read_bytes()
     offset = 0
 
-    def read_u32() -> int:
+    def unpack(fmt: str) -> tuple:
         nonlocal offset
-        if offset + 4 > len(data):
-            raise ValueError("A legacy tokenizer csonka")
-        value = struct.unpack_from("<I", data, offset)[0]
-        offset += 4
+        values = struct.unpack_from(fmt, data, offset)
+        offset += struct.calcsize(fmt)
+        return values
+
+    def string() -> bytes:
+        nonlocal offset
+        (size,) = unpack("<I")
+        end = offset + size
+        if end > len(data):
+            raise ValueError("A szótárban lévő token csonka")
+        value = data[offset:end]
+        offset = end
         return value
 
-    token_count = read_u32()
-    if token_count == 0 or token_count > VOCAB_SIZE:
-        return False
+    (count,) = unpack("<I")
+    if count == 0 or count > (len(data) - offset) // 8:
+        raise ValueError("A szótár tokenjeinek száma érvénytelen")
     tokens: Dict[bytes, int] = {}
-    output = bytearray(struct.pack("<I", token_count))
-    for _ in range(token_count):
-        record_start = offset
-        token_length = read_u32()
-        if offset + token_length + 4 > len(data):
-            return False
-        token = data[offset : offset + token_length]
-        offset += token_length
-        token_id = read_u32()
-        if token in tokens or token_id >= VOCAB_SIZE:
-            return False
+    ids = set()
+    for _ in range(count):
+        token = string()
+        (token_id,) = unpack("<I")
+        if token in tokens or token_id in ids or token_id >= count:
+            raise ValueError("A szótár token-azonosítója érvénytelen")
         tokens[token] = token_id
-        output.extend(data[record_start:offset])
+        ids.add(token_id)
 
-    bpe_count = read_u32()
-    if bpe_count == 0:
-        return False
-    legacy_records: List[Tuple[bytes, int, int]] = []
+    (bpe_count,) = unpack("<I")
+    merge_start = offset
+    pair_keys = set()
+    converted = bytearray() if legacy else None
     for _ in range(bpe_count):
-        key_length = read_u32()
-        if offset + key_length + 8 > len(data):
-            return False
-        key = data[offset : offset + key_length]
-        offset += key_length
-        token_id = read_u32()
-        priority = read_u32()
-        legacy_records.append((key, token_id, priority))
+        if legacy:
+            key = string()
+            token_id, priority = unpack("<II")
+            candidates = []
+            for split in range(1, len(key)):
+                left = tokens.get(key[:split])
+                right = tokens.get(key[split:])
+                if left is not None and right is not None and left < token_id and right < token_id:
+                    candidates.append((left, right))
+            if len(candidates) != 1 or tokens.get(key) != token_id:
+                raise ValueError("A régi szótár BPE párja nem állítható vissza egyértelműen")
+            left, right = candidates[0]
+            assert converted is not None
+            converted.extend(struct.pack("<IIII", right, left, token_id, priority))
+        else:
+            right, left, token_id, _ = unpack("<IIII")
+        if left >= count or right >= count or token_id >= count or (left, right) in pair_keys:
+            raise ValueError("A szótár BPE párja érvénytelen")
+        pair_keys.add((left, right))
 
-    output.extend(struct.pack("<I", bpe_count))
-    for key, token_id, priority in legacy_records:
-        pair_key: Optional[int] = None
-        for split in range(1, len(key)):
-            left_id = tokens.get(key[:split])
-            right_id = tokens.get(key[split:])
-            if left_id is not None and right_id is not None:
-                pair_key = (left_id << 32) | right_id
-                break
-        if pair_key is None:
-            return False
-        output.extend(struct.pack("<QII", pair_key, token_id, priority))
-    output.extend(data[offset:])
+    merge_end = offset
+    for id_format in ("<I", "<I", "<I", "<Q"):
+        (map_count,) = unpack("<I")
+        keys = set()
+        for _ in range(map_count):
+            key = string()
+            (token_id,) = unpack(id_format)
+            if tokens.get(key) != token_id or key in keys:
+                raise ValueError("A szótár morfológiai rekordja érvénytelen")
+            keys.add(key)
+    if offset != len(data):
+        raise ValueError("A szótár váratlan záró adatot tartalmaz")
 
-    temporary_path = path.with_name(path.name + ".reformatting")
-    _safe_unlink(temporary_path)
+    if converted is not None:
+        return count, data[:merge_start] + converted + data[merge_end:]
+    return count, data
+
+
+def _reformat_legacy_vocab(path: Path) -> bool:
     try:
-        with temporary_path.open("wb") as target:
-            target.write(output)
-            target.flush()
-            os.fsync(target.fileno())
-        os.replace(temporary_path, path)
-    except BaseException:
-        _safe_unlink(temporary_path)
-        raise
+        _, output = _read_vocab(path, legacy=True)
+    except (OSError, ValueError, struct.error):
+        return False
+    _write_bytes_atomic(path, output)
     return True
 
 
 def _vocabulary_token_count(path: Path) -> Optional[int]:
-    """Visszaadja a szótár tokenjeinek számát, ha a fájl a jelenlegi formátumú."""
-    if not path.is_file() or path.stat().st_size <= 0:
-        return None
-    if not _is_current_vocab_format(path):
-        return None
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(4)
-    except OSError:
+        count, _ = _read_vocab(path)
+        return count
+    except (OSError, ValueError, struct.error):
         return None
-    if len(raw) != 4:
-        return None
-    token_count = int.from_bytes(raw, "little")
-    if token_count <= 0 or token_count > VOCAB_SIZE:
-        return None
-    return token_count
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False) as target:
+        temp_path = Path(target.name)
+        try:
+            target.write(data)
+            target.flush()
+            os.fsync(target.fileno())
+            target.close()
+            os.replace(temp_path, path)
+        finally:
+            _safe_unlink(temp_path)
 
 
 def _ensure_vocab_binary(project_dir: str, env: Dict[str, str]) -> Path:
-    """A `jaide-vocab-train` binárist előállítja, ha még nincs a zig-out alatt."""
     binary = Path(project_dir) / "zig-out" / "bin" / "jaide-vocab-train"
     if binary.is_file():
         return binary
@@ -1063,12 +987,6 @@ def _prepare_vocabulary(
     project_dir: str,
     env: Dict[str, str],
 ) -> Dict[str, Any]:
-    """Gondoskodik arról, hogy a checkpoint kötetben érvényes szótár legyen.
-
-    A szótárat CPU-n, a korpusz egy korlátozott szeletéből építjük fel, így a
-    GPU fázis soha nem tölt időt szótárépítéssel, és a teljes előkészítés
-    reprodukálható: ugyanaz a korpusz-szelet mindig ugyanazt a szótárat adja.
-    """
     checkpoint_path = Path(CHECKPOINT_PATH)
 
     existing = _vocabulary_token_count(checkpoint_path)
@@ -1097,64 +1015,49 @@ def _prepare_vocabulary(
                     "format": "numeric_pair_keys",
                     "origin": "checkpoint_volume",
                 }
-        _log(f"Érvénytelen vagy régi formátumú szótár törlése: {checkpoint_path}")
-        checkpoint_path.unlink()
+        raise RuntimeError(
+            f"A meglévő szótár érvénytelen: {checkpoint_path}. "
+            "Új szótár készítéséhez válassz másik JAIDE_BENCH_CHECKPOINT_PATH útvonalat."
+        )
 
     source_path = TOKENIZER_SOURCE_PATH
     if source_path.is_file() and source_path.stat().st_size > 0:
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_destination = checkpoint_path.with_name(checkpoint_path.name + ".uploading")
-        _safe_unlink(temporary_destination)
-        try:
-            with source_path.open("rb") as source, temporary_destination.open("wb") as target:
-                shutil.copyfileobj(source, target, length=1024 * 1024)
-                target.flush()
-                os.fsync(target.fileno())
+        with tempfile.TemporaryDirectory(dir=checkpoint_path.parent, prefix=".vocabulary-") as work_dir:
+            temporary_destination = Path(work_dir) / checkpoint_path.name
+            shutil.copyfile(source_path, temporary_destination)
+            imported = _vocabulary_token_count(temporary_destination)
+            reformatted = imported is None and _reformat_legacy_vocab(temporary_destination)
+            if reformatted:
+                imported = _vocabulary_token_count(temporary_destination)
+            if imported != VOCAB_SIZE:
+                raise RuntimeError(
+                    f"A projekt szótára nem érvényes {VOCAB_SIZE} tokenes szótár: {source_path}"
+                )
             os.replace(temporary_destination, checkpoint_path)
-        except BaseException:
-            _safe_unlink(temporary_destination)
-            raise
-
-        imported = _vocabulary_token_count(checkpoint_path)
-        if imported is not None:
-            return {
-                "source_path": str(source_path),
-                "destination_path": str(checkpoint_path),
-                "bytes": checkpoint_path.stat().st_size,
-                "token_count": imported,
-                "reused": False,
-                "format": "numeric_pair_keys",
-                "origin": "project_vocabulary",
-            }
-        if not _reformat_legacy_vocab(checkpoint_path):
-            raise RuntimeError(f"A projektben lévő szótár átalakítása sikertelen: {source_path}")
-        converted = _vocabulary_token_count(checkpoint_path)
-        if converted is None:
-            raise RuntimeError(f"A projektben lévő szótár érvénytelen: {source_path}")
+        _safe_unlink(_anchor_list_path(checkpoint_path))
         return {
             "source_path": str(source_path),
             "destination_path": str(checkpoint_path),
             "bytes": checkpoint_path.stat().st_size,
-            "token_count": converted,
+            "token_count": imported,
             "reused": False,
-            "reformatted": True,
+            "reformatted": reformatted,
             "format": "numeric_pair_keys",
             "origin": "project_vocabulary",
         }
 
     vocab_bin = _ensure_vocab_binary(project_dir, env)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_destination = checkpoint_path.with_name(checkpoint_path.name + ".training")
-    _safe_unlink(temporary_destination)
-    _safe_unlink(_anchor_list_path(temporary_destination))
-    _log(
-        f"Szótár építése a korpuszból: {dataset_path} (cél={VOCAB_SIZE} token, "
-        f"korpusz-szelet={VOCAB_CORPUS_BYTES} bájt, morfológiai bizonyíték={VOCAB_ROOT_EVIDENCE})"
-    )
-    started = time.time()
-    vocab_env = env.copy()
-    vocab_env["JAIDE_VOCAB_ROOT_EVIDENCE"] = VOCAB_ROOT_EVIDENCE
-    try:
+    with tempfile.TemporaryDirectory(dir=checkpoint_path.parent, prefix=".vocabulary-") as work_dir:
+        temporary_destination = Path(work_dir) / checkpoint_path.name
+        _log(
+            f"Szótár építése a korpuszból: {dataset_path} (cél={VOCAB_SIZE} token, "
+            f"korpusz-szelet={VOCAB_CORPUS_BYTES} bájt, morfológiai bizonyíték={VOCAB_ROOT_EVIDENCE})"
+        )
+        started = time.time()
+        vocab_env = env.copy()
+        vocab_env["JAIDE_VOCAB_ROOT_EVIDENCE"] = VOCAB_ROOT_EVIDENCE
         _run(
             [
                 str(vocab_bin),
@@ -1167,36 +1070,30 @@ def _prepare_vocabulary(
             env=vocab_env,
             timeout=VOCAB_TRAIN_TIMEOUT_SEC,
         )
-    except BaseException:
-        _safe_unlink(temporary_destination)
-        _safe_unlink(_anchor_list_path(temporary_destination))
-        raise
-    trained = _vocabulary_token_count(temporary_destination)
-    if trained is None:
-        _safe_unlink(temporary_destination)
-        _safe_unlink(_anchor_list_path(temporary_destination))
-        raise RuntimeError("A szótárépítés érvénytelen fájlt készített")
-    os.replace(temporary_destination, checkpoint_path)
-    result: Dict[str, Any] = {
-        "source_path": str(dataset_path),
-        "destination_path": str(checkpoint_path),
-        "bytes": checkpoint_path.stat().st_size,
-        "token_count": trained,
-        "reused": False,
-        "format": "numeric_pair_keys",
-        "origin": "trained_from_corpus",
-        "duration_s": round(time.time() - started, 2),
-    }
-    result["root_evidence"] = VOCAB_ROOT_EVIDENCE
-    anchor_list = _stage_anchor_list(temporary_destination, checkpoint_path)
-    if anchor_list is not None:
-        result["anchor_list"] = anchor_list
-    else:
-        _log(
-            "A korpusz nem adott morfológiai gyökeret, a szótár anchor-lista nélkül készült; "
-            "a tokenizálás a byte-pár rétegre támaszkodik"
-        )
-    return result
+        trained = _vocabulary_token_count(temporary_destination)
+        if trained != VOCAB_SIZE:
+            raise RuntimeError("A szótárépítés érvénytelen fájlt készített")
+        os.replace(temporary_destination, checkpoint_path)
+        result: Dict[str, Any] = {
+            "source_path": str(dataset_path),
+            "destination_path": str(checkpoint_path),
+            "bytes": checkpoint_path.stat().st_size,
+            "token_count": trained,
+            "reused": False,
+            "format": "numeric_pair_keys",
+            "origin": "trained_from_corpus",
+            "duration_s": round(time.time() - started, 2),
+        }
+        result["root_evidence"] = VOCAB_ROOT_EVIDENCE
+        anchor_list = _stage_anchor_list(temporary_destination, checkpoint_path)
+        if anchor_list is not None:
+            result["anchor_list"] = anchor_list
+        else:
+            _log(
+                "A korpusz nem adott morfológiai gyökeret, a szótár anchor-lista nélkül készült; "
+                "a tokenizálás a byte-pár rétegre támaszkodik"
+            )
+        return result
 
 
 def _anchor_list_path(vocabulary_path: Path) -> Path:
@@ -1204,30 +1101,14 @@ def _anchor_list_path(vocabulary_path: Path) -> Path:
 
 
 def _stage_anchor_list(temporary_destination: Path, checkpoint_path: Path) -> Optional[Dict[str, Any]]:
-    """Moves the anchor list written by the vocabulary trainer next to the
-    final vocabulary.
-
-    The trainer writes the mined morphological roots beside its output file as a
-    newline-separated token list, which is the format the trainer reads through
-    JAIDE_TOKENIZER_ANCHORS. Staging it under the vocabulary's final name keeps
-    the checkpoints volume consistent after the atomic rename of the vocabulary
-    itself, and a missing or empty list is reported as nothing rather than as a
-    failure, because legacy vocabularies simply do not carry one.
-    """
     temporary_anchors = _anchor_list_path(temporary_destination)
-    if not temporary_anchors.is_file():
-        return None
-    try:
-        data = temporary_anchors.read_bytes()
-    finally:
-        _safe_unlink(temporary_anchors)
-    if not data:
-        return None
     destination = _anchor_list_path(checkpoint_path)
-    with open(destination, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
+    if not temporary_anchors.is_file() or temporary_anchors.stat().st_size == 0:
+        _safe_unlink(temporary_anchors)
+        _safe_unlink(destination)
+        return None
+    data = temporary_anchors.read_bytes()
+    os.replace(temporary_anchors, destination)
     return {
         "path": str(destination),
         "bytes": len(data),
@@ -1236,16 +1117,6 @@ def _stage_anchor_list(temporary_destination: Path, checkpoint_path: Path) -> Op
 
 
 def _export_anchor_list(train_env: Dict[str, str]) -> Optional[Path]:
-    """Adds the staged anchor list of the vocabulary to the training environment.
-
-    The vocabulary file carries the mined morphological roots itself, so every
-    rank that loads the binary vocabulary already has them. The token list exists
-    for the paths that rebuild a tokenizer from a plain word list (the
-    checkpoint-restore stage of the trainer), and those paths read it from
-    JAIDE_TOKENIZER_ANCHORS. Pointing the variable at a file that does not exist
-    would make the trainer fail while rebuilding its tokenizer, so the variable
-    is only set when the staged list is actually present and non-empty.
-    """
     anchors_file = _anchor_list_path(Path(CHECKPOINT_PATH))
     if anchors_file.is_file() and anchors_file.stat().st_size > 0:
         train_env["JAIDE_TOKENIZER_ANCHORS"] = str(anchors_file)
@@ -1276,11 +1147,15 @@ def _parse_gpu_monitor(text: str) -> Dict[str, Any]:
         })
         for key, raw_value in zip(target, row[1:]):
             try:
-                target[key].append(float(raw_value.strip()))
+                value = float(raw_value.strip())
+                if math.isfinite(value):
+                    target[key].append(value)
             except ValueError:
                 pass
     result: Dict[str, Any] = {}
     for index, metrics in samples.items():
+        if not any(metrics.values()):
+            continue
         result[str(index)] = {
             key: {
                 "count": len(values),
@@ -1312,7 +1187,11 @@ def inspect_prepared_state(run_id: int) -> Dict[str, Any]:
 
     source_fp = _source_fingerprint(PROJECT_MOUNT_PATH)
     token_dataset_path = Path(TOKEN_DATASET_PATH)
-    dataset_meta = _read_token_dataset_meta(token_dataset_path)
+    vocabulary_present = _vocabulary_token_count(Path(CHECKPOINT_PATH)) == VOCAB_SIZE
+    if not vocabulary_present:
+        raise RuntimeError(f"A betanításhoz szükséges szótár hiányzik vagy érvénytelen: {CHECKPOINT_PATH}")
+    dataset_signature = _dataset_signature(source_fp)
+    dataset_meta = _verified_dataset(token_dataset_path, dataset_signature)
 
     dataset_phase: Dict[str, Any] = {
         "dataset_path": str(token_dataset_path),
@@ -1326,24 +1205,9 @@ def inspect_prepared_state(run_id: int) -> Dict[str, Any]:
         dataset_phase["sample_count"] = 0
         dataset_phase["dataset_bytes"] = 0
         dataset_phase["pretokenized"] = False
-        _log(f"A token dataset hiányzik vagy érvénytelen: {token_dataset_path}")
+        _log(f"A token dataset hiányzik, érvénytelen vagy újraépítést igényel: {token_dataset_path}")
     else:
-        window_length = dataset_meta["maximum_sequence_length"] + 1
-        if dataset_meta["total_tokens"] % window_length != 0:
-            raise RuntimeError(
-                f"A kész token dataset token-száma nem osztható a mintablokk méretével: {token_dataset_path}"
-            )
-        if dataset_meta["maximum_sequence_length"] != MAX_SEQ_LEN:
-            raise RuntimeError(
-                "A meglévő token dataset szekvenciahossza eltér a kért JAIDE_BENCH_MAX_SEQ_LEN értéktől: "
-                f"{dataset_meta['maximum_sequence_length']} != {MAX_SEQ_LEN}"
-            )
-        if dataset_meta["vocabulary_size"] != VOCAB_SIZE:
-            raise RuntimeError(
-                "A meglévő token dataset szótármérete eltér a kért JAIDE_BENCH_VOCAB_SIZE értéktől: "
-                f"{dataset_meta['vocabulary_size']} != {VOCAB_SIZE}"
-            )
-        dataset_phase["sample_count"] = dataset_meta["total_tokens"] // window_length
+        dataset_phase["sample_count"] = dataset_signature["sample_count"]
         dataset_phase["dataset_bytes"] = token_dataset_path.stat().st_size
         dataset_phase["pretokenized"] = True
         dataset_phase["maximum_sequence_length"] = dataset_meta["maximum_sequence_length"]
@@ -1367,9 +1231,6 @@ def inspect_prepared_state(run_id: int) -> Dict[str, Any]:
     else:
         _log(f"Inferencia bináris megtalálva: {inference_binary}")
 
-    vocab_path = Path(CHECKPOINT_PATH)
-    vocabulary_present = vocab_path.is_file() and vocab_path.stat().st_size > 0
-
     return {
         "run_id": run_id,
         "source_fingerprint": source_fp,
@@ -1378,30 +1239,13 @@ def inspect_prepared_state(run_id: int) -> Dict[str, Any]:
         "distributed_binary_path": str(distributed_binary) if distributed_binary is not None else "",
         "inference_binary_path": str(inference_binary) if inference_binary is not None else "",
         "vocabulary_present": vocabulary_present,
-        "vocabulary_path": str(vocab_path),
+        "vocabulary_path": CHECKPOINT_PATH,
+        "dataset_signature": dataset_signature,
         "phases": {"C_prep_dataset": dataset_phase},
     }
 
 
-@app.function(
-    image=image,
-    cpu=(CPU_REQUEST, CPU_LIMIT),
-    memory=(MEMORY_REQUEST_MB, MEMORY_LIMIT_MB),
-    timeout=CPU_TIMEOUT_SEC,
-    volumes={
-        str(DATA_MOUNT_PATH): data_volume,
-        str(CHECKPOINT_MOUNT_PATH): checkpoint_volume,
-        str(REPORT_MOUNT_PATH): report_volume,
-        str(BUILD_MOUNT_PATH): build_volume,
-    },
-)
 def _build_gpu_binaries(project_dir: str, env: Dict[str, str]) -> Tuple[int, str, float]:
-    """Lefordítja a GPU fázis binárisait a CPU dolgozón.
-
-    A Futhark CUDA kódgenerálás és a Zig linkelés a CPU image-ben fut, így a
-    drága GPU foglalás csak a tényleges betanítás idejére él. A szótárat és a
-    token datasettet ez a lépés nem érinti.
-    """
     _log("GPU binárisok fordítása: zig build distributed-futhark inference-server -Dgpu=true")
     return _run(
         [
@@ -1432,13 +1276,6 @@ def _stage_available_binaries(
     result: Dict[str, Any],
     env: Dict[str, str],
 ) -> None:
-    """Gondoskodik a GPU fázis binárisairól a build volume-ban.
-
-    A token dataset újrahasználata és a binárisok megléte két független kérdés:
-    akkor is fel kell deríteni (vagy le kell fordítani) a binárisokat, ha a
-    dataset már készen van, különben a vezérlő folyamat tévesen azt hinné, hogy
-    nincs mit futtatni.
-    """
     build_target_dir = BUILD_MOUNT_PATH / f"run_{run_id}"
     build_target_dir.mkdir(parents=True, exist_ok=True)
     dist_dst = build_target_dir / "jaide-distributed-futhark"
@@ -1466,19 +1303,18 @@ def _stage_available_binaries(
     project_distributed = Path(project_dir) / "zig-out" / "bin" / "jaide-distributed-futhark"
     project_inference = Path(project_dir) / "zig-out" / "bin" / "jaide-inference-server"
 
-    if FORCE_REBUILD or not project_distributed.is_file() or not project_inference.is_file():
-        returncode, build_output, build_duration = _build_gpu_binaries(project_dir, env)
-        result["phases"]["B_gpu_build"] = {
-            "returncode": returncode,
-            "duration_s": round(build_duration, 2),
-            "output_tail": build_output[-4000:],
-        }
-        if returncode != 0:
-            raise RuntimeError(
-                "A GPU binárisok fordítása sikertelen "
-                "(zig build distributed-futhark inference-server -Dgpu=true):\n"
-                + build_output[-4000:]
-            )
+    returncode, build_output, build_duration = _build_gpu_binaries(project_dir, env)
+    result["phases"]["B_gpu_build"] = {
+        "returncode": returncode,
+        "duration_s": round(build_duration, 2),
+        "output_tail": build_output[-4000:],
+    }
+    if returncode != 0:
+        raise RuntimeError(
+            "A GPU binárisok fordítása sikertelen "
+            "(zig build distributed-futhark inference-server -Dgpu=true):\n"
+            + build_output[-4000:]
+        )
 
     if project_distributed.is_file():
         _copy_binary(project_distributed, dist_dst, source_fp)
@@ -1497,18 +1333,30 @@ def _stage_available_binaries(
         _log(f"FIGYELMEZTETÉS: az inferencia bináris nem érhető el innen: {project_inference}")
 
 
-def prepare_cpu(run_id: int) -> Dict[str, Any]:
-    """A CPU fázis: szótár, binárisok és előtokenizált dataset előállítása.
-
-    A függvény minden lépésnél naplóz, minden hosszú műveletnek külön
-    időkorlátja és megakadás-figyelője van, és a meglévő token datasettet csak
-    akkor írja felül, ha az új változat hibátlanul elkészült.
-    """
+@app.function(
+    image=image,
+    cpu=(CPU_REQUEST, CPU_LIMIT),
+    memory=(MEMORY_REQUEST_MB, MEMORY_LIMIT_MB),
+    timeout=CPU_TIMEOUT_SEC,
+    volumes={
+        str(DATA_MOUNT_PATH): data_volume,
+        str(CHECKPOINT_MOUNT_PATH): checkpoint_volume,
+        str(REPORT_MOUNT_PATH): report_volume,
+        str(BUILD_MOUNT_PATH): build_volume,
+    },
+)
+def prepare_cpu(run_id: int, build_only: bool = False) -> Dict[str, Any]:
     build_volume.reload()
-    data_volume.reload()
-    checkpoint_volume.reload()
+    if not build_only:
+        data_volume.reload()
+        checkpoint_volume.reload()
+    with tempfile.TemporaryDirectory(prefix="jaide-build-") as work_dir:
+        project_dir = Path(work_dir) / "jaide"
+        shutil.copytree(PROJECT_MOUNT_PATH, project_dir)
+        return _prepare_cpu(run_id, build_only, str(project_dir))
 
-    project_dir = str(PROJECT_MOUNT_PATH)
+
+def _prepare_cpu(run_id: int, build_only: bool, project_dir: str) -> Dict[str, Any]:
     env = os.environ.copy()
 
     report_dir = REPORT_MOUNT_PATH / f"run_{run_id}"
@@ -1525,12 +1373,21 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     _log(f"CPU ELŐKÉSZÍTÉSI FÁZIS run_id={run_id}")
     _log("=" * 70)
 
+    source_fp = _source_fingerprint(Path(project_dir))
+    result["source_fingerprint"] = source_fp
+    if build_only:
+        _stage_available_binaries(run_id, project_dir, source_fp, result, env)
+        build_volume.commit()
+        return result
+
     dataset_path = Path(DATASET_PATH)
     if not dataset_path.is_file() or dataset_path.stat().st_size <= 0:
         raise RuntimeError(
             "A Modal jaide-bench-data volume datasetje hiányzik vagy üres: "
             f"{dataset_path}. A benchmark nem tölt le másik adathalmazt."
         )
+    if token_dataset_path.exists() and token_dataset_path.samefile(dataset_path):
+        raise RuntimeError("A token dataset és a bemeneti korpusz ugyanarra a fájlra mutat")
     _log(f"Modal volume dataset használata: {dataset_path} ({dataset_path.stat().st_size} bájt)")
 
     tokenizer_checkpoint = _prepare_vocabulary(dataset_path, project_dir, env)
@@ -1550,32 +1407,15 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
         f"({tokenizer_checkpoint['token_count']} token, {tokenizer_checkpoint['bytes']} bájt)"
     )
 
-    source_fp = _source_fingerprint(Path(project_dir))
-    result["source_fingerprint"] = source_fp
     _stage_available_binaries(run_id, project_dir, source_fp, result, env)
 
-    existing_dataset_meta = _read_token_dataset_meta(token_dataset_path)
-    reuse_blocker: Optional[str] = None
+    dataset_signature = _dataset_signature(source_fp)
+    sample_count = dataset_signature["sample_count"]
+    if sample_count <= 0:
+        raise RuntimeError(f"A korpusz nem tartalmaz feldolgozható mintát: {dataset_path}")
+    result["dataset_signature"] = dataset_signature
+    existing_dataset_meta = _verified_dataset(token_dataset_path, dataset_signature)
     if existing_dataset_meta is not None:
-        window_length = existing_dataset_meta["maximum_sequence_length"] + 1
-        if existing_dataset_meta["total_tokens"] % window_length != 0:
-            raise RuntimeError(
-                f"A kész token dataset token-száma nem osztható a mintablokk méretével: {token_dataset_path}"
-            )
-        if existing_dataset_meta["vocabulary_size"] != tokenizer_checkpoint["token_count"]:
-            reuse_blocker = (
-                "a meglévő dataset szótármérete "
-                f"{existing_dataset_meta['vocabulary_size']} != {tokenizer_checkpoint['token_count']}"
-            )
-        elif existing_dataset_meta["maximum_sequence_length"] != MAX_SEQ_LEN:
-            reuse_blocker = (
-                "a meglévő dataset szekvenciahossza "
-                f"{existing_dataset_meta['maximum_sequence_length']} != {MAX_SEQ_LEN}"
-            )
-
-    if existing_dataset_meta is not None and reuse_blocker is None:
-        window_length = existing_dataset_meta["maximum_sequence_length"] + 1
-        sample_count = existing_dataset_meta["total_tokens"] // window_length
         result["phases"]["C_prep_dataset"] = {
             "duration_s": 0.0,
             "sample_count": sample_count,
@@ -1596,9 +1436,6 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
         report_volume.commit()
         return result
 
-    if reuse_blocker is not None:
-        _log(f"A meglévő token dataset újragenerálása szükséges: {reuse_blocker}")
-
     _log("=" * 70)
     _log(f"C-előkészítő fázis: legfeljebb {SAMPLE_CAP} minta előtokenizálása")
     _log("=" * 70)
@@ -1616,61 +1453,42 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     if not pretokenize_bin.is_file():
         raise RuntimeError(f"Az előtokenizáló bináris hiányzik: {pretokenize_bin}")
 
-    count_started = time.time()
-    available_samples = _count_nonempty_lines(dataset_path)
-    _log(
-        f"A korpusz {available_samples} nem üres mintát tartalmaz "
-        f"({time.time() - count_started:.1f}s alatt beolvasva)"
-    )
-    if available_samples <= 0:
-        raise RuntimeError(f"A korpusz nem tartalmaz feldolgozható mintát: {dataset_path}")
-
-    effective_cap = min(SAMPLE_CAP, available_samples)
-    if effective_cap < SAMPLE_CAP:
-        _log(
-            f"FIGYELMEZTETÉS: a kért {SAMPLE_CAP} minta helyett csak "
-            f"{effective_cap} áll rendelkezésre"
+    if sample_count < SAMPLE_CAP:
+        _log(f"A kért {SAMPLE_CAP} minta helyett {sample_count} áll rendelkezésre")
+    with tempfile.TemporaryDirectory(dir=token_dataset_path.parent, prefix=".pretokenize-") as work_dir:
+        output_tmp = Path(work_dir) / token_dataset_path.name
+        sample_count, size, prep_duration = _parallel_pretokenize(
+            pretokenize_bin=pretokenize_bin,
+            input_path=dataset_path,
+            output_tmp=output_tmp,
+            vocab_path=Path(CHECKPOINT_PATH),
+            max_seq_len=MAX_SEQ_LEN,
+            sample_cap=sample_count,
+            project_dir=project_dir,
+            env=env,
+            timeout=PRETOKENIZE_TIMEOUT_SEC,
+            stall_timeout=PRETOKENIZE_STALL_TIMEOUT_SEC,
         )
-
-    output_tmp = token_dataset_path.with_name(token_dataset_path.name + ".tmp")
-    _safe_unlink(output_tmp)
-
-    sample_count, size, prep_duration = _parallel_pretokenize(
-        pretokenize_bin=pretokenize_bin,
-        input_path=dataset_path,
-        output_tmp=output_tmp,
-        vocab_path=Path(CHECKPOINT_PATH),
-        max_seq_len=MAX_SEQ_LEN,
-        sample_cap=effective_cap,
-        project_dir=project_dir,
-        env=env,
-        timeout=PRETOKENIZE_TIMEOUT_SEC,
-        stall_timeout=PRETOKENIZE_STALL_TIMEOUT_SEC,
-    )
-
-    merged_meta = _read_token_dataset_meta(output_tmp)
-    if merged_meta is None:
-        _safe_unlink(output_tmp)
-        raise RuntimeError(f"Az előtokenizált dataset fejléce érvénytelen: {output_tmp}")
-    if merged_meta["total_tokens"] != sample_count * (MAX_SEQ_LEN + 1):
-        _safe_unlink(output_tmp)
-        raise RuntimeError(
-            f"Az előtokenizált dataset token-száma hibás: {merged_meta['total_tokens']} != "
-            f"{sample_count * (MAX_SEQ_LEN + 1)}"
+        merged_meta = _read_token_dataset_meta(output_tmp)
+        if (
+            merged_meta is None
+            or merged_meta["total_tokens"] != sample_count * (MAX_SEQ_LEN + 1)
+            or merged_meta["vocabulary_size"] != VOCAB_SIZE
+            or merged_meta["maximum_sequence_length"] != MAX_SEQ_LEN
+        ):
+            raise RuntimeError(f"Az előtokenizált dataset fejléce érvénytelen: {output_tmp}")
+        if _dataset_signature(source_fp) != dataset_signature:
+            raise RuntimeError("A korpusz vagy a szótár megváltozott az előtokenizálás közben")
+        manifest = dict(dataset_signature, dataset_sha256=_file_sha256(output_tmp))
+        os.replace(output_tmp, token_dataset_path)
+        _write_bytes_atomic(
+            _dataset_manifest_path(token_dataset_path),
+            json.dumps(manifest, sort_keys=True).encode("utf-8"),
         )
-    if merged_meta["vocabulary_size"] != tokenizer_checkpoint["token_count"]:
-        _safe_unlink(output_tmp)
-        raise RuntimeError(
-            f"Az előtokenizált dataset szótármérete hibás: {merged_meta['vocabulary_size']} != "
-            f"{tokenizer_checkpoint['token_count']}"
-        )
-
-    os.replace(output_tmp, token_dataset_path)
 
     result["phases"]["C_prep_dataset"] = {
         "duration_s": round(prep_duration, 2),
         "sample_count": sample_count,
-        "available_sample_count": available_samples,
         "dataset_bytes": size,
         "dataset_path": str(token_dataset_path),
         "source_dataset_path": str(dataset_path),
@@ -1764,355 +1582,316 @@ def run_gpu_train_and_infer(
 
     source_fp = _source_fingerprint(Path(project_dir))
     result["source_fingerprint"] = source_fp
-    if not distributed_bin_src.exists():
-        latest_dist = _find_latest_binary("jaide-distributed-futhark", source_fp)
-        if latest_dist:
-            distributed_bin_src = latest_dist
-
-    if not inference_bin_src.exists():
-        latest_inf = _find_latest_binary("jaide-inference-server", source_fp)
-        if latest_inf:
-            inference_bin_src = latest_inf
+    if prep_result.get("source_fingerprint") != source_fp:
+        raise RuntimeError("Az előkészítés és a GPU-futtatás forrása eltér")
+    if not _fingerprint_matches(distributed_bin_src, source_fp):
+        distributed_bin_src = _find_latest_binary("jaide-distributed-futhark", source_fp)
+    if not _fingerprint_matches(inference_bin_src, source_fp):
+        inference_bin_src = _find_latest_binary("jaide-inference-server", source_fp)
+    if distributed_bin_src is None or inference_bin_src is None:
+        raise RuntimeError("Hiányzik az aktuális forráshoz tartozó tanító- vagy inferenciabináris")
 
     distributed_bin = Path("/tmp/jaide-distributed-futhark")
     inference_bin = Path("/tmp/jaide-inference-server")
+    for source, destination in ((distributed_bin_src, distributed_bin), (inference_bin_src, inference_bin)):
+        shutil.copy2(source, destination)
+        destination.chmod(0o755)
+        _log(f"Bináris betöltve: {source} -> {destination}")
 
-    if distributed_bin_src and distributed_bin_src.exists():
-        shutil.copy2(str(distributed_bin_src), str(distributed_bin))
-        os.chmod(str(distributed_bin), 0o755)
-        _log(f"Disztributált bináris sikeresen betöltve: {distributed_bin_src} -> {distributed_bin}")
-    else:
-        _log("HIBA: A disztributált bináris sehol sem található a perzisztens tárolóban")
-
-    if inference_bin_src and inference_bin_src.exists():
-        shutil.copy2(str(inference_bin_src), str(inference_bin))
-        os.chmod(str(inference_bin), 0o755)
-        _log(f"Inferenciaciklus binárisa sikeresen betöltve: {inference_bin_src} -> {inference_bin}")
-    else:
-        _log("FIGYELMEZTETÉS: Az inferenciaciklus binárisa hiányzik")
-
-    dataset_meta = prep_result.get("phases", {}).get("C_prep_dataset", {})
-    dataset_path = dataset_meta.get("dataset_path") or DATASET_PATH
-    sample_count = int(dataset_meta.get("sample_count", 0) or 0)
-    token_dataset_file = Path(dataset_path)
+    dataset_path = TOKEN_DATASET_PATH
+    dataset_signature = _dataset_signature(source_fp)
     if (
-        not token_dataset_file.is_file()
-        or token_dataset_file.stat().st_size < 64
-        or (token_dataset_file.stat().st_size - 64) % 4 != 0
+        prep_result.get("dataset_signature") != dataset_signature
+        or _verified_dataset(Path(dataset_path), dataset_signature) is None
     ):
-        raise RuntimeError(
-            "A külön dataset-előkészítő Modal futás nem fejeződött be sikeresen: "
-            f"érvénytelen vagy hiányzó token dataset: {token_dataset_file}"
+        raise RuntimeError(f"A token dataset, a korpusz vagy a szótár megváltozott: {dataset_path}")
+    sample_count = dataset_signature["sample_count"]
+
+    checkpoint_output_dir = CHECKPOINT_MOUNT_PATH / f"run_{run_id}"
+    checkpoint_output_dir.mkdir(parents=True, exist_ok=True)
+
+    if sample_count <= 0:
+        raise RuntimeError("A betanításhoz legalább egy minta szükséges")
+    _log("=" * 70)
+    _log(f"C FÁZIS: BETANÍTÁS ({sample_count} minta, {EPOCHS} epocha, dim={MODEL_DIM})")
+    _log("=" * 70)
+
+    train_env = env.copy()
+    train_env["WORLD_SIZE"] = str(NUM_GPUS)
+    train_env["MASTER_ADDR"] = MASTER_ADDR
+    train_env["MASTER_PORT"] = MASTER_PORT
+    train_env["JAIDE_EPOCHS"] = str(EPOCHS)
+    train_env["JAIDE_DATASET"] = str(dataset_path)
+    train_env["JAIDE_CORPUS_PATH"] = DATASET_PATH
+    train_env["JAIDE_CHECKPOINT_OUTPUT_DIR"] = str(checkpoint_output_dir)
+    train_env["JAIDE_MODEL_DIM"] = str(MODEL_DIM)
+    train_env["JAIDE_LAYERS"] = str(NUM_LAYERS)
+    train_env["JAIDE_BATCH_SIZE"] = str(BATCH_SIZE)
+    nccl_id_path = f"/tmp/jaide_nccl_id_{run_id}"
+    train_env["JAIDE_NCCL_ID_PATH"] = nccl_id_path
+    train_env["JAIDE_TOTAL_SAMPLES"] = str(sample_count)
+    train_env["JAIDE_MAX_SAMPLES"] = str(min(sample_count, SAMPLE_CAP))
+    train_env["JAIDE_MAX_SEQ_LEN"] = str(MAX_SEQ_LEN)
+    train_env["JAIDE_LEARNING_RATE"] = LEARNING_RATE
+    train_env["JAIDE_VOCAB_SIZE"] = str(VOCAB_SIZE)
+    train_env["JAIDE_TOKENIZER_VOCAB"] = CHECKPOINT_PATH
+    train_env["JAIDE_SPECTRAL_NORM_TARGET"] = SPECTRAL_NORM_TARGET
+    train_env["JAIDE_SPECTRAL_POWER_ITERATIONS"] = str(SPECTRAL_POWER_ITERATIONS)
+    train_env["JAIDE_SEED_OFFSET"] = str(SEED_OFFSET)
+    train_env["JAIDE_GRAD_MEAN"] = GRAD_MEAN
+    train_env["JAIDE_NORMALIZED_GRADIENT_FLOW"] = NORMALIZED_GRADIENT_FLOW
+    train_env["JAIDE_GRADIENT_CLIP_NORM"] = GRADIENT_CLIP_NORM
+    train_env["JAIDE_SFD_TRUST_RATIO"] = SFD_TRUST_RATIO
+    train_env["JAIDE_SFD_WEIGHT_FLOOR"] = SFD_WEIGHT_FLOOR
+    train_env["JAIDE_SPECTRAL_INTERVAL"] = str(SPECTRAL_INTERVAL)
+    train_env["JAIDE_LOGDET_WEIGHT"] = LOGDET_WEIGHT
+    train_env["JAIDE_CLIP_MIN"] = CLIP_MIN
+    train_env["JAIDE_CLIP_MAX"] = CLIP_MAX
+    train_env["JAIDE_CHECKPOINT_VERSION"] = str(CHECKPOINT_VERSION)
+    train_env["JAIDE_CHECKPOINT_INTERVAL_EPOCHS"] = str(CHECKPOINT_INTERVAL_EPOCHS)
+    if RESUME_CHECKPOINT:
+        train_env["JAIDE_RESUME_CHECKPOINT"] = RESUME_CHECKPOINT
+    train_env["JAIDE_TOKENIZER_LANGUAGE"] = "english"
+    train_env["JAIDE_REASONING_CYCLES"] = str(REASONING_CYCLES)
+    train_env["JAIDE_RELATIONAL_PASS_INTERVAL"] = str(RELATIONAL_PASS_INTERVAL)
+    train_env["JAIDE_RECONSTRUCTION_ALPHA"] = RECONSTRUCTION_ALPHA
+    train_env["JAIDE_PHASE_A_STEPS"] = str(PHASE_A_STEPS)
+    train_env["JAIDE_PHASE_B_STEPS"] = str(PHASE_B_STEPS)
+    train_env["JAIDE_SHUFFLE_TARGET_CONTROL"] = SHUFFLE_TARGET_CONTROL
+    train_env["JAIDE_TARGET_SOURCE_FROZEN"] = TARGET_SOURCE_FROZEN
+    train_env["JAIDE_SPECTRAL_DEPTH_COMPENSATION"] = SPECTRAL_DEPTH_COMPENSATION
+    train_env["JAIDE_SKIP_KNOWLEDGE_GRAPH"] = SKIP_KNOWLEDGE_GRAPH
+    train_env["JAIDE_GRAPH_CHUNK_SIZE"] = GRAPH_CHUNK_SIZE
+    train_env["JAIDE_INIT_SPECTRAL_ITERS"] = INIT_SPECTRAL_ITERS
+    train_env["JAIDE_FUTHARK_UNIFIED_MEMORY"] = "0"
+    _export_anchor_list(train_env)
+    train_env["JAIDE_VOCAB_READY"] = "1"
+    train_env["NCCL_DEBUG"] = NCCL_DEBUG
+    train_env["NCCL_IB_DISABLE"] = NCCL_IB_DISABLE
+    train_env["NCCL_SOCKET_IFNAME"] = NCCL_SOCKET_IFNAME
+    train_env["NCCL_P2P_DISABLE"] = "0"
+    train_env["NCCL_SHM_DISABLE"] = "0"
+    train_env["NCCL_NVLS_ENABLE"] = "0"
+    train_env["CUDA_DEVICE_ORDER"] = CUDA_DEVICE_ORDER
+    train_env["JAIDE_RELATIONAL_FAST"] = JAIDE_RELATIONAL_FAST
+    futhark_cache_path = checkpoint_output_dir / f"futhark_gpu_cache_{source_fp[:20]}.bin"
+    train_env["JAIDE_FUTHARK_CACHE"] = str(futhark_cache_path)
+
+    _clear_rank_coordination_files(nccl_id_path)
+
+    training_command = [str(distributed_bin)]
+    if NCU_ENABLE:
+        ncu_path = shutil.which("ncu")
+        if not ncu_path:
+            raise RuntimeError("JAIDE_BENCH_NCU=1 de az ncu eszköz nem található a rendszerben")
+        training_command = [
+            ncu_path,
+            "--target-processes",
+            "all",
+            "--csv",
+            "--page",
+            "raw",
+            "--launch-count",
+            "20",
+            "--metrics",
+            "sm__warps_active.avg.pct_of_peak_sustained_active,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__time_duration.sum",
+            str(distributed_bin),
+        ]
+    monitor_path = Path("/tmp") / f"jaide_gpu_monitor_{run_id}.csv"
+    monitor_file = monitor_path.open("w", encoding="utf-8")
+    monitor_process = subprocess.Popen(
+        [
+            "nvidia-smi",
+            "--query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw,clocks.sm",
+            "--format=csv,noheader,nounits",
+            "-lms",
+            "500",
+        ],
+        stdout=monitor_file,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    t0 = time.time()
+    watchdog_error: Optional[str] = None
+    try:
+        rc_c, out_c, _ = _run_multirank(
+            cmd=training_command,
+            cwd=project_dir,
+            base_env=train_env,
+            num_gpus=NUM_GPUS,
+            nccl_id_path=nccl_id_path,
+            timeout=min(72000, TIMEOUT_SEC - INFERENCE_STARTUP_TIMEOUT_SEC - 90),
+            init_deadline_sec=INIT_DEADLINE_SEC,
+            idle_watchdog_sec=IDLE_WATCHDOG_SEC,
         )
-    if sample_count <= 0 and token_dataset_file.exists():
-        sample_count = _count_nonempty_lines(Path(dataset_path))
+    except RuntimeError as exc:
+        rc_c = 1
+        out_c = str(exc)
+        watchdog_error = str(exc)
+        _log(f"Betanítási watchdog: {exc}")
+    finally:
+        _terminate_process_group(monitor_process)
+        monitor_process.wait()
+        monitor_file.close()
+    phase_c_duration = time.time() - t0
+    training_succeeded = rc_c == 0
+    training_failure_class = _classify_training_failure(out_c, watchdog_error is not None, "[Step " in out_c)
+    gpu_monitor_text = monitor_path.read_text(encoding="utf-8") if monitor_path.exists() else ""
+    gpu_monitor_metrics = _parse_gpu_monitor(gpu_monitor_text)
+    _write_report(report_dir, "phase_c_gpu_monitor.csv", gpu_monitor_text)
 
-    training_succeeded = False
-    training_started_ns = 0
-
-    if not distributed_bin.exists():
-        result["phases"]["C_training_convergence"] = {"skipped": "A disztributált bináris hiányzik"}
-    elif not dataset_path or not Path(dataset_path).exists() or sample_count <= 0:
-        result["phases"]["C_training_convergence"] = {"skipped": "Az adathalmaz nincs előkészítve"}
-    else:
-        _log("=" * 70)
-        _log(f"C FÁZIS: BETANÍTÁS ({sample_count} minta, {EPOCHS} epocha, dim={MODEL_DIM})")
-        _log("=" * 70)
-
-        train_env = env.copy()
-        train_env["WORLD_SIZE"] = str(NUM_GPUS)
-        train_env["MASTER_ADDR"] = MASTER_ADDR
-        train_env["MASTER_PORT"] = MASTER_PORT
-        train_env["JAIDE_EPOCHS"] = str(EPOCHS)
-        train_env["JAIDE_DATASET"] = str(dataset_path)
-        train_env["JAIDE_MODEL_DIM"] = str(MODEL_DIM)
-        train_env["JAIDE_LAYERS"] = str(NUM_LAYERS)
-        train_env["JAIDE_BATCH_SIZE"] = str(BATCH_SIZE)
-        nccl_id_path = f"/tmp/jaide_nccl_id_{run_id}"
-        train_env["JAIDE_NCCL_ID_PATH"] = nccl_id_path
-        train_env["JAIDE_TOTAL_SAMPLES"] = str(sample_count)
-        train_env["JAIDE_MAX_SAMPLES"] = str(min(sample_count, SAMPLE_CAP))
-        train_env["JAIDE_MAX_SEQ_LEN"] = str(MAX_SEQ_LEN)
-        train_env["JAIDE_LEARNING_RATE"] = LEARNING_RATE
-        train_env["JAIDE_VOCAB_SIZE"] = str(VOCAB_SIZE)
-        train_env["JAIDE_TOKENIZER_VOCAB"] = CHECKPOINT_PATH
-        train_env["JAIDE_SPECTRAL_NORM_TARGET"] = SPECTRAL_NORM_TARGET
-        train_env["JAIDE_SPECTRAL_POWER_ITERATIONS"] = str(SPECTRAL_POWER_ITERATIONS)
-        train_env["JAIDE_SEED_OFFSET"] = str(SEED_OFFSET)
-        train_env["JAIDE_GRAD_MEAN"] = GRAD_MEAN
-        train_env["JAIDE_NORMALIZED_GRADIENT_FLOW"] = NORMALIZED_GRADIENT_FLOW
-        train_env["JAIDE_GRADIENT_CLIP_NORM"] = GRADIENT_CLIP_NORM
-        train_env["JAIDE_SFD_TRUST_RATIO"] = SFD_TRUST_RATIO
-        train_env["JAIDE_SFD_WEIGHT_FLOOR"] = SFD_WEIGHT_FLOOR
-        train_env["JAIDE_SPECTRAL_INTERVAL"] = str(SPECTRAL_INTERVAL)
-        train_env["JAIDE_LOGDET_WEIGHT"] = LOGDET_WEIGHT
-        train_env["JAIDE_CLIP_MIN"] = CLIP_MIN
-        train_env["JAIDE_CLIP_MAX"] = CLIP_MAX
-        train_env["JAIDE_CHECKPOINT_VERSION"] = str(CHECKPOINT_VERSION)
-        train_env["JAIDE_CHECKPOINT_INTERVAL_EPOCHS"] = str(CHECKPOINT_INTERVAL_EPOCHS)
-        if RESUME_CHECKPOINT:
-            train_env["JAIDE_RESUME_CHECKPOINT"] = RESUME_CHECKPOINT
-        train_env["JAIDE_TOKENIZER_LANGUAGE"] = "english"
-        train_env["JAIDE_REASONING_CYCLES"] = str(REASONING_CYCLES)
-        train_env["JAIDE_RELATIONAL_PASS_INTERVAL"] = str(RELATIONAL_PASS_INTERVAL)
-        train_env["JAIDE_RECONSTRUCTION_ALPHA"] = RECONSTRUCTION_ALPHA
-        train_env["JAIDE_PHASE_A_STEPS"] = str(PHASE_A_STEPS)
-        train_env["JAIDE_PHASE_B_STEPS"] = str(PHASE_B_STEPS)
-        train_env["JAIDE_SHUFFLE_TARGET_CONTROL"] = SHUFFLE_TARGET_CONTROL
-        train_env["JAIDE_TARGET_SOURCE_FROZEN"] = TARGET_SOURCE_FROZEN
-        train_env["JAIDE_SPECTRAL_DEPTH_COMPENSATION"] = SPECTRAL_DEPTH_COMPENSATION
-        train_env["JAIDE_SKIP_KNOWLEDGE_GRAPH"] = SKIP_KNOWLEDGE_GRAPH
-        train_env["JAIDE_GRAPH_CHUNK_SIZE"] = GRAPH_CHUNK_SIZE
-        train_env["JAIDE_INIT_SPECTRAL_ITERS"] = INIT_SPECTRAL_ITERS
-        train_env["JAIDE_FUTHARK_UNIFIED_MEMORY"] = "0"
-        _export_anchor_list(train_env)
-        vocab_file = Path(CHECKPOINT_PATH)
-        if vocab_file.is_file() and vocab_file.stat().st_size > 0:
-            train_env["JAIDE_VOCAB_READY"] = "1"
-            _log(
-                f"Meglévő szótár megtalálva itt: {vocab_file} ({vocab_file.stat().st_size} bájt), a BPE tanítás átugorva (JAIDE_VOCAB_READY=1)"
-            )
-        else:
-            train_env.pop("JAIDE_VOCAB_READY", None)
-            _log(f"Nincs meglévő szótár itt: {vocab_file}, a BPE szótárépítés a 0. rangú folyamaton fog lefutni")
-        train_env["NCCL_DEBUG"] = NCCL_DEBUG
-        train_env["NCCL_IB_DISABLE"] = NCCL_IB_DISABLE
-        train_env["NCCL_SOCKET_IFNAME"] = NCCL_SOCKET_IFNAME
-        train_env["NCCL_P2P_DISABLE"] = "0"
-        train_env["NCCL_SHM_DISABLE"] = "0"
-        train_env["NCCL_NVLS_ENABLE"] = "0"
-        train_env["CUDA_DEVICE_ORDER"] = CUDA_DEVICE_ORDER
-        train_env["JAIDE_RELATIONAL_FAST"] = JAIDE_RELATIONAL_FAST
-        cache_hasher = hashlib.sha256()
-        for relative in (
-            "src/hw/accel/main.fut",
-            "src/hw/accel/futhark_kernels.fut",
-            "src/hw/accel/futhark_abi_check.c",
-        ):
-            cache_hasher.update((PROJECT_MOUNT_PATH / relative).read_bytes())
-        cache_hasher.update(b"futhark-0.26.4-cuda-sm100")
-        cache_hasher.update(source_fp.encode("utf-8"))
-        futhark_cache_path = CHECKPOINT_MOUNT_PATH / f"futhark_gpu_cache_{cache_hasher.hexdigest()[:20]}.bin"
-        train_env["JAIDE_FUTHARK_CACHE"] = str(futhark_cache_path)
-
-        _clear_rank_coordination_files(nccl_id_path)
-
-        training_command = [str(distributed_bin)]
-        if NCU_ENABLE:
-            ncu_path = shutil.which("ncu")
-            if not ncu_path:
-                raise RuntimeError("JAIDE_BENCH_NCU=1 de az ncu eszköz nem található a rendszerben")
-            training_command = [
-                ncu_path,
-                "--target-processes",
-                "all",
-                "--csv",
-                "--page",
-                "raw",
-                "--launch-count",
-                "20",
-                "--metrics",
-                "sm__warps_active.avg.pct_of_peak_sustained_active,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__time_duration.sum",
-                str(distributed_bin),
-            ]
-        monitor_path = Path("/tmp") / f"jaide_gpu_monitor_{run_id}.csv"
-        monitor_file = monitor_path.open("w", encoding="utf-8")
-        monitor_process = subprocess.Popen(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw,clocks.sm",
-                "--format=csv,noheader,nounits",
-                "-lms",
-                "500",
-            ],
-            stdout=monitor_file,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        t0 = time.time()
-        training_started_ns = time.time_ns()
-        watchdog_error: Optional[str] = None
-        try:
-            rc_c, out_c, _ = _run_multirank(
-                cmd=training_command,
-                cwd=project_dir,
-                base_env=train_env,
-                num_gpus=NUM_GPUS,
-                nccl_id_path=nccl_id_path,
-                timeout=72000,
-                init_deadline_sec=INIT_DEADLINE_SEC,
-                idle_watchdog_sec=IDLE_WATCHDOG_SEC,
-            )
-        except RuntimeError as exc:
-            rc_c = 1
-            out_c = str(exc)
-            watchdog_error = str(exc)
-            _log(f"Betanítási watchdog: {exc}")
-        finally:
-            _terminate_process_group(monitor_process)
-            monitor_process.wait()
-            monitor_file.close()
-        phase_c_duration = time.time() - t0
-        training_succeeded = rc_c == 0
-        training_failure_class = _classify_training_failure(out_c, watchdog_error is not None, "[Step " in out_c)
-        gpu_monitor_text = monitor_path.read_text(encoding="utf-8") if monitor_path.exists() else ""
-        gpu_monitor_metrics = _parse_gpu_monitor(gpu_monitor_text)
-        _write_report(report_dir, "phase_c_gpu_monitor.csv", gpu_monitor_text)
-
-        loss_curve: List[Tuple[int, float]] = []
-        recon_curve: List[Tuple[int, float]] = []
-        source_rms_curve: List[Tuple[int, float]] = []
-        epoch_metrics: List[Dict[str, Any]] = []
-        timing_keys = (
-            "dataset_ms",
-            "tokenizer_ms",
-            "model_compile_initialization_ms",
-            "graph_ms",
-            "startup_total_ms",
-            "spectral_ms",
-            "relational_ms",
-            "reduction_update_ms",
-            "capture_ms",
-            "write_ms",
-            "step_total_ms",
-        )
-        timing_samples: Dict[str, List[int]] = {key: [] for key in timing_keys}
-        throughput_samples: List[Tuple[int, int]] = []
-        for line in out_c.splitlines():
-            for timing_key in timing_keys:
-                marker = timing_key + "="
-                if marker in line:
-                    try:
-                        timing_samples[timing_key].append(int(line.split(marker, 1)[1].split()[0]))
-                    except (ValueError, IndexError):
-                        pass
-            if "global_tokens=" in line and "step_total_ms=" in line:
+    loss_curve: List[Tuple[int, float]] = []
+    recon_curve: List[Tuple[int, float]] = []
+    source_rms_curve: List[Tuple[int, float]] = []
+    epoch_metrics: List[Dict[str, Any]] = []
+    timing_keys = (
+        "dataset_ms",
+        "tokenizer_ms",
+        "model_compile_initialization_ms",
+        "graph_ms",
+        "startup_total_ms",
+        "spectral_ms",
+        "relational_ms",
+        "reduction_update_ms",
+        "capture_ms",
+        "write_ms",
+        "step_total_ms",
+    )
+    timing_samples: Dict[str, List[int]] = {key: [] for key in timing_keys}
+    throughput_samples: List[Tuple[int, int]] = []
+    for line in out_c.splitlines():
+        for timing_key in timing_keys:
+            marker = timing_key + "="
+            if marker in line:
                 try:
-                    token_count = int(line.split("global_tokens=", 1)[1].split()[0])
-                    step_time_ms = int(line.split("step_total_ms=", 1)[1].split()[0])
-                    if token_count > 0 and step_time_ms > 0:
-                        throughput_samples.append((token_count, step_time_ms))
+                    timing_samples[timing_key].append(int(line.split(marker, 1)[1].split()[0]))
                 except (ValueError, IndexError):
                     pass
-            if "[Step " in line and "Loss:" in line:
-                try:
-                    s_part = line.split("[Step ")[1].split("]")[0].strip()
-                    step_index = int(s_part)
-                    l_part = line.split("Loss:")[1].strip().split()[0]
-                    loss_curve.append((step_index, float(l_part)))
-                except (ValueError, IndexError):
-                    continue
-                if "Recon:" in line:
-                    try:
-                        r_part = line.split("Recon:")[1].strip().split()[0]
-                        recon_curve.append((step_index, float(r_part)))
-                    except (ValueError, IndexError):
-                        pass
-                if "SourceRMS:" in line:
-                    try:
-                        rms_part = line.split("SourceRMS:")[1].strip().split()[0]
-                        source_rms_curve.append((step_index, float(rms_part)))
-                    except (ValueError, IndexError):
-                        pass
-            if "[Epoch " in line and "Loss:" in line and "Time:" in line:
-                try:
-                    epoch_line = line.split("[Epoch ", 1)[1]
-                    after_bracket = epoch_line.split("]", 1)[1]
-                    loss_str = after_bracket.split("Loss:")[1].split("|")[0].strip()
-                    time_str = after_bracket.split("Time:")[1].strip().rstrip("s")
-                    epoch_metrics.append(
-                        {
-                            "loss": float(loss_str),
-                            "time_s": float(time_str),
-                        }
-                    )
-                except (ValueError, IndexError):
-                    pass
-
-        metrics_path = CHECKPOINT_MOUNT_PATH / "training_metrics.json"
-        training_metrics_json: Optional[Dict[str, Any]] = None
-        if metrics_path.exists():
+        if "global_tokens=" in line and "step_total_ms=" in line:
             try:
-                metrics_text = metrics_path.read_text(encoding="utf-8")
-                training_metrics_json = json.loads(metrics_text)
-                _write_report(report_dir, "training_metrics.json", metrics_text)
-            except (json.JSONDecodeError, OSError):
+                token_count = int(line.split("global_tokens=", 1)[1].split()[0])
+                step_time_ms = int(line.split("step_total_ms=", 1)[1].split()[0])
+                if token_count > 0 and step_time_ms > 0:
+                    throughput_samples.append((token_count, step_time_ms))
+            except (ValueError, IndexError):
+                pass
+        if "[Step " in line and "Loss:" in line:
+            try:
+                s_part = line.split("[Step ")[1].split("]")[0].strip()
+                step_index = int(s_part)
+                l_part = line.split("Loss:")[1].strip().split()[0]
+                loss_curve.append((step_index, float(l_part)))
+            except (ValueError, IndexError):
+                continue
+            if "Recon:" in line:
+                try:
+                    r_part = line.split("Recon:")[1].strip().split()[0]
+                    recon_curve.append((step_index, float(r_part)))
+                except (ValueError, IndexError):
+                    pass
+            if "SourceRMS:" in line:
+                try:
+                    rms_part = line.split("SourceRMS:")[1].strip().split()[0]
+                    source_rms_curve.append((step_index, float(rms_part)))
+                except (ValueError, IndexError):
+                    pass
+        if "[Epoch " in line and "Loss:" in line and "Time:" in line:
+            try:
+                epoch_line = line.split("[Epoch ", 1)[1]
+                after_bracket = epoch_line.split("]", 1)[1]
+                loss_str = after_bracket.split("Loss:")[1].split("|")[0].strip()
+                time_str = after_bracket.split("Time:")[1].strip().rstrip("s")
+                epoch_metrics.append(
+                    {
+                        "loss": float(loss_str),
+                        "time_s": float(time_str),
+                    }
+                )
+            except (ValueError, IndexError):
                 pass
 
-        result["phases"]["C_training_convergence"] = {
-            "returncode": rc_c,
-            "duration_s": round(phase_c_duration, 2),
-            "sample_count": sample_count,
-            "loss_curve_length": len(loss_curve),
-            "first_loss": loss_curve[0][1] if loss_curve else None,
-            "last_loss": loss_curve[-1][1] if loss_curve else None,
-            "recon_curve_length": len(recon_curve),
-            "first_recon": recon_curve[0][1] if recon_curve else None,
-            "last_recon": recon_curve[-1][1] if recon_curve else None,
-            "recon_converged": (len(recon_curve) >= 2 and recon_curve[-1][1] < recon_curve[0][1]) if recon_curve else False,
-            "first_source_rms": source_rms_curve[0][1] if source_rms_curve else None,
-            "last_source_rms": source_rms_curve[-1][1] if source_rms_curve else None,
-            "source_collapse_suspected": (
-                len(source_rms_curve) >= 2
-                and source_rms_curve[0][1] > 0.0
-                and source_rms_curve[-1][1] < source_rms_curve[0][1] * 0.5
-            ) if source_rms_curve else False,
-            "num_gpus": NUM_GPUS,
-            "reconstruction_alpha": RECONSTRUCTION_ALPHA,
-            "phase_a_steps": PHASE_A_STEPS,
-            "phase_b_steps": PHASE_B_STEPS,
-            "shuffle_target_control": SHUFFLE_TARGET_CONTROL,
-            "effective_batch_size": BATCH_SIZE * NUM_GPUS,
-            "epoch_metrics": epoch_metrics,
-            "training_metrics_json": training_metrics_json,
-            "gpu_monitor": gpu_monitor_metrics,
-            "gpu_telemetry_available": bool(gpu_monitor_metrics),
-            "gpu_memory_telemetry_available": bool(gpu_monitor_metrics) and all(
-                "memory_used_mib" in metrics and metrics["memory_used_mib"].get("count", 0) > 0
-                for metrics in gpu_monitor_metrics.values()
-            ),
-            "ncu_enabled": NCU_ENABLE,
-            "ncu_occupancy_metric_present": ("sm__warps_active.avg.pct_of_peak_sustained_active" in out_c) if NCU_ENABLE else None,
-            "sampled_tokens_per_second": (
-                sum(tokens for tokens, _ in throughput_samples) * 1000.0 /
-                sum(milliseconds for _, milliseconds in throughput_samples)
-            ) if throughput_samples else None,
-            "timing_ms": {
-                key: {
-                    "count": len(values),
-                    "min": min(values) if values else None,
-                    "max": max(values) if values else None,
-                    "mean": (sum(values) / len(values)) if values else None,
-                }
-                for key, values in timing_samples.items()
-            },
-            "converged": (len(loss_curve) >= 2 and loss_curve[-1][1] < loss_curve[0][1]) if loss_curve else False,
-            "failure_class": training_failure_class,
-            "watchdog_error": watchdog_error,
-            "reached_step_one": any(step == 1 for step, _ in loss_curve),
-        }
-        _write_report(report_dir, "phase_c_training.log", out_c)
-        _write_report(
-            report_dir,
-            "phase_c_loss_curve.jsonl",
-            "\n".join(json.dumps({"step": s, "loss": l}) for s, l in loss_curve),
-        )
-        _write_report(
-            report_dir,
-            "phase_c_recon_curve.jsonl",
-            "\n".join(json.dumps({"step": s, "recon": r}) for s, r in recon_curve),
-        )
-        _write_report(
-            report_dir,
-            "phase_c_source_rms_curve.jsonl",
-            "\n".join(json.dumps({"step": s, "source_rms": v}) for s, v in source_rms_curve),
-        )
-        checkpoint_volume.commit()
+    metrics_path = checkpoint_output_dir / "training_metrics.json"
+    training_metrics_json: Optional[Dict[str, Any]] = None
+    if metrics_path.exists():
+        try:
+            metrics_text = metrics_path.read_text(encoding="utf-8")
+            training_metrics_json = json.loads(metrics_text)
+            _write_report(report_dir, "training_metrics.json", metrics_text)
+        except (json.JSONDecodeError, OSError):
+            pass
 
-    if not inference_bin.exists():
-        result["phases"]["D_inference"] = {"skipped": "Az inferencia bináris hiányzik"}
-    elif not training_succeeded:
+    result["phases"]["C_training_convergence"] = {
+        "returncode": rc_c,
+        "duration_s": round(phase_c_duration, 2),
+        "sample_count": sample_count,
+        "loss_curve_length": len(loss_curve),
+        "first_loss": loss_curve[0][1] if loss_curve else None,
+        "last_loss": loss_curve[-1][1] if loss_curve else None,
+        "recon_curve_length": len(recon_curve),
+        "first_recon": recon_curve[0][1] if recon_curve else None,
+        "last_recon": recon_curve[-1][1] if recon_curve else None,
+        "recon_converged": (len(recon_curve) >= 2 and recon_curve[-1][1] < recon_curve[0][1]) if recon_curve else False,
+        "first_source_rms": source_rms_curve[0][1] if source_rms_curve else None,
+        "last_source_rms": source_rms_curve[-1][1] if source_rms_curve else None,
+        "source_collapse_suspected": (
+            len(source_rms_curve) >= 2
+            and source_rms_curve[0][1] > 0.0
+            and source_rms_curve[-1][1] < source_rms_curve[0][1] * 0.5
+        ) if source_rms_curve else False,
+        "num_gpus": NUM_GPUS,
+        "reconstruction_alpha": RECONSTRUCTION_ALPHA,
+        "phase_a_steps": PHASE_A_STEPS,
+        "phase_b_steps": PHASE_B_STEPS,
+        "shuffle_target_control": SHUFFLE_TARGET_CONTROL,
+        "effective_batch_size": BATCH_SIZE * NUM_GPUS,
+        "epoch_metrics": epoch_metrics,
+        "training_metrics_json": training_metrics_json,
+        "gpu_monitor": gpu_monitor_metrics,
+        "gpu_telemetry_available": bool(gpu_monitor_metrics),
+        "gpu_memory_telemetry_available": bool(gpu_monitor_metrics) and all(
+            "memory_used_mib" in metrics and metrics["memory_used_mib"].get("count", 0) > 0
+            for metrics in gpu_monitor_metrics.values()
+        ),
+        "ncu_enabled": NCU_ENABLE,
+        "ncu_occupancy_metric_present": ("sm__warps_active.avg.pct_of_peak_sustained_active" in out_c) if NCU_ENABLE else None,
+        "sampled_tokens_per_second": (
+            sum(tokens for tokens, _ in throughput_samples) * 1000.0 /
+            sum(milliseconds for _, milliseconds in throughput_samples)
+        ) if throughput_samples else None,
+        "timing_ms": {
+            key: {
+                "count": len(values),
+                "min": min(values) if values else None,
+                "max": max(values) if values else None,
+                "mean": (sum(values) / len(values)) if values else None,
+            }
+            for key, values in timing_samples.items()
+        },
+        "converged": (len(loss_curve) >= 2 and loss_curve[-1][1] < loss_curve[0][1]) if loss_curve else False,
+        "failure_class": training_failure_class,
+        "watchdog_error": watchdog_error,
+        "reached_step_one": any(step == 1 for step, _ in loss_curve),
+    }
+    _write_report(report_dir, "phase_c_training.log", out_c)
+    _write_report(
+        report_dir,
+        "phase_c_loss_curve.jsonl",
+        "\n".join(json.dumps({"step": s, "loss": l}) for s, l in loss_curve),
+    )
+    _write_report(
+        report_dir,
+        "phase_c_recon_curve.jsonl",
+        "\n".join(json.dumps({"step": s, "recon": r}) for s, r in recon_curve),
+    )
+    _write_report(
+        report_dir,
+        "phase_c_source_rms_curve.jsonl",
+        "\n".join(json.dumps({"step": s, "source_rms": v}) for s, v in source_rms_curve),
+    )
+    checkpoint_volume.commit()
+
+    if not training_succeeded:
         result["phases"]["D_inference"] = {
             "skipped": "A betanítás nem fejeződött be sikeresen; a régi checkpoint tesztelése elutasítva",
             "server_up": False,
@@ -2122,15 +1901,13 @@ def run_gpu_train_and_infer(
         _log("D FÁZIS: INFERENCIA SZERVER FÜSTTESZT")
         _log("=" * 70)
 
-        model_candidates: List[Path] = []
-        for candidate in CHECKPOINT_MOUNT_PATH.rglob("model.ckpt"):
-            try:
-                if candidate.stat().st_mtime_ns >= training_started_ns:
-                    model_candidates.append(candidate)
-            except OSError:
-                continue
-        model_candidates.sort(key=lambda candidate: (candidate.stat().st_mtime_ns, str(candidate)), reverse=True)
-        model_path = str(model_candidates[0]) if model_candidates else None
+        model_candidates = list(checkpoint_output_dir.glob("epoch_*/model.ckpt"))
+        newest_model = max(
+            model_candidates,
+            key=lambda path: int(path.parent.name.removeprefix("epoch_")),
+            default=None,
+        )
+        model_path = str(newest_model) if newest_model is not None else None
         _log(f"Kiválasztott friss modellfájl: {model_path}")
 
         if not model_path:
@@ -2157,40 +1934,34 @@ def run_gpu_train_and_infer(
                 try:
                     server_up = False
                     health_json = ""
-                    health: Optional[Dict[str, Any]] = None
-                    startup_attempts = max(1, INFERENCE_STARTUP_TIMEOUT_SEC * 2)
-                    for _ in range(startup_attempts):
-                        time.sleep(0.5)
-                        rc_h, out_h, _ = _run(
+                    deadline = time.monotonic() + INFERENCE_STARTUP_TIMEOUT_SEC
+                    while srv_proc.poll() is None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        response = subprocess.run(
                             [
-                                "curl",
-                                "-sS",
-                                "-o",
-                                "/tmp/health.json",
-                                "-w",
-                                "%{http_code}",
+                                "curl", "--silent", "--show-error", "--fail",
+                                "--noproxy", "*", "--max-time", str(min(remaining, 2.0)),
                                 "http://127.0.0.1:8080/v1/health",
                             ],
-                            cwd=project_dir,
-                            env=inf_env,
+                            capture_output=True,
                             check=False,
-                            timeout=10,
                         )
-                        if rc_h != 0 or out_h.strip() != "200" or not Path("/tmp/health.json").exists():
-                            continue
-                        health_json = Path("/tmp/health.json").read_text(
-                            encoding="utf-8", errors="replace"
-                        )
-                        try:
-                            parsed_health = json.loads(health_json)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(parsed_health, dict):
-                            continue
-                        health = parsed_health
-                        if health.get("status") == "healthy" and health.get("model_loaded") is True:
-                            server_up = True
-                            break
+                        if response.returncode == 0:
+                            health_json = response.stdout.decode("utf-8", errors="replace")
+                            try:
+                                parsed_health = json.loads(health_json)
+                            except json.JSONDecodeError:
+                                parsed_health = None
+                            if (
+                                isinstance(parsed_health, dict)
+                                and parsed_health.get("status") == "healthy"
+                                and parsed_health.get("model_loaded") is True
+                            ):
+                                server_up = True
+                                break
+                        time.sleep(max(0.0, min(0.5, deadline - time.monotonic())))
 
                     if not server_up:
                         try:
@@ -2216,6 +1987,10 @@ def run_gpu_train_and_infer(
                             [
                                 "curl",
                                 "-sS",
+                                "--noproxy",
+                                "*",
+                                "--max-time",
+                                "59",
                                 "-o",
                                 str(inference_response_path),
                                 "-w",
@@ -2252,8 +2027,10 @@ def run_gpu_train_and_infer(
                         generated_text_value = ""
                         if isinstance(parsed, dict):
                             raw_tokens = parsed.get("tokens")
-                            if isinstance(raw_tokens, list):
-                                generated_tokens = [t for t in raw_tokens if isinstance(t, int)]
+                            if isinstance(raw_tokens, list) and all(
+                                type(token) is int and 0 <= token < VOCAB_SIZE for token in raw_tokens
+                            ):
+                                generated_tokens = raw_tokens
                             raw_text = parsed.get("text")
                             if isinstance(raw_text, str):
                                 generated_text_value = raw_text
@@ -2261,7 +2038,11 @@ def run_gpu_train_and_infer(
                         distinct_tokens = len(set(generated_tokens))
                         non_reserved = [t for t in generated_tokens if t >= 4]
                         inference_http_status = out_i.strip()
-                        smoke_ok = rc_i == 0 and inference_http_status == "200" and parsed is not None
+                        smoke_ok = (
+                            rc_i == 0 and inference_http_status == "200"
+                            and 0 < len(generated_tokens) <= 20
+                            and bool(non_reserved)
+                        )
 
                         result["phases"]["D_inference"] = {
                             "returncode": rc_i,
@@ -2282,7 +2063,7 @@ def run_gpu_train_and_infer(
                             "smoke_passed": smoke_ok,
                         }
                         if not smoke_ok:
-                            result["phases"]["D_inference"]["error"] = "Az inferencia végpont nem adott érvényes HTTP 200 JSON választ"
+                            result["phases"]["D_inference"]["error"] = "Az inferencia végpont nem adott sikeres HTTP 200 választ érvényes generált tokenekkel"
                         _write_report(report_dir, "phase_d_inference.log", response_body)
                 finally:
                     _terminate_process_group(srv_proc)
@@ -2310,8 +2091,7 @@ def run_gpu_train_and_infer(
     return result
 
 
-@app.local_entrypoint()
-def main() -> None:
+def _validate_settings() -> None:
     if RUN_MODE not in {"all", "prep", "train", "build"}:
         raise ValueError("A JAIDE_BENCH_RUN_MODE értéke csak all, prep, train vagy build lehet")
     if MODEL_DIM <= 0 or MODEL_DIM % 2 != 0:
@@ -2397,7 +2177,23 @@ def main() -> None:
     if not math.isfinite(learning_rate_value) or learning_rate_value <= 0.0:
         raise ValueError("A JAIDE_BENCH_LR értékének véges és pozitív számnak kell lennie")
 
-    run_id = int(time.time())
+    if VOCAB_SIZE <= 260:
+        raise ValueError("A JAIDE_BENCH_VOCAB_SIZE értékének 260-nál nagyobbnak kell lennie")
+    if PRETOKENIZE_WORKERS <= 0:
+        raise ValueError("A JAIDE_BENCH_PRETOKENIZE_WORKERS értékének pozitívnak kell lennie")
+    if Path(DATASET_PATH).resolve() == Path(TOKEN_DATASET_PATH).resolve():
+        raise ValueError("A token dataset és a bemeneti korpusz útvonalának különböznie kell")
+    if RUN_MODE in {"all", "train"}:
+        if CHECKPOINT_INTERVAL_EPOCHS == 0:
+            raise ValueError("Az inferenciateszthez a checkpoint mentésnek engedélyezettnek kell lennie")
+        if TIMEOUT_SEC <= INFERENCE_STARTUP_TIMEOUT_SEC + 90:
+            raise ValueError("A GPU időkeret nem elegendő a betanításhoz és az inferenciához")
+
+
+@app.local_entrypoint()
+def main() -> None:
+    _validate_settings()
+    run_id = time.time_ns()
     _log(f"Futtatás indítása run_id={run_id}")
 
     if RUN_MODE == "train":
@@ -2407,7 +2203,7 @@ def main() -> None:
         print("MEGLÉVŐ ELŐKÉSZÍTETT ÁLLAPOT")
         print("=" * 70)
         print(json.dumps(prep_result, indent=2, default=str))
-    elif SKIP_PREP:
+    elif SKIP_PREP and RUN_MODE != "build":
         _log("CPU előkészítési fázis átugorva (JAIDE_BENCH_SKIP_PREP=1); a meglévő állapot ellenőrzése")
         prep_result = inspect_prepared_state.remote(run_id)
         print("\n" + "=" * 70)
@@ -2416,17 +2212,19 @@ def main() -> None:
         print(json.dumps(prep_result, indent=2, default=str))
     else:
         _log("1. LÉPÉS: CPU előkészítés ellenőrzése / futtatása")
-        prep_result = prepare_cpu.remote(run_id)
+        prep_result = prepare_cpu.remote(run_id, build_only=RUN_MODE == "build")
         print("\n" + "=" * 70)
         print("CPU ELŐKÉSZÍTÉS EREDMÉNYE")
         print("=" * 70)
         print(json.dumps(prep_result, indent=2, default=str))
 
-    if RUN_MODE != "prep" and not prep_result.get("distributed_binary_present"):
+    if RUN_MODE != "prep" and not (
+        prep_result.get("distributed_binary_present") and prep_result.get("inference_binary_present")
+    ):
         print("\n" + "=" * 70)
-        print("MEGSZAKÍTÁS: a disztributált bináris nem áll rendelkezésre")
+        print("MEGSZAKÍTÁS: hiányzik a tanító- vagy inferenciabináris")
         print("=" * 70)
-        raise RuntimeError("A disztributált bináris nem épült fel és meglévő verzió sem található")
+        raise RuntimeError("A tanító- vagy inferenciabináris nem áll rendelkezésre")
 
     dataset_ok = prep_result.get("phases", {}).get("C_prep_dataset", {}).get("sample_count", 0) > 0
     if RUN_MODE != "build" and not dataset_ok:
@@ -2463,3 +2261,14 @@ def main() -> None:
     print("VÉGSŐ EREDMÉNY")
     print("=" * 70)
     print(json.dumps(final, indent=2, default=str))
+
+def cli() -> None:
+    _validate_settings()
+    if not (LOCAL_PROJECT_DIR / "build.zig").is_file():
+        raise SystemExit("A jaide-bench parancsot a JAIDE repository gyökeréből futtasd")
+    with modal.enable_output(), app.run():
+        main()
+
+
+if __name__ == "__main__":
+    cli()

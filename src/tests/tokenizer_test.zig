@@ -1,14 +1,3 @@
-//! Cross-module invariants for the Morpho-Graph Tokenizer.
-//!
-//! These tests protect the properties the training pipeline depends on:
-//! byte-pair training terminates on a bounded corpus, the vocabulary file
-//! round-trips exactly, encoding is lossless for arbitrary UTF-8 input and the
-//! vocabulary produced by training reaches the requested size. The
-//! morphological layer is covered separately: mined roots must drive the
-//! decomposition branch, the mined set must be a pure function of the corpus,
-//! and the anchor positions reported for an encoded text must name the exact
-//! byte offsets of the anchor tokens.
-
 const std = @import("std");
 const jaide = @import("jaide");
 const MGT = jaide.tokenizer.MGT;
@@ -40,9 +29,6 @@ test "byte-pair training terminates and reaches the requested vocabulary size" {
     const corpus = try buildCorpus(allocator);
     defer freeCorpus(allocator, corpus);
 
-    // The fixed corpus above exhausts its mergeable pairs shortly after 500
-    // tokens, so this target is reachable and the assertion below also proves
-    // that training stops exactly at the requested size.
     const target: u32 = 500;
     var tokenizer = try MGT.init(allocator, &.{}, &.{}, target, .english);
     defer tokenizer.deinit();
@@ -53,8 +39,6 @@ test "byte-pair training terminates and reaches the requested vocabulary size" {
     try std.testing.expect(tokenizer.vocabSize() == @as(usize, target));
     try std.testing.expect(tokenizer.bpe_pairs.count() > 0);
 
-    // Every byte must be representable, otherwise encoded corpora would be
-    // silently reduced to the unknown token.
     var byte_value: u32 = 0;
     while (byte_value < 256) : (byte_value += 1) {
         try std.testing.expect(tokenizer.byte_token_ids[byte_value] != null);
@@ -91,8 +75,6 @@ test "encoding round-trips arbitrary text through the vocabulary" {
         defer allocator.free(decoded);
         try std.testing.expectEqualStrings(probe, decoded);
 
-        // A window must never contain more tokens than the corpus bytes plus
-        // the bounded merge overhead allows.
         try std.testing.expect(tokens.items.len <= probe.len);
     }
 }
@@ -150,9 +132,6 @@ test "vocabulary persistence survives a save and load cycle" {
     try std.testing.expectEqual(trained.bpe_pairs.count(), loaded.bpe_pairs.count());
     try std.testing.expectEqual(trained.max_token_len, loaded.max_token_len);
 
-    // The morphological tables travel with the vocabulary: a rank that only
-    // loads the file must decompose and anchor exactly like the trainer that
-    // built it.
     try std.testing.expectEqual(trained.rootCount(), loaded.rootCount());
     try std.testing.expectEqual(trained.anchorCount(), loaded.anchorCount());
 
@@ -221,8 +200,6 @@ test "encoding a very long unbroken record stays bounded" {
     const elapsed_ms = @divTrunc(std.time.nanoTimestamp() - started, std.time.ns_per_ms);
 
     try std.testing.expect(tokens.items.len <= 128);
-    // The match search is bounded by the longest vocabulary token, so a 64 KiB
-    // record must be encoded in well under a second on any development machine.
     try std.testing.expect(elapsed_ms < 1000);
 }
 
@@ -249,9 +226,6 @@ test "unknown words use byte-pair merges instead of collapsing to the unknown to
     try std.testing.expect(tokens.items.len < "scatterflowspectralfisher".len);
 }
 
-/// Vocabulary size the morphology corpus can fill. The corpus is deliberately
-/// small, so its mergeable pairs run out shortly above this target; the tests
-/// below need a target that training reaches exactly.
 const morphology_target: u32 = 340;
 
 fn buildMorphologyCorpus(allocator: std.mem.Allocator) ![]const []const u8 {
@@ -280,8 +254,6 @@ test "morphological roots are mined from the corpus and drive the decomposition"
     try tokenizer.trainBPE(corpus, morphology_target);
     try std.testing.expectEqual(morphology_target, tokenizer.next_token_id);
 
-    // The trainer must have scanned the corpus and registered stems; a
-    // tokenizer that only performed byte-pair merges would leave both empty.
     const stats = tokenizer.root_stats;
     try std.testing.expect(stats.words >= 24);
     try std.testing.expect(stats.candidate_stems > 0);
@@ -291,8 +263,6 @@ test "morphological roots are mined from the corpus and drive the decomposition"
     try std.testing.expect(tokenizer.rootCount() > 0);
     try std.testing.expect(tokenizer.anchors.contains("flurb"));
 
-    // The mined stem, the affix inventory and the encoder must agree: the word
-    // decomposes into exactly prefix, root and suffix and decodes losslessly.
     var decomposed = std.ArrayList(u32).init(allocator);
     defer decomposed.deinit();
 
@@ -311,8 +281,6 @@ test "morphological roots are mined from the corpus and drive the decomposition"
     defer allocator.free(decoded);
     try std.testing.expectEqualStrings("unflurbing", decoded);
 
-    // Encoding takes the same path, so the word must reach the stream as three
-    // tokens instead of a byte-pair fallback.
     var encoded = std.ArrayList(u32).init(allocator);
     defer encoded.deinit();
     try tokenizer.encode("unflurbing", &encoded);
@@ -443,18 +411,12 @@ test "a stem with a single affixed form is not mined" {
     try tokenizer.configureRootMining(.{ .evidence = .paradigm });
     try tokenizer.trainBPE(corpus, 330);
 
-    // "brimtation" splits into the suffix "tion" and the remainder "brimta",
-    // but neither the remainder nor any second affixation of it exists in the
-    // corpus. A miner that trusted a single split would register "brimta" and
-    // spend a vocabulary slot on a truncation; the paradigm requirement rejects
-    // it instead.
     try std.testing.expectEqual(@as(usize, 0), tokenizer.root_stats.candidate_stems);
     try std.testing.expectEqual(@as(usize, 0), tokenizer.rootCount());
     try std.testing.expectEqual(@as(usize, 0), tokenizer.anchorCount());
     try std.testing.expect(!tokenizer.anchors.contains("brimta"));
     try std.testing.expect(!tokenizer.token_to_id.contains("brimta"));
 
-    // Encoding still succeeds: the word is handled by the byte-pair layer.
     var tokens = std.ArrayList(u32).init(allocator);
     defer tokens.deinit();
     try tokenizer.encode("brimtation", &tokens);
@@ -484,11 +446,6 @@ test "a productive english stem is mined and decomposes its inflections" {
     defer tokenizer.deinit();
     try tokenizer.trainBPE(corpus, 360);
 
-    // "connect" is attested as a whole word and behind three different affix
-    // combinations, so it is a root; "connec" only ever appears inside
-    // "connection" and "disconnect" inside "disconnect", so neither is mined.
-    // The default policy is `auto`, and a corpus that proves a paradigm must
-    // never reach the lenient fallback.
     try std.testing.expect(tokenizer.root_stats.evidence == .paradigm);
     try std.testing.expect(!tokenizer.root_stats.fell_back);
     try std.testing.expect(tokenizer.rootCount() > 0);
@@ -516,10 +473,6 @@ test "a productive english stem is mined and decomposes its inflections" {
 test "auto keeps the morphological layer alive when no paradigm can be proven" {
     const allocator = std.testing.allocator;
 
-    // A repeated keyword list: every word appears in exactly one shape, so the
-    // strict rule has no evidence to work with. With the default policy the
-    // miner must fall back to the frequency rule instead of leaving the
-    // morphological layer switched off for the whole run.
     const samples = [_][]const u8{
         "temporal memory surprise spectral relational gradient",
         "relational gradient temporal memory surprise spectral",
@@ -542,8 +495,6 @@ test "auto keeps the morphological layer alive when no paradigm can be proven" {
     try std.testing.expectEqual(tokenizer.root_stats.candidate_stems, tokenizer.rootCount());
     try std.testing.expect(tokenizer.anchorCount() > 0);
 
-    // An explicit policy must not fall back: a caller that asked for the strict
-    // rule gets the strict rule, even when that means no roots at all.
     var strict = try MGT.init(allocator, &.{}, &.{}, 420, .english);
     defer strict.deinit();
     try strict.configureRootMining(.{ .evidence = .paradigm });
@@ -595,9 +546,6 @@ test "the exported anchor list is accepted by the tokenizer anchor parameter" {
     defer allocator.free(content);
     try std.testing.expect(std.mem.endsWith(u8, content, "\n"));
 
-    // The distributed trainer reads exactly this shape: one token per line. The
-    // lines are collected here and handed to the tokenizer's anchor parameter,
-    // which is the call the trainer makes after loading its own vocabulary.
     var anchors = std.ArrayList([]const u8).init(allocator);
     defer anchors.deinit();
 
@@ -620,4 +568,68 @@ test "the exported anchor list is accepted by the tokenizer anchor parameter" {
     for (anchors.items) |anchor| {
         try std.testing.expect(rebuilt.anchors.contains(anchor));
     }
+}
+
+test "training requeues a pair after its frequency decreases" {
+    const allocator = std.testing.allocator;
+    var tokenizer = try MGT.init(allocator, &.{}, &.{}, null, .english);
+    defer tokenizer.deinit();
+    const base_size: u32 = tokenizer.next_token_id + 256;
+    const corpus = [_][]const u8{
+        "abc", "abc", "abc", "abc", "abc", "abc",
+        "ab",  "ab",  "ab",  "ab",  "bc",  "bc",
+        "bc",
+    };
+
+    try tokenizer.trainBPE(&corpus, base_size + 3);
+    try std.testing.expectEqual(base_size + 3, tokenizer.next_token_id);
+    try std.testing.expect(tokenizer.token_to_id.contains("bc"));
+}
+
+test "reserved byte labels in input still round-trip as literal text" {
+    const allocator = std.testing.allocator;
+    var tokenizer = try MGT.init(allocator, &.{}, &.{}, null, .english);
+    defer tokenizer.deinit();
+    try tokenizer.trainBPE(&.{}, tokenizer.next_token_id + 256);
+    const input = "<61> <61><62> signal";
+    var tokens = std.ArrayList(u32).init(allocator);
+    defer tokens.deinit();
+    try tokenizer.encode(input, &tokens);
+    const decoded = try tokenizer.detokenize(tokens.items);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualStrings(input, decoded);
+}
+
+test "bounded encoding preserves a long token and the destination prefix" {
+    const allocator = std.testing.allocator;
+    var tokenizer = try MGT.init(allocator, &.{"longknownword"}, &.{}, null, .english);
+    defer tokenizer.deinit();
+    var tokens = std.ArrayList(u32).init(allocator);
+    defer tokens.deinit();
+    try tokens.append(0);
+    try tokenizer.encodeBounded("longknownword suffix", 1, &tokens);
+    const id = tokenizer.token_to_id.get("longknownword").?;
+    try std.testing.expectEqualSlices(u32, &.{ 0, id }, tokens.items);
+}
+
+test "invalid serialized vocabulary leaves the existing tokenizer usable" {
+    const allocator = std.testing.allocator;
+    var source = try MGT.init(allocator, &.{"source"}, &.{}, null, .english);
+    defer source.deinit();
+    var bytes = std.ArrayList(u8).init(allocator);
+    defer bytes.deinit();
+    try source.writeVocab(bytes.writer());
+
+    var target = try MGT.init(allocator, &.{"original"}, &.{}, null, .english);
+    defer target.deinit();
+    try target.configureRootMining(.{ .evidence = .paradigm });
+    var truncated = std.io.fixedBufferStream(bytes.items[0 .. bytes.items.len - 1]);
+    try std.testing.expectError(error.EndOfStream, target.readVocab(truncated.reader(), truncated.buffer.len));
+    try std.testing.expect(target.token_to_id.contains("original"));
+    try std.testing.expect(!target.token_to_id.contains("source"));
+    var valid = std.io.fixedBufferStream(bytes.items);
+    try target.readVocab(valid.reader(), bytes.items.len);
+    try std.testing.expect(target.token_to_id.contains("source"));
+    try std.testing.expect(!target.token_to_id.contains("original"));
+    try std.testing.expectEqual(MGT.RootEvidence.paradigm, target.rootMiningPolicy().evidence);
 }

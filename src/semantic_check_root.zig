@@ -47,7 +47,9 @@ pub const processor_oftb = @import("processor/oftb.zig");
 pub const processor_rsf = @import("processor/rsf.zig");
 pub const ranker_ranker = @import("ranker/ranker.zig");
 pub const tokenizer_mgt = @import("tokenizer/mgt.zig");
+pub const tools_dataset_text = @import("tools/dataset_text.zig");
 pub const tools_pretokenize = @import("tools/pretokenize.zig");
+pub const tools_train_vocab = @import("tools/train_vocab.zig");
 
 fn referenceNestedDeclarations(comptime T: type) void {
     @setEvalBranchQuota(10_000_000);

@@ -1,7 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const partition = @import("dataset_partition.zig");
 
 pub const magic = "JAIDETOK";
 pub const version: u32 = 1;
+pub const pad_token_id: u32 = 0;
 pub const token_type_u32: u32 = 0;
 pub const header_size: u64 = 64;
 
@@ -9,6 +12,7 @@ pub const Error = error{
     InvalidMagic,
     UnsupportedVersion,
     UnsupportedTokenType,
+    UnsupportedEndianness,
     InvalidHeaderSize,
     InvalidFileSize,
     InvalidTokenCount,
@@ -22,6 +26,20 @@ pub const Error = error{
     IntegerOverflow,
     EmptyDataset,
 };
+
+pub fn predictionLength(tokens: []const u32) Error!usize {
+    const count = std.mem.indexOfScalar(u32, tokens, pad_token_id) orelse tokens.len;
+    for (tokens[count..]) |id| if (id != pad_token_id) return Error.InvalidTokenCount;
+    return count -| 1;
+}
+
+test "prediction length excludes padding and transitions into padding" {
+    try std.testing.expectEqual(@as(usize, 2), try predictionLength(&.{ 8, 12, 31, 0, 0 }));
+    try std.testing.expectEqual(@as(usize, 2), try predictionLength(&.{ 8, 12, 31 }));
+    try std.testing.expectEqual(@as(usize, 0), try predictionLength(&.{ 8, 0 }));
+    try std.testing.expectEqual(@as(usize, 0), try predictionLength(&.{ 0, 0 }));
+    try std.testing.expectError(Error.InvalidTokenCount, predictionLength(&.{ 8, 0, 31 }));
+}
 
 pub const Header = struct {
     format_version: u32,
@@ -57,8 +75,9 @@ pub const Header = struct {
         if (result.format_version != version) return Error.UnsupportedVersion;
         if (result.token_type != token_type_u32) return Error.UnsupportedTokenType;
         if (result.header_size < header_size or result.header_size % 64 != 0) return Error.InvalidHeaderSize;
-        if (result.vocabulary_size == 0) return Error.InvalidVocabularySize;
-        if (result.maximum_sequence_length == 0) return Error.InvalidMaximumSequenceLength;
+        if (result.vocabulary_size == 0 or result.vocabulary_size > @as(u64, std.math.maxInt(u32)) + 1) return Error.InvalidVocabularySize;
+        if (result.maximum_sequence_length == 0 or result.maximum_sequence_length == std.math.maxInt(u64)) return Error.InvalidMaximumSequenceLength;
+        if (result.total_token_count == 0 or result.total_token_count % (result.maximum_sequence_length + 1) != 0) return Error.InvalidTokenCount;
         return result;
     }
 };
@@ -73,8 +92,10 @@ pub const MmapTokenDataset = struct {
     mapping: []align(std.heap.page_size_min) u8,
     payload: []const u32,
     header: Header,
+    digest: [32]u8,
 
     pub fn open(path: []const u8, expected_vocabulary_size: ?u64) !MmapTokenDataset {
+        if (comptime builtin.cpu.arch.endian() != .little) return Error.UnsupportedEndianness;
         const file = if (std.fs.path.isAbsolute(path))
             try std.fs.openFileAbsolute(path, .{ .mode = .read_only })
         else
@@ -98,7 +119,9 @@ pub const MmapTokenDataset = struct {
         const payload_bytes_usize = std.math.mul(usize, token_count, @sizeOf(u32)) catch return Error.IntegerOverflow;
         const raw = mapped[payload_offset .. payload_offset + payload_bytes_usize];
         const mapped_tokens = @as([*]const u32, @ptrCast(@alignCast(raw.ptr)))[0..token_count];
-        return .{ .file = file, .mapping = mapped, .payload = mapped_tokens, .header = parsed };
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(mapped, &digest, .{});
+        return .{ .file = file, .mapping = mapped, .payload = mapped_tokens, .header = parsed, .digest = digest };
     }
 
     pub fn close(self: *MmapTokenDataset) void {
@@ -112,14 +135,12 @@ pub const MmapTokenDataset = struct {
     }
 
     pub fn rankSlice(self: *const MmapTokenDataset, rank: usize, world_size: usize) ![]const u32 {
-        if (world_size == 0) return Error.InvalidWorldSize;
-        if (rank >= world_size) return Error.InvalidRank;
-        const total = self.payload.len;
-        const base = total / world_size;
-        const remainder = total % world_size;
-        const count = base + @intFromBool(rank < remainder);
-        const start = if (rank < remainder) rank * (base + 1) else remainder * (base + 1) + (rank - remainder) * base;
-        return self.payload[start .. start + count];
+        const shard = partition.bounds(self.payload.len, world_size, rank) catch |err| return switch (err) {
+            error.EmptyDataset => Error.EmptyDataset,
+            error.InvalidWorldSize => Error.InvalidWorldSize,
+            error.InvalidRank => Error.InvalidRank,
+        };
+        return self.payload[shard.start .. shard.start + shard.count];
     }
 
     pub fn window(self: *const MmapTokenDataset, start: usize, length: usize) ![]const u32 {
@@ -129,24 +150,81 @@ pub const MmapTokenDataset = struct {
     }
 
     pub fn batchWindow(self: *const MmapTokenDataset, epoch: u64, batch_index: u64, batch_size: usize, sequence_length: usize, rank: usize, world_size: usize) !Window {
-        if (batch_size == 0 or sequence_length == 0) return Error.InvalidBatchIndex;
-        if (world_size == 0 or rank >= world_size) return Error.InvalidWorldSize;
-        const stride = std.math.mul(u64, @intCast(batch_size), @intCast(sequence_length)) catch return Error.IntegerOverflow;
-        const rank_offset = std.math.mul(u64, @intCast(rank), stride) catch return Error.IntegerOverflow;
-        const epoch_offset = std.math.mul(u64, epoch, @intCast(self.payload.len)) catch return Error.IntegerOverflow;
-        const batch_offset = std.math.mul(u64, batch_index, stride) catch return Error.IntegerOverflow;
-        const payload_len_u64 = @as(u64, @intCast(self.payload.len));
-        const wrapped_rank_batch = std.math.add(u64, rank_offset, batch_offset) catch return Error.IntegerOverflow;
-        const raw_start = std.math.add(
-            u64,
-            epoch_offset % payload_len_u64,
-            wrapped_rank_batch % payload_len_u64,
-        ) catch return Error.IntegerOverflow;
-        const start = std.math.cast(usize, raw_start % payload_len_u64) orelse return Error.IntegerOverflow;
-        const needed_u64 = std.math.add(u64, stride, 1) catch return Error.IntegerOverflow;
-        const needed = std.math.cast(usize, needed_u64) orelse return Error.IntegerOverflow;
-        if (needed > self.payload.len) return Error.InsufficientTokens;
-        const adjusted_start = if (start + needed <= self.payload.len) start else 0;
-        return .{ .tokens = self.payload[adjusted_start .. adjusted_start + needed], .global_start = adjusted_start };
+        if (batch_size == 0) return Error.InvalidBatchIndex;
+        if (sequence_length != self.header.maximum_sequence_length) return Error.InvalidMaximumSequenceLength;
+        const sample_width = std.math.add(usize, sequence_length, 1) catch return Error.IntegerOverflow;
+        const total_samples = self.payload.len / sample_width;
+        const shard = partition.bounds(total_samples, world_size, rank) catch |err| return switch (err) {
+            error.EmptyDataset => Error.EmptyDataset,
+            error.InvalidWorldSize => Error.InvalidWorldSize,
+            error.InvalidRank => Error.InvalidRank,
+        };
+        if (shard.count == 0) return Error.InsufficientTokens;
+        const batch_count = 1 + (shard.count - 1) / batch_size;
+        if (batch_index >= batch_count) return Error.InvalidBatchIndex;
+        const epoch_offset = epoch % batch_count;
+        const rotated_index = (@as(u128, batch_index) + epoch_offset) % batch_count;
+        const sample_offset = @as(usize, @intCast(rotated_index)) * batch_size;
+        const samples = @min(batch_size, shard.count - sample_offset);
+        const start = (shard.start + sample_offset) * sample_width;
+        const tokens_in_window = self.payload[start .. start + samples * sample_width];
+        for (tokens_in_window) |token| {
+            if (token >= self.header.vocabulary_size) return Error.TokenOutOfRange;
+        }
+        return .{ .tokens = tokens_in_window, .global_start = @intCast(start) };
     }
 };
+
+test "mapped batches preserve sample boundaries and disjoint rank ownership" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+
+    const header = Header{
+        .format_version = version,
+        .token_type = token_type_u32,
+        .header_size = header_size,
+        .total_token_count = 15,
+        .vocabulary_size = 32,
+        .maximum_sequence_length = 2,
+    };
+    {
+        const file = try temporary.dir.createFile("tokens.bin", .{});
+        defer file.close();
+        try Header.write(file.writer(), header);
+        for (0..15) |token| try file.writer().writeInt(u32, @intCast(token), .little);
+    }
+    const path = try temporary.dir.realpathAlloc(std.testing.allocator, "tokens.bin");
+    defer std.testing.allocator.free(path);
+    var dataset = try MmapTokenDataset.open(path, 32);
+    defer dataset.close();
+
+    const first = try dataset.batchWindow(0, 0, 2, 2, 0, 2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5 }, first.tokens);
+    const tail = try dataset.batchWindow(1, 0, 2, 2, 0, 2);
+    try std.testing.expectEqual(@as(u64, 6), tail.global_start);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 7, 8 }, tail.tokens);
+    const second_rank = try dataset.batchWindow(0, 0, 2, 2, 1, 2);
+    try std.testing.expectEqualSlices(u32, &.{ 9, 10, 11, 12, 13, 14 }, second_rank.tokens);
+    try std.testing.expectError(Error.InvalidBatchIndex, dataset.batchWindow(0, 1, 2, 2, 1, 2));
+    try std.testing.expectError(Error.InvalidMaximumSequenceLength, dataset.batchWindow(0, 0, 2, 1, 0, 2));
+    try std.testing.expectError(Error.InvalidRank, dataset.batchWindow(0, 0, 2, 2, 2, 2));
+}
+
+test "token dataset headers reject empty and incomplete samples" {
+    var storage: [header_size]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&storage);
+    var header = Header{
+        .format_version = version,
+        .token_type = token_type_u32,
+        .header_size = header_size,
+        .total_token_count = 0,
+        .vocabulary_size = 32,
+        .maximum_sequence_length = 2,
+    };
+    try Header.write(stream.writer(), header);
+    try std.testing.expectError(Error.InvalidTokenCount, Header.read(&storage));
+    stream.reset();
+    header.total_token_count = 4;
+    try Header.write(stream.writer(), header);
+    try std.testing.expectError(Error.InvalidTokenCount, Header.read(&storage));
+}

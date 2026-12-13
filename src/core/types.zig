@@ -1790,12 +1790,14 @@ pub fn rsfDiffusionLayout(row_len: usize) ?RSFDiffusionLayout {
 
 pub fn rsfLowerTriangularCount(seq_len: usize) usize {
     if (seq_len < 2) return 0;
-    const product = std.math.mul(usize, seq_len, seq_len - 1) catch return std.math.maxInt(usize);
-    return product / 2;
+    const even = seq_len % 2 == 0;
+    const left = if (even) seq_len / 2 else seq_len;
+    const right = if (even) seq_len - 1 else (seq_len - 1) / 2;
+    return left *| right;
 }
 
 pub fn rsfBitmaskWords(seq_len: usize) usize {
-    return (seq_len + 63) / 64;
+    return seq_len / 64 + @intFromBool(seq_len % 64 != 0);
 }
 
 pub const RSFSequenceMask = struct {

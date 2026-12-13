@@ -8,10 +8,9 @@ const CliError = error{
     InvalidInput,
     TokenOutOfRange,
     InputTooLarge,
-    VocabularyTooLarge,
 };
 
-const pad_token_id: u32 = 0;
+const pad_token_id = dataset.pad_token_id;
 const default_progress_interval_seconds: u64 = 5;
 
 const Options = struct {
@@ -96,29 +95,14 @@ fn parseOptions(allocator: std.mem.Allocator) !Options {
     };
 }
 
-fn ensureOutputIsDistinct(allocator: std.mem.Allocator, options: Options) !void {
-    const input_file = try text_tools.openRead(options.input_path);
-    defer input_file.close();
-    const vocabulary_file = try text_tools.openRead(options.vocabulary_path);
-    defer vocabulary_file.close();
-
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{options.output_path});
-    defer allocator.free(temporary_path);
-
-    const candidates = [_][]const u8{ options.output_path, temporary_path };
-
-    for (candidates) |candidate| {
-        const existing = text_tools.openRead(candidate) catch continue;
-        var existing_file = existing;
-        defer existing_file.close();
-        if (try text_tools.sameFile(&input_file, &existing_file)) return CliError.InvalidArguments;
-        if (try text_tools.sameFile(&vocabulary_file, &existing_file)) return CliError.InvalidArguments;
-    }
-}
-
 fn writeToken(writer: anytype, value: u32, vocabulary_size: u32) !void {
     if (value >= vocabulary_size) return CliError.TokenOutOfRange;
     try writer.writeInt(u32, value, .little);
+}
+
+fn datasetSize(token_count: u64) !u64 {
+    const payload = std.math.mul(u64, token_count, @sizeOf(u32)) catch return CliError.InputTooLarge;
+    return std.math.add(u64, dataset.header_size, payload) catch return CliError.InputTooLarge;
 }
 
 pub fn main() !void {
@@ -141,21 +125,30 @@ pub fn main() !void {
     defer options.deinit(allocator);
 
     const window_length = std.math.add(usize, options.max_sequence_length, 1) catch return CliError.InputTooLarge;
+    const truncation_limit = std.math.add(usize, window_length, 1) catch return CliError.InputTooLarge;
     const window_tokens_u64 = std.math.cast(u64, window_length) orelse return CliError.InputTooLarge;
     const max_sequence_length_u64 = std.math.cast(u64, options.max_sequence_length) orelse return CliError.InputTooLarge;
 
-    try ensureOutputIsDistinct(allocator, options);
+    const input_file = try text_tools.openRead(options.input_path);
+    defer input_file.close();
+    const vocabulary_file = try text_tools.openRead(options.vocabulary_path);
+    defer vocabulary_file.close();
+    try text_tools.ensureDistinct(options.output_path, &.{ input_file, vocabulary_file });
 
     var tokenizer = try MGT.init(allocator, &.{}, &.{}, null, .english);
     defer tokenizer.deinit();
-    try tokenizer.loadVocab(options.vocabulary_path);
+    var vocab_reader = std.io.bufferedReader(vocabulary_file.reader());
+    try tokenizer.readVocab(vocab_reader.reader(), try vocabulary_file.getEndPos());
 
     if (tokenizer.next_token_id <= pad_token_id) return CliError.TokenOutOfRange;
     const vocabulary_size = tokenizer.next_token_id;
 
-    const estimated_windows = options.sample_count orelse 0;
-    const estimated_windows_u64 = std.math.cast(u64, estimated_windows) orelse 0;
-    const estimated_tokens = std.math.mul(u64, window_tokens_u64, estimated_windows_u64) catch 0;
+    const limit: ?u64 = if (options.sample_count) |count|
+        std.math.cast(u64, count) orelse return CliError.InputTooLarge
+    else
+        null;
+    const estimated_tokens = std.math.mul(u64, window_tokens_u64, limit orelse 0) catch return CliError.InputTooLarge;
+    _ = try datasetSize(estimated_tokens);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -173,24 +166,11 @@ pub fn main() !void {
         );
     }
 
-    const input_file = try text_tools.openRead(options.input_path);
-    defer input_file.close();
-
     const input_size = try input_file.getEndPos();
 
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{options.output_path});
-    defer allocator.free(temporary_path);
-    text_tools.deleteFile(temporary_path);
-
-    var output_file = try text_tools.openWrite(temporary_path);
-    var output_is_closed = false;
-    var temporary_is_present = true;
-    defer {
-        if (!output_is_closed) output_file.close();
-        if (temporary_is_present) text_tools.deleteFile(temporary_path);
-    }
-
-    try output_file.setEndPos(0);
+    var output = try std.fs.cwd().atomicFile(options.output_path, .{});
+    defer output.deinit();
+    const output_file = output.file;
 
     var writer = output_file.writer();
     try writer.writeAll(dataset.magic);
@@ -220,7 +200,6 @@ pub fn main() !void {
     var samples_written: u64 = 0;
     var total_tokens: u64 = 0;
     var encoded_tokens: u64 = 0;
-    var bytes_read: u64 = 0;
     var truncated_records: u64 = 0;
 
     var last_report_ns = std.time.nanoTimestamp();
@@ -229,9 +208,8 @@ pub fn main() !void {
     const progress_enabled = options.progress_interval_seconds > 0;
 
     while (true) {
-        if (options.sample_count) |limit| {
-            const limit_u64 = std.math.cast(u64, limit) orelse return CliError.InputTooLarge;
-            if (samples_written >= limit_u64) break;
+        if (limit) |required| {
+            if (samples_written == required) break;
         }
 
         const has_record = try text_tools.readNextRecord(&line_reader, &record);
@@ -246,20 +224,17 @@ pub fn main() !void {
             break;
         }
 
-        const record_len_u64 = std.math.cast(u64, record.items.len) orelse return CliError.InputTooLarge;
-        const record_bytes_u64 = std.math.add(u64, record_len_u64, 1) catch return CliError.InputTooLarge;
-        bytes_read = std.math.add(u64, bytes_read, record_bytes_u64) catch return CliError.InputTooLarge;
-
         _ = arena.reset(.retain_capacity);
         const text = try text_tools.extractText(arena.allocator(), record.items);
 
         tokens.clearRetainingCapacity();
-        try tokenizer.encodeBounded(text, window_length, &tokens);
+        try tokenizer.encodeBounded(text, truncation_limit, &tokens);
+        if (std.mem.indexOfScalar(u32, tokens.items, pad_token_id) != null) return CliError.InvalidInput;
 
         if (tokens.items.len > window_length) {
             tokens.shrinkRetainingCapacity(window_length);
+            truncated_records += 1;
         }
-        if (tokens.items.len == window_length) truncated_records += 1;
         const encoded_len_u64 = std.math.cast(u64, tokens.items.len) orelse return CliError.InputTooLarge;
         encoded_tokens = std.math.add(u64, encoded_tokens, encoded_len_u64) catch return CliError.InputTooLarge;
 
@@ -281,6 +256,7 @@ pub fn main() !void {
                     @as(f64, @floatFromInt(samples_written)) / elapsed_seconds
                 else
                     0.0;
+                const bytes_read = try input_file.getPos() - (line_reader.end - line_reader.start);
                 try stderr.print(
                     "jaide-pretokenize: samples={d} tokens={d} encoded={d} truncated={d} read={d}/{d} bytes rate={d:.1} samples/s elapsed={d:.1}s\n",
                     .{
@@ -299,24 +275,18 @@ pub fn main() !void {
         }
     }
 
+    if (samples_written == 0) return CliError.InvalidInput;
+    const output_size = try datasetSize(total_tokens);
     try buffered_writer.flush();
-    try output_file.sync();
+    if (try output_file.getPos() != output_size) return CliError.InvalidInput;
     try output_file.seekTo(count_position);
     var header_writer = output_file.writer();
     try header_writer.writeInt(u64, total_tokens, .little);
     try output_file.sync();
-    output_file.close();
-    output_is_closed = true;
-
-    if (samples_written == 0) return CliError.InvalidInput;
-
-    try text_tools.renameFile(temporary_path, options.output_path);
-    temporary_is_present = false;
+    try output.finish();
 
     const elapsed_ns = std.time.nanoTimestamp() - started_ns;
     const elapsed_seconds = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, std.time.ns_per_s);
-    const payload_bytes = std.math.mul(u64, total_tokens, @sizeOf(u32)) catch return CliError.InputTooLarge;
-    const output_size = std.math.add(u64, dataset.header_size, payload_bytes) catch return CliError.InputTooLarge;
     const tokens_per_second = if (elapsed_seconds > 0.0)
         @as(f64, @floatFromInt(total_tokens)) / elapsed_seconds
     else

@@ -87,9 +87,8 @@ The output is the memory-mapped format the trainer reads (`JAIDETOK`, version 1,
 
 Operational properties:
 
-* encoding is bounded to one window, so a pathological record cannot stall the
-  process, and the longest-match scan is bounded by the longest vocabulary
-  token instead of the remainder of the record;
+* encoding preserves the exact prefix of the full tokenization and writes one
+  window per record. The JSONL reader rejects records larger than 64 MiB;
 * progress is reported on stderr every few seconds (`JAIDE_PRETOKENIZE_PROGRESS_SECONDS`),
   which makes a slow shard visible instead of looking like a hang;
 * the output is written to `<dataset>.tmp` and renamed, so a failed run never
@@ -102,7 +101,8 @@ Operational properties:
 `scripts/modal_status_bench.py` orchestrates the whole run on Modal:
 
 ```sh
-python scripts/modal_status_bench.py
+uv sync --locked
+uv run --locked modal run scripts/modal_status_bench.py
 ```
 
 The CPU phase (`prepare_cpu`) is responsible for everything that does not need a
@@ -137,9 +137,11 @@ reported by name instead of waiting for the container timeout.
 ## Tests
 
 ```sh
-zig build check              # semantic analysis of every module
-zig build test-tokenizer     # tokenizer invariants: training, round-trip, persistence, bounded encoding,
-                             # root mining, deterministic anchor list, anchor positions
-zig build test-rsf           # RSF tensor, causal and spectral substrate
-zig build test-rsf-native    # accel-free cross-module RSF invariants
+zig build check test-tokenizer test-rsf test-rsf-native
+zig build futhark-check test-rsf-native-accel
 ```
+
+The second command requires Futhark 0.26.4 and runs against its CPU backend by
+default. `zig build regen-futhark` installs the generated libraries under
+`zig-out/futhark`. Use `-Dskip-futhark=true` to build against that output, or
+`-Dfuthark-dir=<path>` with pre-generated libraries in another directory.

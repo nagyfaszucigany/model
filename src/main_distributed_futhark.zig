@@ -1,6 +1,5 @@
 const std = @import("std");
 const GPUCoordinator = @import("distributed/gpu_coordinator.zig").GPUCoordinator;
-const dataset_partition = @import("distributed/dataset_partition.zig");
 const mmap_dataset = @import("distributed/mmap_token_dataset.zig");
 const dtf = @import("distributed/distributed_trainer_futhark.zig");
 const DistributedTrainerFuthark = dtf.DistributedTrainerFuthark;
@@ -9,8 +8,6 @@ const TrainerComponents = dtf.TrainerComponents;
 const MGT = @import("tokenizer/mgt.zig").MGT;
 const nccl = @import("distributed/nccl_bindings.zig");
 const modal_gpu = @import("distributed/modal_gpu.zig");
-const core_relational = @import("core_relational/mod.zig");
-const accel_interface = @import("hw/accel/accel_interface.zig");
 const core_memory = @import("core/memory.zig");
 
 fn extractDatasetText(
@@ -39,96 +36,12 @@ fn extractDatasetText(
     };
 }
 
-fn datasetTextLimitBytes(allocator: std.mem.Allocator) !usize {
-    const raw = std.process.getEnvVarOwned(allocator, "JAIDE_MAX_SEQ_LEN") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return 256 * 4,
-        else => return err,
-    };
-    defer allocator.free(raw);
-    const sequence_length = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidEnvironmentValue;
-    if (sequence_length == 0) return error.InvalidEnvironmentValue;
-    return std.math.mul(usize, sequence_length, 4) catch return error.InvalidEnvironmentValue;
-}
-
-fn truncateDatasetText(text: []const u8, maximum_bytes: usize) []const u8 {
-    const length = @min(text.len, maximum_bytes);
-    var boundary = length;
-    while (boundary > 0 and boundary < text.len and (text[boundary] & 0xC0) == 0x80) {
-        boundary -= 1;
-    }
-    return text[0..boundary];
-}
-
 fn openDatasetFile(dataset_path: []const u8) !std.fs.File {
     if (dataset_path.len == 0) return error.InvalidDatasetPath;
     if (std.fs.path.isAbsolute(dataset_path)) {
         return std.fs.openFileAbsolute(dataset_path, .{ .mode = .read_only });
     }
     return std.fs.cwd().openFile(dataset_path, .{ .mode = .read_only });
-}
-
-fn appendDatasetRange(
-    allocator: std.mem.Allocator,
-    dataset_path: []const u8,
-    max_line_size: usize,
-    start_valid_index: usize,
-    end_valid_index: usize,
-    samples: *std.ArrayList([]const u8),
-) !usize {
-    if (end_valid_index <= start_valid_index) return 0;
-    const text_limit_bytes = try datasetTextLimitBytes(allocator);
-
-    const file = try openDatasetFile(dataset_path);
-    defer file.close();
-
-    var buffered_reader = std.io.bufferedReader(file.reader());
-    var stream = buffered_reader.reader();
-    var valid_index: usize = 0;
-    var appended: usize = 0;
-
-    while (true) {
-        var arena = core_memory.ArenaAllocator.init(allocator, 64 * 1024);
-        defer arena.deinit();
-
-        const maybe_line = try stream.readUntilDelimiterOrEofAlloc(
-            arena.allocator(),
-            '\n',
-            max_line_size,
-        );
-        const line = maybe_line orelse break;
-
-        if (valid_index >= end_valid_index) break;
-
-        const maybe_text = try extractDatasetText(&arena, line);
-        if (maybe_text) |text| {
-            if (valid_index >= start_valid_index and valid_index < end_valid_index) {
-                const persistent_text = try allocator.dupe(u8, truncateDatasetText(text, text_limit_bytes));
-                samples.append(persistent_text) catch |err| {
-                    allocator.free(persistent_text);
-                    return err;
-                };
-                appended = try std.math.add(usize, appended, 1);
-            }
-
-            valid_index = try std.math.add(usize, valid_index, 1);
-        }
-    }
-
-    const expected = end_valid_index - start_valid_index;
-    if (appended != expected) {
-        return error.DatasetSampleCountMismatch;
-    }
-
-    return appended;
-}
-
-fn fnv1aHashBytes(data: []const u8) u64 {
-    var hash: u64 = 14695981039346656037;
-    for (data) |byte| {
-        hash ^= @as(u64, byte);
-        hash *%= 1099511628211;
-    }
-    return hash;
 }
 
 fn parseOptionalEnvironmentUsize(allocator: std.mem.Allocator, name: []const u8) !?usize {
@@ -164,118 +77,6 @@ fn parseOptionalEnvironmentBool(allocator: std.mem.Allocator, name: []const u8) 
     return error.InvalidEnvironmentValue;
 }
 
-fn loadDataset(
-    allocator: std.mem.Allocator,
-    coordinator: *GPUCoordinator,
-    dataset_path: []const u8,
-    max_line_size: usize,
-) ![][]const u8 {
-    if (coordinator.world_size == 0) return error.InvalidWorldSize;
-    if (coordinator.rank >= coordinator.world_size) return error.InvalidRank;
-
-    const environment_total = try parseOptionalEnvironmentUsize(allocator, "JAIDE_TOTAL_SAMPLES");
-    const environment_maximum = try parseOptionalEnvironmentUsize(allocator, "JAIDE_MAX_SAMPLES");
-    var valid_sample_count = environment_total orelse 0;
-    if (environment_total != null and valid_sample_count == 0) return error.InvalidEnvironmentValue;
-
-    if (valid_sample_count == 0) {
-        std.debug.print(
-            "[Rank {d}] WARN: JAIDE_TOTAL_SAMPLES not provided, scanning valid records\n",
-            .{coordinator.rank},
-        );
-
-        const count_file = try openDatasetFile(dataset_path);
-        defer count_file.close();
-
-        var buffered_reader = std.io.bufferedReader(count_file.reader());
-        var stream = buffered_reader.reader();
-
-        while (true) {
-            var arena = core_memory.ArenaAllocator.init(allocator, 64 * 1024);
-            defer arena.deinit();
-
-            const maybe_line = try stream.readUntilDelimiterOrEofAlloc(
-                arena.allocator(),
-                '\n',
-                max_line_size,
-            );
-            const line = maybe_line orelse break;
-
-            const maybe_text = extractDatasetText(&arena, line) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => null,
-            };
-
-            if (maybe_text != null) {
-                valid_sample_count = try std.math.add(
-                    usize,
-                    valid_sample_count,
-                    1,
-                );
-            }
-        }
-    }
-
-    if (environment_maximum) |maximum| {
-        if (maximum == 0) return error.InvalidEnvironmentValue;
-        if (maximum < valid_sample_count) valid_sample_count = maximum;
-    }
-
-    if (valid_sample_count == 0) {
-        std.debug.print(
-            "[Rank {d}] ERROR: dataset is empty or contains no valid records\n",
-            .{coordinator.rank},
-        );
-        return error.EmptyDataset;
-    }
-
-    const partition = try dataset_partition.bounds(valid_sample_count, coordinator.world_size, coordinator.rank);
-    const samples_per_rank = partition.count;
-    const start_valid_index = partition.start;
-    const end_valid_index = try std.math.add(usize, start_valid_index, samples_per_rank);
-
-    var samples = std.ArrayList([]const u8).init(allocator);
-    errdefer {
-        for (samples.items) |sample| {
-            allocator.free(sample);
-        }
-        samples.deinit();
-    }
-
-    try samples.ensureTotalCapacity(samples_per_rank);
-    _ = try appendDatasetRange(
-        allocator,
-        dataset_path,
-        max_line_size,
-        start_valid_index,
-        end_valid_index,
-        &samples,
-    );
-
-    if (samples.items.len != samples_per_rank) {
-        std.debug.print(
-            "[Rank {d}] ERROR: loaded {d} samples, expected {d}\n",
-            .{
-                coordinator.rank,
-                samples.items.len,
-                samples_per_rank,
-            },
-        );
-        return error.DatasetSampleCountMismatch;
-    }
-
-    std.debug.print(
-        "[Rank {d}] Loaded {d} samples from {d} valid records\n",
-        .{
-            coordinator.rank,
-            samples.items.len,
-            valid_sample_count,
-        },
-    );
-
-    return samples.toOwnedSlice();
-}
-
 fn loadDatasetHashes(
     allocator: std.mem.Allocator,
     dataset_path: []const u8,
@@ -297,67 +98,13 @@ fn loadDatasetHashes(
         const line = try stream.readUntilDelimiterOrEofAlloc(arena.allocator(), '\n', max_line_size) orelse break;
         const text = try extractDatasetText(&arena, line) orelse continue;
         valid_count = try std.math.add(usize, valid_count, 1);
-        const hash = fnv1aHashBytes(text);
+        const hash = dtf.knowledgeRecordHash(text);
         if (seen.contains(hash)) continue;
         try seen.put(hash, {});
         try hashes.append(hash);
     }
     if (hashes.items.len == 0) return error.EmptyDataset;
     return hashes.toOwnedSlice();
-}
-
-fn loadTokenizerDataset(
-    allocator: std.mem.Allocator,
-    dataset_path: []const u8,
-    max_line_size: usize,
-) ![][]const u8 {
-    const maximum_samples = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_MAX_SAMPLES")) orelse 0;
-    const text_limit_bytes = try datasetTextLimitBytes(allocator);
-
-    const file = try openDatasetFile(dataset_path);
-    defer file.close();
-
-    var buffered_reader = std.io.bufferedReader(file.reader());
-    var stream = buffered_reader.reader();
-    var samples = std.ArrayList([]const u8).init(allocator);
-
-    errdefer {
-        for (samples.items) |sample| {
-            allocator.free(sample);
-        }
-        samples.deinit();
-    }
-
-    while (true) {
-        var arena = core_memory.ArenaAllocator.init(allocator, 64 * 1024);
-        defer arena.deinit();
-
-        const maybe_line = try stream.readUntilDelimiterOrEofAlloc(
-            arena.allocator(),
-            '\n',
-            max_line_size,
-        );
-        const line = maybe_line orelse break;
-
-        const maybe_text = try extractDatasetText(&arena, line);
-        if (maybe_text) |text| {
-            const persistent_text = try allocator.dupe(u8, truncateDatasetText(text, text_limit_bytes));
-            samples.append(persistent_text) catch |err| {
-                allocator.free(persistent_text);
-                return err;
-            };
-
-            if (maximum_samples > 0 and samples.items.len >= maximum_samples) {
-                break;
-            }
-        }
-    }
-
-    if (samples.items.len == 0) {
-        return error.EmptyDataset;
-    }
-
-    return samples.toOwnedSlice();
 }
 
 const StageMarkerState = enum {
@@ -666,87 +413,6 @@ fn synchronizeStageStatus(
     }
 }
 
-fn deployToModal(allocator: std.mem.Allocator, args: [][:0]u8) !void {
-    const api_token = try std.process.getEnvVarOwned(
-        allocator,
-        "MODAL_API_TOKEN",
-    );
-    defer allocator.free(api_token);
-
-    const model_path: []const u8 = if (args.len > 0)
-        args[0]
-    else
-        "/checkpoints/latest";
-
-    const dataset_path: []const u8 = if (args.len > 1)
-        args[1]
-    else
-        "/data/dataset/train.jsonl";
-
-    var job_config = try modal_gpu.TrainingJobConfig.fromEnvironment(allocator);
-    defer job_config.deinit();
-
-    var client = try modal_gpu.ModalGPUClient.init(allocator, api_token, &job_config);
-    defer client.deinit();
-
-    const job_id = try client.deployTrainingJob(model_path, dataset_path);
-    defer allocator.free(job_id);
-
-    std.debug.print("Deployed training job: {s}\n", .{job_id});
-
-    const max_poll_attempts: usize = 360;
-    var poll_attempt: usize = 0;
-
-    while (poll_attempt < max_poll_attempts) : (poll_attempt += 1) {
-        const status_raw = try client.getJobStatus(job_id);
-        defer allocator.free(status_raw);
-
-        std.debug.print("Job status raw: {s}\n", .{status_raw});
-
-        const parsed_status = std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
-            status_raw,
-            .{ .allocate = .alloc_always },
-        ) catch null;
-
-        if (parsed_status) |parsed| {
-            defer parsed.deinit();
-
-            const status_field: ?[]const u8 = switch (parsed.value) {
-                .object => |object| blk: {
-                    const status_value = object.get("status") orelse break :blk null;
-                    break :blk switch (status_value) {
-                        .string => |status| status,
-                        else => null,
-                    };
-                },
-                else => null,
-            };
-
-            if (status_field) |status| {
-                std.debug.print("Job status: {s}\n", .{status});
-
-                if (std.mem.eql(u8, status, "completed")) {
-                    return;
-                }
-
-                if (std.mem.eql(u8, status, "failed")) {
-                    return error.ModalJobFailed;
-                }
-            }
-        }
-
-        std.time.sleep(30 * std.time.ns_per_s);
-    }
-
-    std.debug.print(
-        "Timeout waiting for Modal job completion after {d} polls\n",
-        .{max_poll_attempts},
-    );
-    return error.ModalJobTimeout;
-}
-
 pub fn main() !void {
     var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = general_purpose_allocator.deinit();
@@ -756,7 +422,7 @@ pub fn main() !void {
     defer std.process.argsFree(allocator, args);
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "--deploy")) {
-        return deployToModal(allocator, args[2..]);
+        return modal_gpu.run(allocator, args[2..]);
     }
 
     const startup_started = std.time.nanoTimestamp();
@@ -954,6 +620,7 @@ pub fn main() !void {
         nccl_id,
     );
     defer coordinator.deinit();
+    errdefer coordinator.abort();
 
     std.debug.print(
         "[Rank {d}] GPU coordinator initialized\n",
@@ -1039,6 +706,14 @@ pub fn main() !void {
         }
     else
         1;
+
+    const checkpoint_output_owned = std.process.getEnvVarOwned(allocator, "JAIDE_CHECKPOINT_OUTPUT_DIR") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => null,
+        else => return err,
+    };
+    defer if (checkpoint_output_owned) |path| allocator.free(path);
+    const checkpoint_output_dir = checkpoint_output_owned orelse "/checkpoints";
+    if (checkpoint_output_dir.len == 0) return error.InvalidEnvironmentValue;
 
     const checkpoint_interval_owned: ?[]u8 = std.process.getEnvVarOwned(
         allocator,
@@ -1276,128 +951,8 @@ pub fn main() !void {
         32000;
     if (vocab_size == 0) return error.InvalidConfig;
 
-    const vocab_ready_string_owned: ?[]u8 = std.process.getEnvVarOwned(
-        allocator,
-        "JAIDE_VOCAB_READY",
-    ) catch null;
-    defer if (vocab_ready_string_owned) |owned| allocator.free(owned);
-
-    const vocab_ready = if (vocab_ready_string_owned) |value|
-        std.mem.eql(u8, value, "1")
-    else
-        false;
-
-    // When the vocabulary is not precomputed the root rank builds it from the
-    // corpus and every rank then loads it. Returning an error here would make
-    // the branch below unreachable and turn a missing vocabulary into a hard
-    // startup failure with no way to recover inside the same run.
-    if (!vocab_ready) {
-        std.debug.print(
-            "[Rank {d}] No precomputed vocabulary at {s}; the root rank builds it from the corpus\n",
-            .{ rank, vocab_path },
-        );
-    }
-
     const tokenizer_started = std.time.nanoTimestamp();
-    if (!vocab_ready) {
-        var vocabulary_error: ?anyerror = null;
-
-        if (coordinator.isRoot()) {
-            vocabulary_training: {
-                const vocabulary_samples = loadTokenizerDataset(
-                    allocator,
-                    dataset_path,
-                    10 * 1024 * 1024,
-                ) catch |err| {
-                    vocabulary_error = err;
-                    break :vocabulary_training;
-                };
-                defer {
-                    for (vocabulary_samples) |sample| {
-                        allocator.free(sample);
-                    }
-                    allocator.free(vocabulary_samples);
-                }
-
-                var temporary_tokenizer = MGT.init(
-                    allocator,
-                    &.{},
-                    &.{},
-                    vocab_size,
-                    .english,
-                ) catch |err| {
-                    vocabulary_error = err;
-                    break :vocabulary_training;
-                };
-                defer temporary_tokenizer.deinit();
-
-                temporary_tokenizer.trainBPE(
-                    vocabulary_samples,
-                    vocab_size,
-                ) catch |err| {
-                    vocabulary_error = err;
-                    break :vocabulary_training;
-                };
-
-                // The token dataset header records the vocabulary size, and
-                // the loader verifies it against the vocabulary file. Saving a
-                // vocabulary that stopped short of JAIDE_VOCAB_SIZE would make
-                // every later dataset open fail, so the mismatch is reported
-                // here where the cause is still visible.
-                if (temporary_tokenizer.next_token_id != vocab_size) {
-                    std.debug.print(
-                        "[Rank 0] Vocabulary training reached {d} tokens but JAIDE_VOCAB_SIZE={d}; the corpus does not contain enough mergeable pairs\n",
-                        .{ temporary_tokenizer.next_token_id, vocab_size },
-                    );
-                    vocabulary_error = error.VocabularyTargetNotReached;
-                    break :vocabulary_training;
-                }
-
-                std.fs.makeDirAbsolute("/checkpoints") catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => {
-                        vocabulary_error = err;
-                        break :vocabulary_training;
-                    },
-                };
-
-                temporary_tokenizer.saveVocab(vocab_path) catch |err| {
-                    vocabulary_error = err;
-                    break :vocabulary_training;
-                };
-
-                std.debug.print(
-                    "[Rank 0] Tokenizer trained on {d} records and saved to {s}\n",
-                    .{
-                        vocabulary_samples.len,
-                        vocab_path,
-                    },
-                );
-            }
-        }
-
-        synchronizeStageStatus(
-            allocator,
-            &coordinator,
-            nccl_id_path,
-            "vocabulary",
-            vocabulary_error,
-        ) catch |err| {
-            std.debug.print(
-                "[Rank {d}] vocabulary stage failed: {}\n",
-                .{ rank, err },
-            );
-            if (@errorReturnTrace()) |trace| {
-                std.debug.dumpStackTrace(trace.*);
-            }
-            return err;
-        };
-    } else {
-        std.debug.print(
-            "[Rank {d}] Reusing tokenizer vocabulary at {s}\n",
-            .{ rank, vocab_path },
-        );
-    }
+    std.debug.print("[Rank {d}] Loading vocabulary from {s}\n", .{ rank, vocab_path });
 
     var model_initialization_elapsed: i128 = 0;
     var tokenizer = try MGT.init(
@@ -1408,43 +963,42 @@ pub fn main() !void {
         .english,
     );
 
-    var trainer = trainer_initialization: {
-        errdefer tokenizer.deinit();
+    var tokenizer_transferred = false;
+    errdefer if (!tokenizer_transferred) tokenizer.deinit();
+    var tokenizer_load_error: ?anyerror = null;
+    tokenizer.loadVocab(vocab_path) catch |err| {
+        tokenizer_load_error = err;
+    };
 
-        var tokenizer_load_error: ?anyerror = null;
-
-        tokenizer.loadVocab(vocab_path) catch |err| {
+    var dataset_result: ?mmap_dataset.MmapTokenDataset = null;
+    defer if (dataset_result) |*dataset| dataset.close();
+    if (tokenizer_load_error == null) {
+        dataset_result = mmap_dataset.MmapTokenDataset.open(dataset_path, tokenizer.next_token_id) catch |err| blk: {
             tokenizer_load_error = err;
+            break :blk null;
         };
-
-        synchronizeStageStatus(
-            allocator,
-            &coordinator,
-            nccl_id_path,
-            "tokenizer_load",
-            tokenizer_load_error,
-        ) catch |err| {
-            std.debug.print(
-                "[Rank {d}] tokenizer load failed: {}\n",
-                .{ rank, err },
-            );
-            if (@errorReturnTrace()) |trace| {
-                std.debug.dumpStackTrace(trace.*);
-            }
-            return err;
-        };
-
-        const tokenizer_elapsed = std.time.nanoTimestamp() - tokenizer_started;
-        std.debug.print(
-            "[Rank {d}] Tokenizer loaded, next_token_id={d} tokenizer_ms={d}\n",
-            .{ rank, tokenizer.next_token_id, @divTrunc(tokenizer_elapsed, std.time.ns_per_ms) },
-        );
-
+    }
+    const sequence_length = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_MAX_SEQ_LEN")) orelse @as(TrainerConfig, .{}).default_max_seq_len;
+    if (dataset_result) |*dataset| {
+        if (dataset.header.maximum_sequence_length != sequence_length) tokenizer_load_error = error.DatasetSequenceLengthMismatch;
+    }
+    synchronizeStageStatus(allocator, &coordinator, nccl_id_path, "training_inputs", tokenizer_load_error) catch |err| {
+        std.debug.print("[Rank {d}] Training input validation failed: {}\n", .{ rank, err });
+        return err;
+    };
+    const token_dataset = &dataset_result.?;
+    const tokenizer_elapsed = std.time.nanoTimestamp() - tokenizer_started;
+    std.debug.print(
+        "[Rank {d}] Tokenizer loaded, next_token_id={d} tokenizer_ms={d}\n",
+        .{ rank, tokenizer.next_token_id, @divTrunc(tokenizer_elapsed, std.time.ns_per_ms) },
+    );
+    var trainer = trainer_initialization: {
         var trainer_config: TrainerConfig = .{};
         trainer_config.checkpoint_version = @intCast(checkpoint_version);
         trainer_config.learning_rate = learning_rate;
         trainer_config.embedding_seed = embedding_seed;
         trainer_config.spectral_iterations = spectral_iterations;
+        trainer_config.init_spectral_iterations = init_spectral_iterations;
         trainer_config.spectral_target_norm = spectral_target_norm;
         trainer_config.spectral_interval = @intCast(spectral_interval);
         trainer_config.clip_min = clip_min;
@@ -1474,6 +1028,7 @@ pub fn main() !void {
             "[Rank {d}] Initializing model weights (this is not training yet)\n",
             .{rank},
         );
+        tokenizer_transferred = true;
         const initialized_trainer = try DistributedTrainerFuthark.initWithComponents(
             allocator,
             &coordinator,
@@ -1487,8 +1042,6 @@ pub fn main() !void {
         break :trainer_initialization initialized_trainer;
     };
     defer trainer.deinit();
-    var token_dataset = try mmap_dataset.MmapTokenDataset.open(dataset_path, tokenizer.next_token_id);
-    defer token_dataset.close();
     std.debug.print("[Rank {d}] model_compile_initialization_ms={d}\n", .{ rank, @divTrunc(model_initialization_elapsed, std.time.ns_per_ms) });
 
     const resume_checkpoint_owned = std.process.getEnvVarOwned(allocator, "JAIDE_RESUME_CHECKPOINT") catch |err| switch (err) {
@@ -1496,9 +1049,9 @@ pub fn main() !void {
         else => return err,
     };
     defer if (resume_checkpoint_owned) |path| allocator.free(path);
+    try trainer.verifyTrainingPlan(num_epochs, resume_checkpoint_owned != null);
     var resume_error: ?anyerror = null;
     if (resume_checkpoint_owned) |path| {
-        if (path.len == 0) return error.InvalidEnvironmentValue;
         trainer.loadCheckpoint(path) catch |err| {
             resume_error = err;
         };
@@ -1554,8 +1107,8 @@ pub fn main() !void {
             .{},
         );
         std.debug.print(
-            "Dataset: {d} samples per rank\n",
-            .{token_dataset.payload.len},
+            "Dataset: {d} token windows across all ranks\n",
+            .{token_dataset.header.total_token_count / (token_dataset.header.maximum_sequence_length + 1)},
         );
         std.debug.print(
             "Batch size: {d} per rank\n",
@@ -1593,44 +1146,18 @@ pub fn main() !void {
             graph_stage_error = error.InvalidEnvironmentValue;
             break :graph_construction;
         }
-        const hashes = loadDatasetHashes(allocator, dataset_path, 10 * 1024 * 1024) catch |err| {
+        const corpus_path = std.process.getEnvVarOwned(allocator, "JAIDE_CORPUS_PATH") catch |err| {
+            graph_stage_error = err;
+            break :graph_construction;
+        };
+        defer allocator.free(corpus_path);
+        const hashes = loadDatasetHashes(allocator, corpus_path, 10 * 1024 * 1024) catch |err| {
             graph_stage_error = err;
             break :graph_construction;
         };
         defer allocator.free(hashes);
-        var offset: usize = 0;
-        while (offset < hashes.len) {
-            const remaining = hashes.len - offset;
-            const take = if (remaining < graph_chunk_size) remaining else graph_chunk_size;
-            const chunk = hashes[offset .. offset + take];
-            var encoded = accel_interface.batchEncodeGraph(&trainer.accelerator.ctx, chunk, embedding_seed, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer encoded.deinit();
-            trainer.knowledge_nsir_graph.bulkImportFromGPU(
-                encoded.hashes,
-                encoded.re_a,
-                encoded.im_a,
-                encoded.re_b,
-                encoded.im_b,
-                encoded.edge_srcs,
-                encoded.edge_tgts,
-            ) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            offset += take;
-            if (coordinator.isRoot()) {
-                std.debug.print(
-                    "[Rank {d}] knowledge graph chunk imported {d}/{d}\n",
-                    .{ rank, offset, hashes.len },
-                );
-            }
-        }
-        trainer.r_gpu.distributeGraphFast(trainer.knowledge_nsir_graph) catch |err| {
+        trainer.importKnowledgeGraphHashes(hashes, graph_chunk_size) catch |err| {
             graph_stage_error = err;
-            break :graph_construction;
         };
     }
 
@@ -1692,7 +1219,7 @@ pub fn main() !void {
             );
         }
 
-        const average_loss = trainer.trainEpochTokens(&token_dataset, @intCast(epoch)) catch |err| {
+        const average_loss = trainer.trainEpochTokens(token_dataset, @intCast(epoch)) catch |err| {
             std.debug.print(
                 "[Rank {d}] trainEpoch ERROR at epoch {d}: {}\n",
                 .{
@@ -1754,72 +1281,31 @@ pub fn main() !void {
             checkpoint_creation: {
                 const epoch_number = epoch + 1;
                 if (checkpoint_interval_epochs == 0 or (epoch_number % checkpoint_interval_epochs != 0 and epoch_number != num_epochs)) break :checkpoint_creation;
-                std.fs.makeDirAbsolute("/checkpoints") catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => {
-                        std.debug.print(
-                            "[Rank 0] Failed to create /checkpoints: {}\n",
-                            .{err},
-                        );
-                        checkpoint_failures += 1;
-                        epoch_artifact_error = epoch_artifact_error orelse err;
-                        break :checkpoint_creation;
-                    },
-                };
-
-                var directory_buffer: [256]u8 = undefined;
-                const directory_path = std.fmt.bufPrint(
-                    &directory_buffer,
-                    "/checkpoints/epoch_{d:0>3}",
-                    .{epoch + 1},
-                ) catch |err| {
-                    std.debug.print(
-                        "[Rank 0] Failed to format checkpoint directory: {}\n",
-                        .{err},
-                    );
+                const epoch_directory_name = std.fmt.allocPrint(allocator, "epoch_{d:0>3}", .{epoch_number}) catch |err| {
                     checkpoint_failures += 1;
-                    epoch_artifact_error = epoch_artifact_error orelse err;
+                    epoch_artifact_error = err;
+                    break :checkpoint_creation;
+                };
+                defer allocator.free(epoch_directory_name);
+                const directory_path = std.fs.path.join(allocator, &.{ checkpoint_output_dir, epoch_directory_name }) catch |err| {
+                    checkpoint_failures += 1;
+                    epoch_artifact_error = err;
+                    break :checkpoint_creation;
+                };
+                defer allocator.free(directory_path);
+
+                std.fs.cwd().makePath(directory_path) catch |err| {
+                    std.debug.print("[Rank 0] Failed to create {s}: {}\n", .{ directory_path, err });
+                    checkpoint_failures += 1;
+                    epoch_artifact_error = err;
                     break :checkpoint_creation;
                 };
 
-                std.fs.makeDirAbsolute(directory_path) catch |err| switch (err) {
-                    error.PathAlreadyExists => {},
-                    else => {
-                        std.debug.print(
-                            "[Rank 0] Failed to create {s}: {}\n",
-                            .{ directory_path, err },
-                        );
-                        checkpoint_failures += 1;
-                        epoch_artifact_error = epoch_artifact_error orelse err;
-                        break :checkpoint_creation;
-                    },
-                };
-
-                var checkpoint_path_buffer: [256]u8 = undefined;
-                const checkpoint_path = std.fmt.bufPrint(
-                    &checkpoint_path_buffer,
-                    "/checkpoints/epoch_{d:0>3}/model.ckpt",
-                    .{epoch + 1},
-                ) catch |err| {
-                    std.debug.print(
-                        "[Rank 0] Failed to format checkpoint path: {}\n",
-                        .{err},
-                    );
+                const checkpoint_path_owned = std.fs.path.join(allocator, &.{ directory_path, "model.ckpt" }) catch |err| {
                     checkpoint_failures += 1;
-                    epoch_artifact_error = epoch_artifact_error orelse err;
+                    epoch_artifact_error = err;
                     break :checkpoint_creation;
                 };
-
-                const checkpoint_path_owned = allocator.dupe(u8, checkpoint_path) catch |err| {
-                    std.debug.print(
-                        "[Rank 0] Failed to allocate checkpoint path: {}\n",
-                        .{err},
-                    );
-                    checkpoint_failures += 1;
-                    epoch_artifact_error = epoch_artifact_error orelse err;
-                    break :checkpoint_creation;
-                };
-
                 artifact_worker = EpochArtifactWorker.start(
                     allocator,
                     &trainer,
@@ -1844,12 +1330,16 @@ pub fn main() !void {
             if (epoch_artifact_error == null) {
                 writeTrainingMetrics(
                     allocator,
+                    checkpoint_output_dir,
                     loss_history.items,
                     model_dim,
                     num_layers,
                     local_batch_size,
-                    learning_rate,
-                    token_dataset.payload.len,
+                    trainer.learning_rate,
+                    @intCast(@min(
+                        if (training_sample_count == 0) std.math.maxInt(u64) else training_sample_count,
+                        token_dataset.header.total_token_count / (token_dataset.header.maximum_sequence_length + 1),
+                    )),
                     num_epochs,
                 ) catch |err| {
                     std.debug.print(
@@ -1932,6 +1422,7 @@ const EpochMetric = struct {
 
 fn writeTrainingMetrics(
     allocator: std.mem.Allocator,
+    output_dir: []const u8,
     epoch_metrics: []const EpochMetric,
     model_dim: usize,
     num_layers: usize,
@@ -1944,10 +1435,7 @@ fn writeTrainingMetrics(
     defer buffer.deinit();
 
     const writer = buffer.writer();
-    const safe_learning_rate: f64 = if (std.math.isFinite(learning_rate))
-        learning_rate
-    else
-        0.0;
+    if (!std.math.isFinite(learning_rate)) return error.InvalidLearningRate;
 
     try writer.print(
         "{{\n  \"model_dim\": {d},\n  \"num_layers\": {d},\n  \"batch_size\": {d},\n  \"learning_rate\": {d},\n  \"sample_count\": {d},\n  \"planned_epochs\": {d},\n  \"loss_curve\": [\n",
@@ -1955,29 +1443,21 @@ fn writeTrainingMetrics(
             model_dim,
             num_layers,
             batch_size,
-            safe_learning_rate,
+            learning_rate,
             sample_count,
             planned_epochs,
         },
     );
 
     for (epoch_metrics, 0..) |metric, index| {
-        const safe_loss: f64 = if (std.math.isFinite(metric.loss))
-            metric.loss
-        else
-            0.0;
-
-        const safe_time: f64 = if (std.math.isFinite(metric.time_s))
-            metric.time_s
-        else
-            0.0;
+        if (!std.math.isFinite(metric.loss) or !std.math.isFinite(metric.time_s)) return error.InvalidMetrics;
 
         try writer.print(
             "    {{ \"epoch\": {d}, \"loss\": {d:.6}, \"time_s\": {d:.2} }}{s}\n",
             .{
                 metric.epoch,
-                safe_loss,
-                safe_time,
+                metric.loss,
+                metric.time_s,
                 if (index + 1 < epoch_metrics.len) "," else "",
             },
         );
@@ -1985,25 +1465,12 @@ fn writeTrainingMetrics(
 
     try writer.print("  ]\n}}\n", .{});
 
-    const temporary_path = "/checkpoints/training_metrics.json.tmp";
-    const final_path = "/checkpoints/training_metrics.json";
-
-    {
-        const temporary_file = try std.fs.createFileAbsolute(
-            temporary_path,
-            .{ .truncate = true },
-        );
-        errdefer temporary_file.close();
-
-        try temporary_file.writeAll(buffer.items);
-        try temporary_file.sync();
-        temporary_file.close();
-    }
-
-    std.fs.deleteFileAbsolute(final_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
-
-    try std.fs.renameAbsolute(temporary_path, final_path);
+    try std.fs.cwd().makePath(output_dir);
+    var directory = try std.fs.cwd().openDir(output_dir, .{});
+    defer directory.close();
+    var output = try directory.atomicFile("training_metrics.json", .{});
+    defer output.deinit();
+    try output.file.writeAll(buffer.items);
+    try output.file.sync();
+    try output.finish();
 }

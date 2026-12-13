@@ -27,19 +27,6 @@ pub fn validate(data: []const u8, expected_magic: [8]u8, expected_version: u32) 
     return payload;
 }
 
-fn makeEnvelope(allocator: std.mem.Allocator, magic: [8]u8, version: u32, body: []const u8) ![]u8 {
-    var bytes = std.ArrayList(u8).init(allocator);
-    errdefer bytes.deinit();
-    try bytes.appendSlice(magic[0..]);
-    try bytes.writer().writeInt(u32, version, .little);
-    try bytes.writer().writeInt(u32, 0x01020304, .little);
-    try bytes.appendSlice(body);
-    var checksum = std.hash.Crc32.init();
-    checksum.update(bytes.items);
-    try bytes.writer().writeInt(u32, checksum.final(), .little);
-    return bytes.toOwnedSlice();
-}
-
 pub const Metadata = struct {
     global_step: u64,
     model_dim: u64,
@@ -78,6 +65,7 @@ pub const Metadata = struct {
 };
 
 fn writeF32(writer: anytype, value: f32) !void {
+    if (!std.math.isFinite(value)) return error.InvalidFloat;
     try writer.writeInt(u32, @as(u32, @bitCast(value)), .little);
 }
 

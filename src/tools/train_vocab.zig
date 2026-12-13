@@ -1,16 +1,3 @@
-//! Offline vocabulary trainer for the JAIDE tokenizer.
-//!
-//! The tool streams a bounded slice of the JSONL corpus, builds the complete
-//! Morpho-Graph Tokenizer vocabulary with the tokenizer's own trainer (special
-//! tokens, affixes, byte tokens, morphological roots and then byte-pair
-//! merges), verifies that the requested vocabulary size was reached and writes
-//! the result atomically. The morphological roots are additionally exported as
-//! a newline-separated anchor list next to the vocabulary, which is the format
-//! the distributed trainer reads through `JAIDE_TOKENIZER_ANCHORS`. Running
-//! this on a CPU worker keeps vocabulary construction off the GPU clock, which
-//! is why the benchmark pipeline can prepare everything it needs for training
-//! without holding a GPU allocation.
-
 const std = @import("std");
 const MGT = @import("../tokenizer/mgt.zig").MGT;
 const text_tools = @import("dataset_text.zig");
@@ -34,12 +21,13 @@ const Options = struct {
     root_min_frequency: u64,
     root_capacity_divisor: usize,
     root_evidence: MGT.RootEvidence,
+
+    fn deinit(self: Options, allocator: std.mem.Allocator) void {
+        allocator.free(self.input_path);
+        allocator.free(self.output_path);
+    }
 };
 
-/// Reads an unsigned environment variable, falling back to `default_value`
-/// when it is unset. A variable that is set to something other than a positive
-/// decimal number is an error: silently keeping the default would make a
-/// misconfigured run look identical to a correctly configured one.
 fn readPositiveEnv(allocator: std.mem.Allocator, comptime name: []const u8, default_value: u64) !u64 {
     const raw = std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
         error.EnvironmentVariableNotFound => return default_value,
@@ -58,7 +46,7 @@ fn printUsage(writer: anytype) !void {
         \\
         \\  input.jsonl      JSONL corpus; every record must carry a string "text" field
         \\  output.vocab     destination vocabulary (replaced atomically)
-        \\  vocabulary_size  requested number of tokens (>= 260: four specials plus every byte)
+        \\  vocabulary_size  requested number of tokens (must fit four specials, affixes and every byte)
         \\  corpus_bytes     maximum number of corpus bytes to read (default 10485760)
         \\
         \\environment:
@@ -81,7 +69,8 @@ fn parseOptions(allocator: std.mem.Allocator) !Options {
     const input_path = args.next() orelse return CliError.InvalidArguments;
     const output_path = args.next() orelse return CliError.InvalidArguments;
     const vocabulary_size = std.fmt.parseInt(u32, args.next() orelse return CliError.InvalidArguments, 10) catch return CliError.InvalidArguments;
-    if (vocabulary_size <= 260) return CliError.VocabularyTooSmall;
+    if (input_path.len == 0 or output_path.len == 0) return CliError.InvalidArguments;
+    if (vocabulary_size < 260) return CliError.VocabularyTooSmall;
 
     const corpus_bytes = if (args.next()) |raw| blk: {
         const value = std.fmt.parseInt(u64, raw, 10) catch return CliError.InvalidArguments;
@@ -119,9 +108,13 @@ fn parseOptions(allocator: std.mem.Allocator) !Options {
         break :blk std.meta.stringToEnum(MGT.RootEvidence, raw) orelse return CliError.InvalidArguments;
     };
 
+    const input_copy = try allocator.dupe(u8, input_path);
+    errdefer allocator.free(input_copy);
+    const output_copy = try allocator.dupe(u8, output_path);
+
     return .{
-        .input_path = input_path,
-        .output_path = output_path,
+        .input_path = input_copy,
+        .output_path = output_copy,
         .vocabulary_size = vocabulary_size,
         .corpus_bytes = corpus_bytes,
         .progress_interval_seconds = progress_interval_seconds,
@@ -149,10 +142,16 @@ pub fn main() !void {
         else => return err,
     };
 
+    defer options.deinit(allocator);
     const stderr = std.io.getStdErr().writer();
 
     const input_file = try text_tools.openRead(options.input_path);
     defer input_file.close();
+
+    const anchors_path = try std.fmt.allocPrint(allocator, "{s}.anchors", .{options.output_path});
+    defer allocator.free(anchors_path);
+    try text_tools.ensureDistinct(options.output_path, &.{input_file});
+    try text_tools.ensureDistinct(anchors_path, &.{input_file});
 
     var line_reader = try text_tools.LineReader.init(allocator, input_file, text_tools.default_buffer_size);
     defer line_reader.deinit();
@@ -163,6 +162,8 @@ pub fn main() !void {
     var record = std.ArrayList(u8).init(allocator);
     defer record.deinit();
 
+    var corpus_arena = std.heap.ArenaAllocator.init(allocator);
+    defer corpus_arena.deinit();
     var corpus = std.ArrayList([]const u8).init(allocator);
     defer corpus.deinit();
 
@@ -177,13 +178,18 @@ pub fn main() !void {
         const has_record = try text_tools.readNextRecord(&line_reader, &record);
         if (!has_record) break;
 
-        const text = text_tools.extractText(arena.allocator(), record.items) catch |err| switch (err) {
-            text_tools.DatasetTextError.InvalidInput => continue,
-            else => return err,
-        };
-        try corpus.append(text);
+        _ = arena.reset(.retain_capacity);
+        const text = try text_tools.extractText(arena.allocator(), record.items);
+        const remaining = options.corpus_bytes - corpus_bytes;
+        var length: usize = @intCast(@min(remaining, text.len));
+        while (length < text.len and length > 0 and text[length] & 0xC0 == 0x80) {
+            length -= 1;
+        }
+        if (length == 0) break;
+
+        try corpus.append(try corpus_arena.allocator().dupe(u8, text[0..length]));
         records += 1;
-        corpus_bytes = std.math.add(u64, corpus_bytes, @intCast(text.len)) catch return CliError.InvalidInput;
+        corpus_bytes += length;
 
         if (progress_enabled) {
             const now = std.time.nanoTimestamp();
@@ -196,6 +202,7 @@ pub fn main() !void {
                 last_report_ns = now;
             }
         }
+        if (length < text.len) break;
     }
 
     if (corpus.items.len == 0) return CliError.InvalidInput;
@@ -207,6 +214,10 @@ pub fn main() !void {
 
     var tokenizer = try MGT.init(allocator, &.{}, &.{}, options.vocabulary_size, .english);
     defer tokenizer.deinit();
+    if (options.vocabulary_size -| tokenizer.next_token_id < 256) {
+        try stderr.print("jaide-vocab-train: vocabulary size {d} cannot fit the specials, affixes and byte alphabet\n", .{options.vocabulary_size});
+        return CliError.VocabularyTooSmall;
+    }
 
     try tokenizer.configureRootMining(.{
         .minimum_frequency = options.root_min_frequency,
@@ -244,52 +255,29 @@ pub fn main() !void {
         return CliError.VocabularyTargetNotReached;
     }
 
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{options.output_path});
-    defer allocator.free(temporary_path);
-    text_tools.deleteFile(temporary_path);
+    var output = try std.fs.cwd().atomicFile(options.output_path, .{});
+    defer output.deinit();
+    var buffered_output = std.io.bufferedWriter(output.file.writer());
+    try tokenizer.writeVocab(buffered_output.writer());
+    try buffered_output.flush();
+    try output.file.sync();
+    const output_size = try output.file.getEndPos();
 
-    var temporary_is_present = true;
-    errdefer if (temporary_is_present) text_tools.deleteFile(temporary_path);
-
-    try tokenizer.saveVocab(temporary_path);
-    try text_tools.renameFile(temporary_path, options.output_path);
-    temporary_is_present = false;
-
-    // The anchor list carries the mined roots in the plain token-list format
-    // the distributed trainer reads from JAIDE_TOKENIZER_ANCHORS, so a rank that
-    // builds its tokenizer from a text vocabulary sees exactly the roots this
-    // run mined. It is written after the vocabulary and through the same
-    // temporary-file protocol, so a failed write can never leave a stale list
-    // next to a fresh vocabulary.
-    const anchors_path = try std.fmt.allocPrint(allocator, "{s}.anchors", .{options.output_path});
-    defer allocator.free(anchors_path);
-
-    const anchors_temporary_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{anchors_path});
-    defer allocator.free(anchors_temporary_path);
-    text_tools.deleteFile(anchors_temporary_path);
-
-    var anchors_temporary_is_present = true;
-    errdefer if (anchors_temporary_is_present) text_tools.deleteFile(anchors_temporary_path);
-
-    const anchors_written = try tokenizer.writeAnchorList(anchors_temporary_path);
+    const anchors_written = tokenizer.anchorCount() != 0;
+    var anchors_size: u64 = 0;
     if (anchors_written) {
-        try text_tools.renameFile(anchors_temporary_path, anchors_path);
-        anchors_temporary_is_present = false;
+        var anchors = try std.fs.cwd().atomicFile(anchors_path, .{});
+        defer anchors.deinit();
+        var buffered_anchors = std.io.bufferedWriter(anchors.file.writer());
+        try tokenizer.writeAnchors(buffered_anchors.writer());
+        try buffered_anchors.flush();
+        try anchors.file.sync();
+        anchors_size = try anchors.file.getEndPos();
+        try anchors.finish();
     } else {
-        // The vocabulary carries no anchors, so no list is produced. A stale
-        // list from an earlier run must not survive next to the fresh
-        // vocabulary, because the trainer would then load anchors that this
-        // vocabulary does not contain.
-        text_tools.deleteFile(anchors_temporary_path);
-        anchors_temporary_is_present = false;
-        text_tools.deleteFile(anchors_path);
+        try text_tools.deleteFileIfPresent(anchors_path);
     }
-
-    const anchors_size = if (anchors_written) blk: {
-        const anchors_file = try text_tools.openRead(anchors_path);
-        defer anchors_file.close();
-        break :blk try anchors_file.getEndPos();
-    } else 0;
+    try output.finish();
 
     if (root_stats.fell_back) {
         try stderr.print(
@@ -304,10 +292,6 @@ pub fn main() !void {
             .{@tagName(root_stats.evidence)},
         );
     }
-
-    const output_file = try text_tools.openRead(options.output_path);
-    defer output_file.close();
-    const output_size = try output_file.getEndPos();
 
     const elapsed_seconds = @as(f64, @floatFromInt(std.time.nanoTimestamp() - started_ns)) / @as(f64, std.time.ns_per_s);
     if (anchors_written) {

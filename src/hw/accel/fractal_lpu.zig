@@ -50,9 +50,12 @@ pub const FractalTile = struct {
 
     pub fn init(allocator: Allocator, level: usize, base: u64, size: usize, coherence: f64) !Self {
         const clamped_coherence = @max(0.0, @min(1.0, coherence));
-        const arbiter_id: u32 = @intCast(level);
+        const arbiter_id = std.math.cast(u32, level) orelse return error.InvalidTileLevel;
+        if (size == 0) return error.InvalidMemorySize;
+        _ = try std.math.add(u64, base, size - 1);
         const num_children: usize = 4;
         const children = try allocator.alloc(?*FractalTile, num_children);
+        errdefer allocator.free(children);
         @memset(children, null);
         const clamped_level: u6 = @intCast(@min(level, 6));
         const num_cu: usize = @as(usize, 1) << clamped_level;
@@ -99,6 +102,7 @@ pub const FractalTile = struct {
             const child_base = self.base_addr + idx * child_size;
             const child_coherence = self.coherence * 0.9;
             const child_ptr = try self.allocator.create(FractalTile);
+            errdefer self.allocator.destroy(child_ptr);
             child_ptr.* = try FractalTile.init(self.allocator, self.level + 1, child_base, child_size, child_coherence);
             self.children[idx] = child_ptr;
         }
@@ -176,6 +180,7 @@ pub const FractalLPU = struct {
         var config = FractalDimensionConfig.default(total_mem);
         config.hausdorff_dim = clamped_hausdorff;
         const root = try allocator.create(FractalTile);
+        errdefer allocator.destroy(root);
         root.* = try FractalTile.init(allocator, 0, 0, total_mem, 1.0);
         return Self{
             .root_tile = root,
@@ -249,4 +254,3 @@ pub const FractalLPU = struct {
         return count;
     }
 };
-

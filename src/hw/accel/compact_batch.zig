@@ -25,20 +25,16 @@ pub fn packTokens(
     compact_seq: usize,
     lengths: []const usize,
 ) CompactError!void {
-    if (lengths.len != batch) return CompactError.InvalidDimensions;
+    if (padded_seq == 0 or lengths.len != batch) return CompactError.InvalidDimensions;
     const src_n = std.math.mul(usize, batch, padded_seq) catch return CompactError.InvalidDimensions;
     const dst_n = try packedTokenCount(batch, compact_seq);
     if (src.len != src_n or dest.len != dst_n) return CompactError.InvalidDimensions;
+    try checkLengths(lengths, @min(compact_seq, padded_seq));
     @memset(dest, 0);
-    var batch_index: usize = 0;
-    while (batch_index < batch) : (batch_index += 1) {
-        const length = lengths[batch_index];
-        if (length > compact_seq or length > padded_seq) return CompactError.InvalidDimensions;
-        const src_base = std.math.mul(usize, batch_index, padded_seq) catch return CompactError.InvalidDimensions;
-        const dst_base = std.math.mul(usize, batch_index, compact_seq) catch return CompactError.InvalidDimensions;
-        if (length > 0) {
-            @memcpy(dest[dst_base .. dst_base + length], src[src_base .. src_base + length]);
-        }
+    for (lengths, 0..) |length, batch_index| {
+        const src_base = batch_index * padded_seq;
+        const dst_base = batch_index * compact_seq;
+        @memcpy(dest[dst_base .. dst_base + length], src[src_base .. src_base + length]);
     }
 }
 
@@ -51,24 +47,24 @@ pub fn scatterRows(
     dim: usize,
     lengths: []const usize,
 ) CompactError!void {
-    if (dim == 0 or lengths.len != batch) return CompactError.InvalidDimensions;
+    if (dim == 0 or padded_seq == 0 or lengths.len != batch) return CompactError.InvalidDimensions;
     const src_rows = try packedTokenCount(batch, compact_seq);
     const dst_rows = std.math.mul(usize, batch, padded_seq) catch return CompactError.InvalidDimensions;
     const src_n = std.math.mul(usize, src_rows, dim) catch return CompactError.InvalidDimensions;
     const dst_n = std.math.mul(usize, dst_rows, dim) catch return CompactError.InvalidDimensions;
     if (src.len != src_n or dest.len != dst_n) return CompactError.InvalidDimensions;
+    try checkLengths(lengths, @min(compact_seq, padded_seq));
     @memset(dest, 0);
-    var batch_index: usize = 0;
-    while (batch_index < batch) : (batch_index += 1) {
-        const length = lengths[batch_index];
-        if (length > compact_seq or length > padded_seq) return CompactError.InvalidDimensions;
-        var row: usize = 0;
-        while (row < length) : (row += 1) {
-            const src_row = std.math.add(usize, std.math.mul(usize, batch_index, compact_seq) catch return CompactError.InvalidDimensions, row) catch return CompactError.InvalidDimensions;
-            const dst_row = std.math.add(usize, std.math.mul(usize, batch_index, padded_seq) catch return CompactError.InvalidDimensions, row) catch return CompactError.InvalidDimensions;
-            const src_off = std.math.mul(usize, src_row, dim) catch return CompactError.InvalidDimensions;
-            const dst_off = std.math.mul(usize, dst_row, dim) catch return CompactError.InvalidDimensions;
-            @memcpy(dest[dst_off .. dst_off + dim], src[src_off .. src_off + dim]);
-        }
+    for (lengths, 0..) |length, batch_index| {
+        const src_off = batch_index * compact_seq * dim;
+        const dst_off = batch_index * padded_seq * dim;
+        const values = length * dim;
+        @memcpy(dest[dst_off .. dst_off + values], src[src_off .. src_off + values]);
+    }
+}
+
+fn checkLengths(lengths: []const usize, max_len: usize) CompactError!void {
+    for (lengths) |length| {
+        if (length > max_len) return CompactError.InvalidDimensions;
     }
 }

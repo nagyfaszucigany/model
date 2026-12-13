@@ -474,7 +474,7 @@ pub const SFD = struct {
         defer allocator.free(prod_t);
         const gn = try allocator.alloc(f32, blen);
         defer allocator.free(gn);
-        const next_step = self.step_count + 1;
+        const next_step = try std.math.add(u64, self.step_count, 1);
         const step_f: f32 = @floatFromInt(next_step);
         const m_corr = @max(1.0 - std.math.pow(f32, self.cfg.beta1, step_f), self.cfg.eps);
         const f_corr = @max(1.0 - std.math.pow(f32, self.cfg.fisher_gamma, step_f), self.cfg.eps);
@@ -704,6 +704,9 @@ pub const SFD = struct {
         if (!self.initialized) return error.NotInitialized;
         const total = try self.flatLen();
         if (state.len != total) return error.InvalidDataLength;
+        for (state) |value| {
+            if (!std.math.isFinite(value)) return error.NonFinite;
+        }
         const plen = try pairLen(self.dim);
         const blen = try blockLen(self.dim);
         var off: usize = 0;
@@ -761,9 +764,9 @@ pub const SFD = struct {
         if (!self.initialized) return error.NotInitialized;
         const flat = try self.exportFlatState(self.allocator);
         defer self.allocator.free(flat);
-        var file = try core_io.createFilePath(path, .{ .mode = 0o600 });
-        defer file.close();
-        var buffered = std.io.bufferedWriter(file.writer());
+        var file = try std.fs.cwd().atomicFile(path, .{ .mode = 0o600 });
+        defer file.deinit();
+        var buffered = std.io.bufferedWriter(file.file.writer());
         const writer = buffered.writer();
         var hasher = std.hash.Crc32.init();
         try writer.writeInt(u32, SFD4_MAGIC, .little);
@@ -808,6 +811,8 @@ pub const SFD = struct {
         }
         try writer.writeInt(u32, hasher.final(), .little);
         try buffered.flush();
+        try file.file.sync();
+        try file.finish();
     }
 
     pub fn loadState(self: *SFD, path: []const u8) !void {

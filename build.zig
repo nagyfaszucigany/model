@@ -5,16 +5,38 @@ const AccelConfig = struct {
     kernels_c: std.Build.LazyPath,
     abi_check_c: std.Build.LazyPath,
     cflags: []const []const u8,
-    codegen: ?*std.Build.Step,
+    cuda_prefix: []const u8,
     gpu: bool,
     options: *std.Build.Step.Options,
     jaide: *std.Build.Module,
 };
 
-fn linkCudaRuntime(artifact: *std.Build.Step.Compile, with_nccl: bool) void {
-    artifact.addIncludePath(.{ .cwd_relative = "/usr/local/cuda/include" });
-    artifact.addLibraryPath(.{ .cwd_relative = "/usr/local/cuda/lib64" });
-    artifact.addLibraryPath(.{ .cwd_relative = "/usr/local/cuda/lib64/stubs" });
+fn generateFuthark(
+    b: *std.Build,
+    sync: *std.Build.Step.Run,
+    source: std.Build.LazyPath,
+    backend: []const u8,
+    output: []const u8,
+) std.Build.LazyPath {
+    const command = b.addSystemCommand(&.{
+        "sh",                                                "-ec",
+        "exec futhark \"$2\" --library \"$4\" -o \"$1/$3\"", "generate-futhark",
+    });
+    const directory = command.addOutputDirectoryArg(output);
+    command.addArgs(&.{ backend, output });
+    command.addFileArg(source);
+    command.addFileInput(b.path("src/hw/accel/futhark.pkg"));
+    command.step.dependOn(&sync.step);
+    return directory;
+}
+
+fn linkCudaRuntime(artifact: *std.Build.Step.Compile, cuda_prefix: []const u8, with_nccl: bool) void {
+    const b = artifact.step.owner;
+    artifact.each_lib_rpath = false;
+    artifact.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "include" }) });
+    artifact.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64" }) });
+    artifact.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64", "stubs" }) });
+    artifact.addRPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64" }) });
     artifact.linkSystemLibrary("cuda");
     artifact.linkSystemLibrary("cudart");
     artifact.linkSystemLibrary("nvrtc");
@@ -31,8 +53,7 @@ fn applyAccel(artifact: *std.Build.Step.Compile, cfg: AccelConfig, with_nccl: bo
     artifact.addIncludePath(cfg.include);
     artifact.addCSourceFile(.{ .file = cfg.kernels_c, .flags = cfg.cflags });
     artifact.addCSourceFile(.{ .file = cfg.abi_check_c, .flags = cfg.cflags });
-    if (cfg.codegen) |step| artifact.step.dependOn(step);
-    if (cfg.gpu) linkCudaRuntime(artifact, with_nccl);
+    if (cfg.gpu) linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
     artifact.root_module.addOptions("build_options", cfg.options);
     artifact.root_module.addImport("jaide", cfg.jaide);
 }
@@ -42,8 +63,10 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const gpu_enabled = b.option(bool, "gpu", "Enable GPU/CUDA via the Futhark CUDA backend") orelse false;
+    const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA toolkit installation prefix") orelse "/usr/local/cuda";
     const rtl_enabled = b.option(bool, "rtl", "Compile the Clash RTL modules and link the RTL simulator") orelse false;
-    const skip_futhark = b.option(bool, "skip-futhark", "Assume the generated Futhark C sources are already present") orelse false;
+    const skip_futhark = b.option(bool, "skip-futhark", "Use pre-generated Futhark libraries") orelse false;
+    const futhark_dir = b.option([]const u8, "futhark-dir", "Directory containing pre-generated Futhark libraries") orelse b.getInstallPath(.prefix, "futhark");
     const clash_bin = b.option([]const u8, "clash", "Clash compiler executable") orelse "clash";
 
     const build_options = b.addOptions();
@@ -56,34 +79,35 @@ pub fn build(b: *std.Build) void {
     const futhark_sync_step = b.addSystemCommand(&.{ "futhark", "pkg", "sync" });
     futhark_sync_step.setCwd(b.path(accel_dir));
 
-    const main_cpu_step = b.addSystemCommand(&.{ "futhark", "c", "--library", "main.fut", "-o", "main_cpu" });
-    main_cpu_step.setCwd(b.path(accel_dir));
-    main_cpu_step.step.dependOn(&futhark_sync_step.step);
+    const main_fut = b.path(accel_dir ++ "/main.fut");
+    const kernels_fut = b.path(accel_dir ++ "/futhark_kernels.fut");
+    const main_cpu = generateFuthark(b, futhark_sync_step, main_fut, "c", "main_cpu");
+    const main_gpu = generateFuthark(b, futhark_sync_step, main_fut, "cuda", "main_gpu");
+    const kernels_cpu = generateFuthark(b, futhark_sync_step, kernels_fut, "c", "futhark_kernels");
+    const kernels_gpu = generateFuthark(b, futhark_sync_step, kernels_fut, "cuda", "futhark_kernels_cuda");
 
-    const main_gpu_step = b.addSystemCommand(&.{ "futhark", "cuda", "--library", "main.fut", "-o", "main_gpu" });
-    main_gpu_step.setCwd(b.path(accel_dir));
-    main_gpu_step.step.dependOn(&futhark_sync_step.step);
-
-    const kernels_cpu_step = b.addSystemCommand(&.{ "futhark", "c", "--library", "futhark_kernels.fut", "-o", "futhark_kernels" });
-    kernels_cpu_step.setCwd(b.path(accel_dir));
-    kernels_cpu_step.step.dependOn(&futhark_sync_step.step);
-
-    const kernels_gpu_step = b.addSystemCommand(&.{ "futhark", "cuda", "--library", "futhark_kernels.fut", "-o", "futhark_kernels_cuda" });
-    kernels_gpu_step.setCwd(b.path(accel_dir));
-    kernels_gpu_step.step.dependOn(&futhark_sync_step.step);
-
-    const futhark_check_step = b.addSystemCommand(&.{ "futhark", "check", "main.fut", "futhark_kernels.fut" });
-    futhark_check_step.setCwd(b.path(accel_dir));
-    futhark_check_step.step.dependOn(&futhark_sync_step.step);
-
-    const regenerate_futhark_step = b.step("regen-futhark", "Regenerate every Futhark C source from the .fut definitions");
-    regenerate_futhark_step.dependOn(&main_cpu_step.step);
-    regenerate_futhark_step.dependOn(&main_gpu_step.step);
-    regenerate_futhark_step.dependOn(&kernels_cpu_step.step);
-    regenerate_futhark_step.dependOn(&kernels_gpu_step.step);
+    const regenerate_futhark_step = b.step("regen-futhark", "Generate and install every Futhark C source");
+    for ([_]std.Build.LazyPath{ main_cpu, main_gpu, kernels_cpu, kernels_gpu }) |directory| {
+        const install = b.addInstallDirectory(.{
+            .source_dir = directory,
+            .install_dir = .prefix,
+            .install_subdir = "futhark",
+        });
+        regenerate_futhark_step.dependOn(&install.step);
+    }
 
     const futhark_lint_step = b.step("futhark-check", "Type check every Futhark source");
-    futhark_lint_step.dependOn(&futhark_check_step.step);
+    for ([_]std.Build.LazyPath{ main_fut, kernels_fut }) |source| {
+        const check = b.addSystemCommand(&.{ "futhark", "check" });
+        check.addFileArg(source);
+        check.step.dependOn(&futhark_sync_step.step);
+        futhark_lint_step.dependOn(&check.step);
+    }
+
+    const numerical_tests = b.addSystemCommand(&.{ "python3", "src/tests/futhark_numerics.py" });
+    numerical_tests.step.dependOn(&futhark_sync_step.step);
+    const numerical_step = b.step("test-futhark-numerics", "Test numerical invariants on compiled Futhark kernels");
+    numerical_step.dependOn(&numerical_tests.step);
 
     const cpu_cflags = [_][]const u8{ "-O2", "-std=c11" };
     const gpu_cflags = [_][]const u8{ "-O2", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
@@ -95,12 +119,18 @@ pub fn build(b: *std.Build) void {
     });
     jaide_mod.addOptions("build_options", build_options);
 
+    const generated_dir: std.Build.LazyPath = if (skip_futhark)
+        .{ .cwd_relative = b.pathFromRoot(futhark_dir) }
+    else if (gpu_enabled)
+        main_gpu
+    else
+        main_cpu;
     const accel: AccelConfig = .{
-        .include = futhark_include,
-        .kernels_c = if (gpu_enabled) b.path(accel_dir ++ "/main_gpu.c") else b.path(accel_dir ++ "/main_cpu.c"),
+        .include = generated_dir,
+        .kernels_c = generated_dir.path(b, if (gpu_enabled) "main_gpu.c" else "main_cpu.c"),
         .abi_check_c = b.path(accel_dir ++ "/futhark_abi_check.c"),
         .cflags = if (gpu_enabled) &gpu_cflags else &cpu_cflags,
-        .codegen = if (skip_futhark) null else if (gpu_enabled) &main_gpu_step.step else &main_cpu_step.step,
+        .cuda_prefix = cuda_prefix,
         .gpu = gpu_enabled,
         .options = build_options,
         .jaide = jaide_mod,
@@ -113,9 +143,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     applyAccel(inference_server_exe, accel, false);
-    b.installArtifact(inference_server_exe);
+    const inference_install = b.addInstallArtifact(inference_server_exe, .{});
+    b.getInstallStep().dependOn(&inference_install.step);
     const inference_server_step = b.step("inference-server", "Build the inference server");
-    inference_server_step.dependOn(&inference_server_exe.step);
+    inference_server_step.dependOn(&inference_install.step);
 
     const distributed_futhark_step = b.step("distributed-futhark", "Build the Futhark-accelerated distributed trainer");
     if (gpu_enabled) {
@@ -126,8 +157,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         applyAccel(distributed_futhark_exe, accel, true);
-        b.installArtifact(distributed_futhark_exe);
-        distributed_futhark_step.dependOn(&distributed_futhark_exe.step);
+        const distributed_install = b.addInstallArtifact(distributed_futhark_exe, .{});
+        b.getInstallStep().dependOn(&distributed_install.step);
+        distributed_futhark_step.dependOn(&distributed_install.step);
     } else {
         const distributed_futhark_unavailable = b.addFail("jaide-distributed-futhark requires CUDA and NCCL; configure with -Dgpu=true");
         distributed_futhark_step.dependOn(&distributed_futhark_unavailable.step);
@@ -144,9 +176,6 @@ pub fn build(b: *std.Build) void {
 
     const pretokenize_install = b.addInstallArtifact(pretokenize_exe, .{});
     b.getInstallStep().dependOn(&pretokenize_install.step);
-    // The offline pipeline invokes `zig build pretokenize` and then executes
-    // `zig-out/bin/jaide-pretokenize`, so this step must install the artifact
-    // rather than only compiling it into the cache.
     const pretokenize_step = b.step("pretokenize", "Build the binary dataset pre-tokenizer");
     pretokenize_step.dependOn(&pretokenize_install.step);
 
@@ -171,11 +200,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     c_api_lib.linkLibC();
+    c_api_lib.bundle_compiler_rt = true;
     c_api_lib.root_module.addOptions("build_options", build_options);
     c_api_lib.installHeader(b.path("src/core_relational/jaide.h"), "jaide.h");
-    b.installArtifact(c_api_lib);
+    const c_api_install = b.addInstallArtifact(c_api_lib, .{});
+    b.getInstallStep().dependOn(&c_api_install.step);
     const c_api_step = b.step("c-api", "Build the JAIDE C API static library");
-    c_api_step.dependOn(&c_api_lib.step);
+    c_api_step.dependOn(&c_api_install.step);
 
     const semantic_check_obj = b.addObject(.{
         .name = "jaide-semantic-check",
@@ -239,34 +270,26 @@ pub fn build(b: *std.Build) void {
     const test_rsf_native_step = b.step("test-rsf-native", "Run the accel-free RSF-native cross-module invariant suite");
     test_rsf_native_step.dependOn(&run_rsf_native_tests.step);
 
-    // The accel-backed half of the invariant suite. Its import closure reaches
-    // `src/hw/accel/accel_interface.zig`, whose `pub extern "c" fn futhark_*`
-    // declarations are called from its destructors, so this artifact needs the
-    // Futhark-generated C to link. It is registered WITHOUT the Futhark
-    // codegen step so the failure surfaces as a link error rather than a
-    // missing-tool error, and it is reported as blocked when that happens.
     const rsf_native_accel_tests = b.addTest(.{
         .name = "rsf-native-accel-tests",
         .root_source_file = b.path("src/tests/rsf_native_accel_test.zig"),
         .target = target,
         .optimize = optimize,
     });
-    rsf_native_accel_tests.linkLibC();
-    rsf_native_accel_tests.root_module.addOptions("build_options", build_options);
-    rsf_native_accel_tests.root_module.addImport("jaide", jaide_mod);
+    applyAccel(rsf_native_accel_tests, accel, false);
     const run_rsf_native_accel_tests = b.addRunArtifact(rsf_native_accel_tests);
     const test_rsf_native_accel_step = b.step("test-rsf-native-accel", "Run the accelerator-backed RSF-native invariants (needs the Futhark-generated C)");
     test_rsf_native_accel_step.dependOn(&run_rsf_native_accel_tests.step);
 
     if (rtl_enabled) {
-        const clash_step = b.addSystemCommand(&.{clash_bin});
-        clash_step.addArg("--verilog");
-        clash_step.addArg("-isrc/hw/rtl");
-        clash_step.addArg("-outputdir");
-        clash_step.addArg("src/hw/rtl/verilog");
-        clash_step.addArg("src/hw/rtl/MemoryArbiter.hs");
-        clash_step.addArg("src/hw/rtl/RankerCore.hs");
-        clash_step.addArg("src/hw/rtl/SSISearch.hs");
+        const rtl_verilog_step = b.step("rtl-verilog", "Generate Verilog from the Clash RTL modules");
+        for ([_][]const u8{ "MemoryArbiter", "RankerCore", "SSISearch" }) |module_name| {
+            const clash_step = b.addSystemCommand(&.{
+                clash_bin,                                       "--verilog",                                "-isrc/hw/rtl", "-outputdir",
+                b.fmt("src/hw/rtl/verilog/{s}", .{module_name}), b.fmt("src/hw/rtl/{s}.hs", .{module_name}),
+            });
+            rtl_verilog_step.dependOn(&clash_step.step);
+        }
 
         const ghc_step = b.addSystemCommand(&.{
             "ghc",
@@ -275,6 +298,7 @@ pub fn build(b: *std.Build) void {
             "-shared",
             "-fPIC",
             "-no-hs-main",
+            "-flink-rts",
             "-package",
             "clash-prelude",
             "-package",
@@ -288,6 +312,7 @@ pub fn build(b: *std.Build) void {
             "src/hw/rtl/RankerCore.hs",
             "src/hw/rtl/SSISearch.hs",
             "src/hw/rtl/RtlExports.hs",
+            "src/hw/rtl/rtl_runtime.c",
             "-o",
             "src/hw/rtl/librtl_sim.so",
         });
@@ -310,9 +335,6 @@ pub fn build(b: *std.Build) void {
 
         const rtl_step = b.step("rtl", "Build the Clash RTL library and the RTL simulator");
         rtl_step.dependOn(&rtl_install.step);
-
-        const rtl_verilog_step = b.step("rtl-verilog", "Generate Verilog from the Clash RTL modules");
-        rtl_verilog_step.dependOn(&clash_step.step);
     }
 
     const bench_deps = b.createModule(.{

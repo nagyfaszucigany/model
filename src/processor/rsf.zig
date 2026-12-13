@@ -776,15 +776,7 @@ var g_model_registry_mutex: Thread.Mutex = .{};
 var g_model_registry = std.AutoHashMap(u64, ModelRegistryEntry).init(std.heap.page_allocator);
 var g_model_next_id = std.atomic.Value(u64).init(1);
 fn destroyModelCore(core: *RSFCore) void {
-    if (core.gpu_accel) |*ga| {
-        ga.deinit();
-        core.gpu_accel = null;
-    }
-    if (core.f16_buf) |buf| {
-        core.allocator.free(buf);
-        core.f16_buf = null;
-    }
-    core.gpu_available.store(0, .monotonic);
+    disableGPU(core);
     core.oftb.deinit();
     const allocator = core.allocator;
     for (core.layers) |*layer| layer.deinitOwned();
@@ -1898,9 +1890,11 @@ fn modelGPUCompatible(core: *const RSFCore) bool {
 }
 fn disableGPU(core: *RSFCore) void {
     core.gpu_available.store(0, .monotonic);
-    if (core.gpu_accel) |*ga| {
-        ga.deinit();
-        core.gpu_accel = null;
+    if (comptime accel.gpu_enabled) {
+        if (core.gpu_accel) |*ga| {
+            ga.deinit();
+            core.gpu_accel = null;
+        }
     }
     if (core.f16_buf) |buf| {
         core.allocator.free(buf);
@@ -2372,11 +2366,13 @@ pub const RSF = struct {
         _ = try checkedMul(model_dim, 2);
         const core = try allocator.create(RSFCore);
         errdefer allocator.destroy(core);
+        const layers = try allocator.alloc(LayerCore, num_layers);
+        errdefer allocator.free(layers);
         core.* = .{
             .allocator = allocator,
             .dim = model_dim,
             .num_layers = num_layers,
-            .layers = try allocator.alloc(LayerCore, num_layers),
+            .layers = layers,
             .cfg = cfg,
             .rwlock = .{},
             .gpu_accel = null,
@@ -2389,18 +2385,9 @@ pub const RSF = struct {
             .frontier_depth = std.atomic.Value(usize).init(0),
         };
         errdefer {
-            if (core.gpu_accel) |*ga| {
-                ga.deinit();
-                core.gpu_accel = null;
-            }
-            if (core.f16_buf) |buf| {
-                allocator.free(buf);
-                core.f16_buf = null;
-            }
-            core.gpu_available.store(0, .monotonic);
+            disableGPU(core);
             core.oftb.deinit();
         }
-        errdefer allocator.free(core.layers);
         var initialized: usize = 0;
         errdefer {
             var j: usize = 0;
@@ -3205,31 +3192,40 @@ pub const RSF = struct {
     }
 
     pub fn save(self: *const RSF, path: []const u8) !void {
+        var snapshot = try self.snapshotForSave();
+        defer snapshot.deinit();
+        try writeSnapshotToPath(&snapshot, path, scratchAllocator());
+    }
+
+    fn snapshotForSave(self: *const RSF) !SavedModelSnapshot {
         const id = try handleId(self.id);
         const core = try acquireModelCore(id);
         defer releaseModelCore(id);
-        const allocator = scratchAllocator();
         core.rwlock.lockShared();
-        var snapshot = snapshotModelForSave(allocator, core) catch |err| {
-            core.rwlock.unlockShared();
-            return err;
-        };
-        core.rwlock.unlockShared();
+        defer core.rwlock.unlockShared();
+        return snapshotModelForSave(scratchAllocator(), core);
+    }
+
+    pub fn writeTo(self: *const RSF, writer: anytype) !void {
+        var snapshot = try self.snapshotForSave();
         defer snapshot.deinit();
-        try writeSnapshotToPath(&snapshot, path, allocator);
+        try writeSnapshot(&snapshot, writer);
     }
     pub fn load(allocator: Allocator, path: []const u8) !RSF {
         return loadWithConfig(allocator, path, null);
     }
     pub fn loadWithConfig(allocator: Allocator, path: []const u8, policy: ?RSFConfig) !RSF {
+        const file = try core_io.openFilePath(path, .{});
+        defer file.close();
+        var buffered = std.io.bufferedReader(file.reader());
+        return readFrom(allocator, buffered.reader(), try file.getEndPos(), policy);
+    }
+
+    pub fn readFrom(allocator: Allocator, r: anytype, byte_length: u64, policy: ?RSFConfig) !RSF {
         if (policy) |p| {
             try validateClipRange(p.clip_min, p.clip_max);
             if (p.max_dim == 0 or p.max_layers == 0) return error.InvalidConfig;
         }
-        const file = try core_io.openFilePath(path, .{});
-        defer file.close();
-        var buffered = std.io.bufferedReader(file.reader());
-        const r = buffered.reader();
         var magic: [4]u8 = undefined;
         try r.readNoEof(&magic);
         if (!std.mem.eql(u8, &magic, "RSF0")) return error.BadFileFormat;
@@ -3244,6 +3240,12 @@ pub const RSF = struct {
         if (num_layers_u64 > @as(u64, @intCast(policy_max_layers)) or dim_u64 > @as(u64, @intCast(policy_max_dim))) return error.TooLarge;
         const num_layers = try checkedCastU64ToUsize(num_layers_u64);
         const model_dim = try checkedCastU64ToUsize(dim_u64);
+        const parameter_bytes = try checkedMulU64(dim_u64, 8 * coupling_width);
+        const norm_bytes = if (version == SAVE_VERSION) try checkedMulU64(dim_u64, 12) else 0;
+        const layer_bytes = try checkedAddU64(57, try checkedAddU64(parameter_bytes, norm_bytes));
+        const header_bytes: u64 = if (version == SAVE_VERSION) 54 else 53;
+        const expected_bytes = try checkedAddU64(header_bytes, try checkedMulU64(num_layers_u64, layer_bytes));
+        if (byte_length != expected_bytes) return error.BadFileFormat;
         _ = try checkedMul(model_dim, coupling_width);
         _ = try checkedMul(model_dim, 2);
         var hasher = std.hash.Crc32.init();
@@ -3290,11 +3292,13 @@ pub const RSF = struct {
         try validateModelConfigValues(model_dim, num_layers, loaded_cfg);
         const core = try allocator.create(RSFCore);
         errdefer allocator.destroy(core);
+        const layers = try allocator.alloc(LayerCore, num_layers);
+        errdefer allocator.free(layers);
         core.* = .{
             .allocator = allocator,
             .dim = model_dim,
             .num_layers = num_layers,
-            .layers = try allocator.alloc(LayerCore, num_layers),
+            .layers = layers,
             .cfg = loaded_cfg,
             .rwlock = .{},
             .gpu_accel = null,
@@ -3307,18 +3311,9 @@ pub const RSF = struct {
             .frontier_depth = std.atomic.Value(usize).init(0),
         };
         errdefer {
-            if (core.gpu_accel) |*ga| {
-                ga.deinit();
-                core.gpu_accel = null;
-            }
-            if (core.f16_buf) |buf| {
-                allocator.free(buf);
-                core.f16_buf = null;
-            }
-            core.gpu_available.store(0, .monotonic);
+            disableGPU(core);
             core.oftb.deinit();
         }
-        errdefer allocator.free(core.layers);
         var initialized: usize = 0;
         errdefer {
             var j: usize = 0;
@@ -3382,8 +3377,6 @@ pub const RSF = struct {
         }
         const stored_crc = try r.readInt(u32, .little);
         if (stored_crc != hasher.final()) return error.ChecksumMismatch;
-        var eof_buf: [1]u8 = undefined;
-        if ((try r.read(&eof_buf)) != 0) return error.TrailingData;
         try validateModelMetadata(core);
         if (modelGPUCompatible(core)) {
             syncAllLayersGPU(core) catch disableGPU(core);
@@ -3543,6 +3536,19 @@ fn writeSnapshotToPath(snapshot: *const SavedModelSnapshot, path: []const u8, al
     }
     var buffered = std.io.bufferedWriter(file.writer());
     const w = buffered.writer();
+    try writeSnapshot(snapshot, w);
+    try buffered.flush();
+    try file.sync();
+    file.close();
+    file_open = false;
+    try parent_dir.rename(temp.tmp_name, base_name);
+    tmp_exists = false;
+    try syncDirectory(parent_dir);
+}
+
+fn writeSnapshot(snapshot: *const SavedModelSnapshot, w: anytype) !void {
+    if (snapshot.num_layers != snapshot.layers.len) return error.InvalidModelState;
+    try validateModelConfigValues(snapshot.dim, snapshot.num_layers, snapshot.cfg);
     var hasher = std.hash.Crc32.init();
     try w.writeAll("RSF0");
     hasher.update("RSF0");
@@ -3597,11 +3603,4 @@ fn writeSnapshotToPath(snapshot: *const SavedModelSnapshot, path: []const u8, al
         }
     }
     try w.writeInt(u32, hasher.final(), .little);
-    try buffered.flush();
-    try file.sync();
-    file.close();
-    file_open = false;
-    try parent_dir.rename(temp.tmp_name, base_name);
-    tmp_exists = false;
-    try syncDirectory(parent_dir);
 }

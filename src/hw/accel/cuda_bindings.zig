@@ -3,12 +3,12 @@ pub const cudaSuccess: cudaError_t = 0;
 pub const cudaErrorInvalidValue: cudaError_t = 1;
 pub const cudaErrorMemoryAllocation: cudaError_t = 2;
 pub const cudaErrorInitializationError: cudaError_t = 3;
-pub const cudaErrorLaunchFailure: cudaError_t = 4;
-pub const cudaErrorLaunchTimeout: cudaError_t = 6;
-pub const cudaErrorLaunchOutOfResources: cudaError_t = 7;
-pub const cudaErrorInvalidDeviceFunction: cudaError_t = 8;
+pub const cudaErrorLaunchFailure: cudaError_t = 719;
+pub const cudaErrorLaunchTimeout: cudaError_t = 702;
+pub const cudaErrorLaunchOutOfResources: cudaError_t = 701;
+pub const cudaErrorInvalidDeviceFunction: cudaError_t = 98;
 pub const cudaErrorInvalidConfiguration: cudaError_t = 9;
-pub const cudaErrorInvalidDevice: cudaError_t = 10;
+pub const cudaErrorInvalidDevice: cudaError_t = 101;
 pub const cudaErrorInvalidMemcpyDirection: cudaError_t = 21;
 
 pub const cudaHostAllocDefault: c_uint = 0;
@@ -23,6 +23,11 @@ pub const cudaMemcpyDeviceToDevice: c_uint = 3;
 pub const cudaMemcpyDefault: c_uint = 4;
 
 pub const cudaStream_t = ?*anyopaque;
+pub const DriverContext = ?*anyopaque;
+
+pub extern "c" fn cuCtxGetCurrent(ctx: *DriverContext) c_uint;
+pub extern "c" fn cuCtxPopCurrent_v2(ctx: *DriverContext) c_uint;
+pub extern "c" fn cuCtxPushCurrent_v2(ctx: DriverContext) c_uint;
 
 pub const cublasHandle_t = ?*anyopaque;
 pub const cublasStatus_t = c_uint;
@@ -39,10 +44,10 @@ pub const CUDA_R_32F: cudaDataType_t = 0;
 pub const CUDA_R_16BF: cudaDataType_t = 14;
 
 pub const cublasComputeType_t = c_uint;
-pub const CUBLAS_COMPUTE_16F: cublasComputeType_t = 0;
-pub const CUBLAS_COMPUTE_32F: cublasComputeType_t = 1;
-pub const CUBLAS_COMPUTE_32F_FAST_16F: cublasComputeType_t = 2;
-pub const CUBLAS_COMPUTE_32F_FAST_16BF: cublasComputeType_t = 3;
+pub const CUBLAS_COMPUTE_16F: cublasComputeType_t = 64;
+pub const CUBLAS_COMPUTE_32F: cublasComputeType_t = 68;
+pub const CUBLAS_COMPUTE_32F_FAST_16F: cublasComputeType_t = 74;
+pub const CUBLAS_COMPUTE_32F_FAST_16BF: cublasComputeType_t = 75;
 
 pub const cublasGemmAlgo_t = c_int;
 pub const CUBLAS_GEMM_DEFAULT: cublasGemmAlgo_t = -1;
@@ -97,24 +102,37 @@ const RealApi = struct {
         handle: cublasHandle_t,
         transa: cublasOperation_t,
         transb: cublasOperation_t,
-        m: c_int, n: c_int, k: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
         alpha: *const f32,
-        A: ?*const f32, lda: c_int,
-        B: ?*const f32, ldb: c_int,
+        A: ?*const f32,
+        lda: c_int,
+        B: ?*const f32,
+        ldb: c_int,
         beta: *const f32,
-        C: ?*f32, ldc: c_int,
+        C: ?*f32,
+        ldc: c_int,
     ) cublasStatus_t;
 
     pub extern "c" fn cublasGemmEx(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
         transb: cublasOperation_t,
-        m: c_int, n: c_int, k: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
         alpha: ?*const anyopaque,
-        A: ?*const anyopaque, Atype: cudaDataType_t, lda: c_int,
-        B: ?*const anyopaque, Btype: cudaDataType_t, ldb: c_int,
+        A: ?*const anyopaque,
+        Atype: cudaDataType_t,
+        lda: c_int,
+        B: ?*const anyopaque,
+        Btype: cudaDataType_t,
+        ldb: c_int,
         beta: ?*const anyopaque,
-        C: ?*anyopaque, Ctype: cudaDataType_t, ldc: c_int,
+        C: ?*anyopaque,
+        Ctype: cudaDataType_t,
+        ldc: c_int,
         computeType: cublasComputeType_t,
         algo: cublasGemmAlgo_t,
     ) cublasStatus_t;
@@ -123,12 +141,23 @@ const RealApi = struct {
         handle: cublasHandle_t,
         transa: cublasOperation_t,
         transb: cublasOperation_t,
-        m: c_int, n: c_int, k: c_int,
+        m: c_int,
+        n: c_int,
+        k: c_int,
         alpha: ?*const anyopaque,
-        A: ?*const anyopaque, Atype: cudaDataType_t, lda: c_int, strideA: i64,
-        B: ?*const anyopaque, Btype: cudaDataType_t, ldb: c_int, strideB: i64,
+        A: ?*const anyopaque,
+        Atype: cudaDataType_t,
+        lda: c_int,
+        strideA: i64,
+        B: ?*const anyopaque,
+        Btype: cudaDataType_t,
+        ldb: c_int,
+        strideB: i64,
         beta: ?*const anyopaque,
-        C: ?*anyopaque, Ctype: cudaDataType_t, ldc: c_int, strideC: i64,
+        C: ?*anyopaque,
+        Ctype: cudaDataType_t,
+        ldc: c_int,
+        strideC: i64,
         batchCount: c_int,
         computeType: cublasComputeType_t,
         algo: cublasGemmAlgo_t,
@@ -137,12 +166,16 @@ const RealApi = struct {
     pub extern "c" fn cublasSgemv_v2(
         handle: cublasHandle_t,
         trans: cublasOperation_t,
-        m: c_int, n: c_int,
+        m: c_int,
+        n: c_int,
         alpha: *const f32,
-        A: ?*const f32, lda: c_int,
-        x: ?*const f32, incx: c_int,
+        A: ?*const f32,
+        lda: c_int,
+        x: ?*const f32,
+        incx: c_int,
         beta: *const f32,
-        y: ?*f32, incy: c_int,
+        y: ?*f32,
+        incy: c_int,
     ) cublasStatus_t;
 
     pub extern "c" fn cublasSnrm2_v2(handle: cublasHandle_t, n: c_int, x: ?*const f32, incx: c_int, result: *f32) cublasStatus_t;
@@ -185,7 +218,20 @@ pub const cublasSdot_v2 = RealApi.cublasSdot_v2;
 pub const cublasSaxpy_v2 = RealApi.cublasSaxpy_v2;
 
 pub fn checkCuda(err: cudaError_t) CudaError!void {
-    if (err != cudaSuccess) return CudaError.Unknown;
+    return switch (err) {
+        cudaSuccess => {},
+        cudaErrorInvalidValue => CudaError.InvalidValue,
+        cudaErrorMemoryAllocation => CudaError.MemoryAllocation,
+        cudaErrorInitializationError => CudaError.InitializationError,
+        cudaErrorLaunchFailure => CudaError.LaunchFailure,
+        cudaErrorLaunchTimeout => CudaError.LaunchTimeout,
+        cudaErrorLaunchOutOfResources => CudaError.LaunchOutOfResources,
+        cudaErrorInvalidDeviceFunction => CudaError.InvalidDeviceFunction,
+        cudaErrorInvalidConfiguration => CudaError.InvalidConfiguration,
+        cudaErrorInvalidDevice => CudaError.InvalidDevice,
+        cudaErrorInvalidMemcpyDirection => CudaError.InvalidMemcpyDirection,
+        else => CudaError.Unknown,
+    };
 }
 
 pub fn checkCublas(err: cublasStatus_t) CudaError!void {

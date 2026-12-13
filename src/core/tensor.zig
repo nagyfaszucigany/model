@@ -696,66 +696,66 @@ noinline fn microKernelAvx512(
 ) void {
     if (comptime std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f)) {
         asm volatile (
-        \\.intel_syntax noprefix
-        \\vmovaps zmm0, zmmword ptr [rdx]
-        \\vmovaps zmm1, zmmword ptr [rdx + 64]
-        \\vmovaps zmm2, zmmword ptr [rdx + 128]
-        \\vmovaps zmm3, zmmword ptr [rdx + 192]
-        \\vmovaps zmm4, zmmword ptr [rdx + 256]
-        \\vmovaps zmm5, zmmword ptr [rdx + 320]
-        \\vmovaps zmm6, zmmword ptr [rdx + 384]
-        \\vmovaps zmm7, zmmword ptr [rdx + 448]
-        \\lea r10, [rcx * 4]
-        \\test rcx, rcx
-        \\jz .Lgemm512_store
-        \\.Lgemm512_loop:
-        \\vmovaps zmm9, zmmword ptr [rsi]
-        \\mov r11, rdi
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm0, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm1, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm2, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm3, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm4, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm5, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm6, zmm8, zmm9
-        \\add r11, r10
-        \\vbroadcastss zmm8, dword ptr [r11]
-        \\vfmadd231ps zmm7, zmm8, zmm9
-        \\add rdi, 4
-        \\add rsi, 64
-        \\dec rcx
-        \\jnz .Lgemm512_loop
-        \\.Lgemm512_store:
-        \\vmovaps zmmword ptr [rdx], zmm0
-        \\vmovaps zmmword ptr [rdx + 64], zmm1
-        \\vmovaps zmmword ptr [rdx + 128], zmm2
-        \\vmovaps zmmword ptr [rdx + 192], zmm3
-        \\vmovaps zmmword ptr [rdx + 256], zmm4
-        \\vmovaps zmmword ptr [rdx + 320], zmm5
-        \\vmovaps zmmword ptr [rdx + 384], zmm6
-        \\vmovaps zmmword ptr [rdx + 448], zmm7
-        \\vzeroupper
-        \\.att_syntax prefix
-        :
-        : [a] "{rdi}" (a_ptr),
-          [b] "{rsi}" (b_ptr),
-          [c] "{rdx}" (c_ptr),
-          [k] "{rcx}" (k),
-        : "rcx", "rdx", "rsi", "rdi", "r10", "r11", "cc", "memory", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9"
-    );
+            \\.intel_syntax noprefix
+            \\vmovaps zmm0, zmmword ptr [rdx]
+            \\vmovaps zmm1, zmmword ptr [rdx + 64]
+            \\vmovaps zmm2, zmmword ptr [rdx + 128]
+            \\vmovaps zmm3, zmmword ptr [rdx + 192]
+            \\vmovaps zmm4, zmmword ptr [rdx + 256]
+            \\vmovaps zmm5, zmmword ptr [rdx + 320]
+            \\vmovaps zmm6, zmmword ptr [rdx + 384]
+            \\vmovaps zmm7, zmmword ptr [rdx + 448]
+            \\lea r10, [rcx * 4]
+            \\test rcx, rcx
+            \\jz .Lgemm512_store
+            \\.Lgemm512_loop:
+            \\vmovaps zmm9, zmmword ptr [rsi]
+            \\mov r11, rdi
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm0, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm1, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm2, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm3, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm4, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm5, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm6, zmm8, zmm9
+            \\add r11, r10
+            \\vbroadcastss zmm8, dword ptr [r11]
+            \\vfmadd231ps zmm7, zmm8, zmm9
+            \\add rdi, 4
+            \\add rsi, 64
+            \\dec rcx
+            \\jnz .Lgemm512_loop
+            \\.Lgemm512_store:
+            \\vmovaps zmmword ptr [rdx], zmm0
+            \\vmovaps zmmword ptr [rdx + 64], zmm1
+            \\vmovaps zmmword ptr [rdx + 128], zmm2
+            \\vmovaps zmmword ptr [rdx + 192], zmm3
+            \\vmovaps zmmword ptr [rdx + 256], zmm4
+            \\vmovaps zmmword ptr [rdx + 320], zmm5
+            \\vmovaps zmmword ptr [rdx + 384], zmm6
+            \\vmovaps zmmword ptr [rdx + 448], zmm7
+            \\vzeroupper
+            \\.att_syntax prefix
+            :
+            : [a] "{rdi}" (a_ptr),
+              [b] "{rsi}" (b_ptr),
+              [c] "{rdx}" (c_ptr),
+              [k] "{rcx}" (k),
+            : "rcx", "rdx", "rsi", "rdi", "r10", "r11", "cc", "memory", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8", "zmm9"
+        );
     } else {
         unreachable;
     }
@@ -861,7 +861,6 @@ fn workerMain(context: *GemmContext, worker_id: usize) void {
                 const ic = block_index * MC;
                 if (ic >= context.m) break;
                 const mc = @min(MC, context.m - ic);
-
 
                 const packed_a_len = @as(usize, mc) * @as(usize, kc);
                 packA(context.a[ic * context.lda + pc ..], context.lda, mc, kc, packed_a_storage[0..packed_a_len]);
@@ -1218,7 +1217,6 @@ pub const Shape = struct {
     }
 
     pub fn deinit(self: *Shape, allocator: Allocator) void {
-
         if (self.freed.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
             return;
         }
@@ -1388,7 +1386,7 @@ pub const Tensor = struct {
 
     pub fn retain(self: *Tensor) void {
         _ = @atomicRmw(usize, self.refcount, .Add, 1, .acq_rel);
-        self.cow.* = true;
+        @atomicStore(bool, self.cow, true, .monotonic);
     }
 
     pub fn release(self: *Tensor) void {
@@ -1424,52 +1422,14 @@ pub const Tensor = struct {
     }
 
     fn ensureWritable(self: *Tensor) !void {
-        if (@atomicLoad(usize, self.refcount, .acquire) == 1) {
-            self.cow.* = false;
+        if (@atomicLoad(usize, self.refcount, .acquire) == 1 and self.shape.isContiguous()) {
+            @atomicStore(bool, self.cow, false, .monotonic);
             return;
         }
-        const old_allocator = self.allocator;
-        const old_owner = self.huge_allocator_owner;
-        const new_allocator = if (old_owner) |owner| owner.parent else old_allocator;
-        const total = self.shape.totalSize();
-        const new_data = try new_allocator.alignedAlloc(f32, @as(?u29, alignment), total);
-        errdefer new_allocator.free(new_data);
-        if (self.shape.isContiguous()) {
-            @memcpy(new_data, self.data[0..total]);
-        } else {
-            var iterator = TensorIterator.init(&self.shape);
-            var index: usize = 0;
-            while (index < total) : (index += 1) {
-                new_data[index] = self.data[iterator.offset];
-                _ = iterator.advance();
-            }
-        }
-        const new_refcount = try new_allocator.create(usize);
-        errdefer new_allocator.destroy(new_refcount);
-        new_refcount.* = 1;
-        const new_cow = try new_allocator.create(bool);
-        errdefer new_allocator.destroy(new_cow);
-        new_cow.* = false;
-        const old_base_data = self.base_data;
-        const old_refcount = self.refcount;
-        const old_cow = self.cow;
-        const old_count = @atomicRmw(usize, old_refcount, .Sub, 1, .acq_rel);
-        self.data = new_data;
-        self.base_data = new_data;
-        self.allocator = new_allocator;
-        self.refcount = new_refcount;
-        self.cow = new_cow;
-        self.huge_allocator_owner = null;
-        if (old_count == 1) {
-            old_allocator.free(old_base_data);
-            old_allocator.destroy(old_refcount);
-            old_allocator.destroy(old_cow);
-            if (old_owner) |owner| {
-                const parent = owner.parent;
-                owner.deinit();
-                parent.destroy(owner);
-            }
-        }
+        const allocator = if (self.huge_allocator_owner) |owner| owner.parent else self.allocator;
+        const replacement = try self.copy(allocator);
+        self.release();
+        self.* = replacement;
     }
 
     pub fn copy(self: *const Tensor, allocator: Allocator) !Tensor {
@@ -1539,7 +1499,7 @@ pub const Tensor = struct {
 
     pub fn initIndexPayload(allocator: Allocator, model_id: u64, dim: usize) !Tensor {
         if (model_id == 0 or dim == 0) return Error.InvalidDimension;
-        return Tensor.initBound(allocator, &.{ dim * 2 }, types.RSFBinding.model(.index_payload, model_id, dim));
+        return Tensor.initBound(allocator, &.{dim * 2}, types.RSFBinding.model(.index_payload, model_id, dim));
     }
 
     pub fn binding(self: *const Tensor) ?types.RSFBinding {
@@ -1568,7 +1528,8 @@ pub const Tensor = struct {
     }
 
     pub fn copyFrom(self: *Tensor, source: *const Tensor) !void {
-        if (!self.shape.equals(&source.shape)) return Error.ShapeMismatch;
+        if (self == source) return;
+        if (!mem.eql(usize, self.shape.dims, source.shape.dims)) return Error.ShapeMismatch;
         if (self.rsf) |mine| {
             const theirs = source.rsf orelse return Error.RSFBindingRequired;
             if (!mine.eql(theirs)) return Error.RSFModelMismatch;
@@ -1611,21 +1572,25 @@ pub const Tensor = struct {
     }
 
     pub fn toFP16(src: *const Tensor, dst: []f16) !void {
-        if (dst.len < src.data.len) return Error.DataLengthMismatch;
-        for (src.data, 0..) |value, i| {
-            if (!math.isFinite(value)) return Error.NonFinite;
-            dst[i] = @floatCast(math.clamp(value, @as(f32, -65504.0), @as(f32, 65504.0)));
+        const total = src.shape.totalSize();
+        if (dst.len < total) return Error.DataLengthMismatch;
+        var iterator = TensorIterator.init(&src.shape);
+        for (dst[0..total]) |*value| {
+            const element = src.data[iterator.offset];
+            if (!math.isFinite(element)) return Error.NonFinite;
+            value.* = @floatCast(math.clamp(element, @as(f32, -65504.0), @as(f32, 65504.0)));
+            _ = iterator.advance();
         }
     }
 
     pub fn fromFP16(src: []const f16, dst: *Tensor) !void {
-        if (src.len < dst.data.len) return Error.DataLengthMismatch;
-        try dst.ensureWritable();
-        for (dst.data, 0..) |*value, i| {
-            const converted: f32 = @floatCast(src[i]);
-            if (!math.isFinite(converted)) return Error.NonFinite;
-            value.* = converted;
+        const total = dst.shape.totalSize();
+        if (src.len < total) return Error.DataLengthMismatch;
+        for (src[0..total]) |value| {
+            if (!math.isFinite(value)) return Error.NonFinite;
         }
+        try dst.ensureWritable();
+        for (dst.data[0..total], src[0..total]) |*value, input| value.* = @floatCast(input);
     }
 
     pub fn get(self: *const Tensor, indices: []const usize) !f32 {
@@ -1654,7 +1619,7 @@ pub const Tensor = struct {
     }
 
     fn binaryFast(self: *Tensor, other: *const Tensor, comptime op: enum { add, sub, mul, div }) !void {
-        if (!self.shape.equals(&other.shape)) return Error.ShapeMismatch;
+        if (!mem.eql(usize, self.shape.dims, other.shape.dims)) return Error.ShapeMismatch;
         try self.ensureWritable();
         const total = self.shape.totalSize();
         const self_contiguous = self.shape.isContiguous();
@@ -1974,7 +1939,8 @@ pub const Tensor = struct {
             new_strides_stack[axis] = self.shape.strides[axis];
             offset += start * self.shape.strides[axis];
         }
-        var result = try Tensor.init(self.allocator, new_dims_stack[0..starts.len]);
+        const allocator = if (self.huge_allocator_owner) |owner| owner.parent else self.allocator;
+        var result = try Tensor.init(allocator, new_dims_stack[0..starts.len]);
         errdefer result.deinit();
         var src_shape = try Shape.initWithStrides(self.allocator, new_dims_stack[0..starts.len], new_strides_stack[0..starts.len]);
         defer src_shape.deinit(self.allocator);
@@ -2441,7 +2407,11 @@ pub const Tensor = struct {
         const ndim: u64 = @intCast(self.shape.dims.len);
         try writer.writeInt(u64, ndim, .little);
         for (self.shape.dims) |d| try writer.writeInt(u64, @intCast(d), .little);
-        for (self.data) |v| try writer.writeInt(u32, @bitCast(v), .little);
+        var iterator = TensorIterator.init(&self.shape);
+        for (0..self.shape.totalSize()) |_| {
+            try writer.writeInt(u32, @bitCast(self.data[iterator.offset]), .little);
+            _ = iterator.advance();
+        }
     }
 
     pub fn load(allocator: Allocator, reader: anytype) !Tensor {
@@ -2452,7 +2422,7 @@ pub const Tensor = struct {
         while (i < ndim) : (i += 1) {
             const d = try reader.readInt(u64, .little);
             if (d == 0) return Error.InvalidShape;
-            dims[i] = @intCast(d);
+            dims[i] = std.math.cast(usize, d) orelse return Error.Overflow;
         }
         var t = try Tensor.init(allocator, dims[0..ndim]);
         errdefer t.deinit();
@@ -3538,11 +3508,7 @@ pub fn globalDiffuseRowUnchecked(row: []f32, layout: types.RSFDiffusionLayout) v
             }
         }
     }
-    // Q_r := 2·v·vᵀ − I_r with v = (1/√r)·1_r. For r = 1 that is the 1×1
-    // identity, so there is NO negation step: Θ = Q_1 ⊗ H = H. (An earlier
-    // revision negated the row when r = 1, i.e. Θ = −H, which disagreed with
-    // `globalDiffuseRowF64` by a global sign even though both are
-    // involutions.)
+
     if (layout.radix == 1) return;
     const m = layout.block;
     const r = layout.radix;
@@ -3571,7 +3537,7 @@ pub fn globalDiffuseRowUnchecked(row: []f32, layout: types.RSFDiffusionLayout) v
 
 pub fn mixRadixBlocksInPlace(data: []f32, layout: types.RSFDiffusionLayout) Error!void {
     if (!diffusionLayoutIsApplicable(data.len, layout)) return Error.InvalidDiffusionLayout;
-    // Q_1 is the 1×1 identity, so the radix mix is a no-op for r = 1.
+
     if (layout.radix == 1) return;
     var tile: [diffusion_tile]f32 = undefined;
     var offset: usize = 0;
@@ -3598,14 +3564,6 @@ pub fn walshHadamardInPlace(data: []f32) Error!void {
     try hadamardBlockInPlace(data);
 }
 
-/// Reusable f64 scratch for the accuracy-contracted diffusion path.
-///
-/// The butterfly accumulates `stages` rounding errors per element, and in f32
-/// that grows past the 1e-7 involution bound of gate 12 (measured 8.9e-7 at
-/// `row_len = 98304`). The accumulated intermediates are therefore kept in f64
-/// and rounded to f32 exactly once. The buffers are thread-local and grown on
-/// demand, so a steady-state traversal performs no allocation at all; they are
-/// a process-lifetime cache and are intentionally never released.
 fn diffusionScratchF64(row_len: usize, block: usize) Error!struct { work: []f64, scratch: []f64 } {
     if (diffusion_work.len < row_len) {
         if (diffusion_work.len > 0) std.heap.page_allocator.free(diffusion_work);
@@ -3621,21 +3579,12 @@ fn diffusionScratchF64(row_len: usize, block: usize) Error!struct { work: []f64,
 threadlocal var diffusion_work: []f64 = &.{};
 threadlocal var diffusion_scratch: []f64 = &.{};
 
-/// `Θ = Q_r ⊗ H_{2^k}` with f64 accumulation. This is the
-/// exactness-contracted diffusion: it is what the model's layer map uses, and
-/// it is the path the involution and energy-preservation gates are measured on.
 pub fn diffuseRowAccurateInPlace(row: []f32, layout: types.RSFDiffusionLayout) Error!void {
     if (!diffusionLayoutIsApplicable(row.len, layout)) return Error.InvalidDiffusionLayout;
     const buffers = try diffusionScratchF64(layout.row_len, layout.block);
     try globalDiffuseRowF64(row, layout, buffers.work, buffers.scratch);
 }
 
-/// `Θ` on one latent row, in place, allocating nothing per stage.
-///
-/// Operates strictly on the caller's buffer and touches the row at most twice
-/// per call. The accumulation is f64 (`diffuseRowAccurateInPlace`) because the
-/// f32 butterfly drifts past the 1e-7 involution bound on long rows; the
-/// throughput-oriented f32 stack kernel is `globalDiffuseRowsStack`.
 pub fn diffuseRowInPlace(row: []f32, layout: types.RSFDiffusionLayout) Error!void {
     return diffuseRowAccurateInPlace(row, layout);
 }
@@ -3758,7 +3707,6 @@ pub fn causalCouplingForward(
             trans[d] = shift;
             y2[base + d] = x2[base + d] + shift;
         }
-
     }
     return logdet;
 }
@@ -3804,7 +3752,6 @@ pub fn causalCouplingInverse(
             scale[d] = factor;
             x1[base + d] = y1[base + d] / factor;
         }
-
     }
     return logdet;
 }
@@ -3922,7 +3869,6 @@ pub fn causalPrefixSum(mask: *const types.RSFSequenceMask, x2: []const f32, dim:
         mask.rowSetBits(t, &ctx, Acc.visit);
     }
 }
-
 
 fn validateLatentBatchBinding(state: *const Tensor, dim: usize, required_space: types.RSFSpace) !void {
     if (state.shape.dims.len != 3 or state.shape.dims[1] != dim or state.shape.dims[2] != 2) return Error.ShapeMismatch;
