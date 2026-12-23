@@ -5,6 +5,46 @@ pub const VERSION: u32 = 7;
 pub const ENDIAN_MARKER: u32 = 0x01020304;
 pub const TRAILER: u32 = 0xDEADBEEF;
 
+pub const RSF_FISHER_WIDTH: usize = 3;
+
+pub fn validRsFFisherComponent(index: usize, value: f32) bool {
+    return std.math.isFinite(value) and (index == 1 or value >= 0.0);
+}
+
+pub fn writeF32Array(writer: anytype, values: []const f32, require_nonnegative: bool) !void {
+    for (values) |value| {
+        if (!std.math.isFinite(value) or (require_nonnegative and value < 0.0)) return error.InvalidWeightValue;
+    }
+
+    try writer.writeInt(u64, values.len, .little);
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        try writer.writeAll(std.mem.sliceAsBytes(values));
+    } else {
+        for (values) |value| try writer.writeInt(u32, @bitCast(value), .little);
+    }
+}
+
+pub fn readRsFFisher(reader: anytype, rows: usize, destination: ?[]f32) !void {
+    const block_count = try std.math.mul(usize, rows, RSF_FISHER_WIDTH);
+    const diagonal_count = try std.math.mul(usize, rows, 2);
+    const length = try reader.readInt(u64, .little);
+    if (length != block_count and length != diagonal_count) return error.InvalidFisherShape;
+    if (destination) |values| {
+        if (values.len != block_count) return error.InvalidFisherShape;
+    }
+
+    for (0..rows) |row| {
+        const first: f32 = @bitCast(try reader.readInt(u32, .little));
+        const covariance: f32 = if (length == block_count) @bitCast(try reader.readInt(u32, .little)) else 0.0;
+        const second: f32 = @bitCast(try reader.readInt(u32, .little));
+        const block = [_]f32{ first, covariance, second };
+        for (block, 0..) |value, index| {
+            if (!validRsFFisherComponent(index, value)) return error.InvalidFisherValue;
+        }
+        if (destination) |values| @memcpy(values[row * RSF_FISHER_WIDTH ..][0..RSF_FISHER_WIDTH], &block);
+    }
+}
+
 pub const Error = error{
     Truncated,
     ChecksumMismatch,
@@ -157,4 +197,40 @@ pub fn readMetadata(reader: anytype) !Metadata {
         .clip_max = try readF32(reader),
         .rsf_optimizer_step = try reader.readInt(u64, .little),
     };
+}
+
+test "distributed checkpoint reads Fisher blocks and legacy diagonals" {
+    for ([_]bool{ false, true }) |legacy| {
+        var bytes: [64]u8 = undefined;
+        var stream = std.io.fixedBufferStream(&bytes);
+        const writer = stream.writer();
+        const values: []const f32 = if (legacy) &.{ 0.5, 0.25, 1.0, 0.75 } else &.{ 0.5, -0.125, 0.25, 1.0, 0.5, 0.75 };
+        try writer.writeInt(u64, values.len, .little);
+        for (values) |value| try writer.writeInt(u32, @bitCast(value), .little);
+        try stream.seekTo(0);
+
+        var restored: [6]f32 = undefined;
+        try readRsFFisher(stream.reader(), 2, &restored);
+        const expected: []const f32 = if (legacy) &.{ 0.5, 0.0, 0.25, 1.0, 0.0, 0.75 } else values;
+        try std.testing.expectEqualSlices(f32, expected, &restored);
+    }
+}
+
+test "distributed checkpoint writes contiguous little-endian arrays" {
+    const allocator = std.testing.allocator;
+    const values = try allocator.alloc(f32, 16_387);
+    defer allocator.free(values);
+    for (values, 0..) |*value, index| value.* = @floatFromInt(index);
+
+    var bytes = std.ArrayList(u8).init(allocator);
+    defer bytes.deinit();
+    try writeF32Array(bytes.writer(), values, true);
+
+    var stream = std.io.fixedBufferStream(bytes.items);
+    const reader = stream.reader();
+    try std.testing.expectEqual(@as(u64, values.len), try reader.readInt(u64, .little));
+    for (values) |value| {
+        try std.testing.expectEqual(@as(u32, @bitCast(value)), try reader.readInt(u32, .little));
+    }
+    try std.testing.expectEqual(bytes.items.len, stream.pos);
 }

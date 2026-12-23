@@ -9,8 +9,6 @@ const compact_batch = @import("../hw/accel/compact_batch.zig");
 const RSFAccelerator = accel.RSFAccelerator;
 const FutharkArray3DF16 = accel.FutharkArray3DF16;
 const core_relational = @import("../core_relational/mod.zig");
-const CREVPipeline = core_relational.CREVPipeline;
-const ChaosCoreKernel = core_relational.ChaosCoreKernel;
 const nsir = core_relational.nsir_core;
 const SelfSimilarRelationalGraph = core_relational.SelfSimilarRelationalGraph;
 const RelationalGraphProcessingUnit = core_relational.RelationalGraphProcessingUnit;
@@ -612,8 +610,6 @@ pub const DistributedTrainerFuthark = struct {
     runtime_tokenizer_max_input_bytes: usize,
     batch_buffers: BatchBufferPool,
     gpu_embedding: ?accel.EmbeddingAccelerator,
-    crev_pipeline: CREVPipeline,
-    crev_kernel: *ChaosCoreKernel,
     nsir_graph: *SelfSimilarRelationalGraph,
     knowledge_nsir_graph: *SelfSimilarRelationalGraph,
     r_gpu: RelationalGraphProcessingUnit,
@@ -828,15 +824,6 @@ pub const DistributedTrainerFuthark = struct {
             target_source = try accel.FrozenEmbedding.initFromTrainableMaster(&gpu_embedding);
         }
         std.debug.print("[Trainer] model buffers ready\n", .{});
-        const crev_kernel_ptr = try allocator.create(ChaosCoreKernel);
-        var crev_kernel_ptr_committed = false;
-        errdefer if (!crev_kernel_ptr_committed) allocator.destroy(crev_kernel_ptr);
-        crev_kernel_ptr.* = ChaosCoreKernel.init(allocator);
-        var crev_kernel_committed = false;
-        errdefer if (!crev_kernel_committed) crev_kernel_ptr.deinit();
-        var crev_pipeline = try CREVPipeline.init(allocator, crev_kernel_ptr);
-        var crev_pipeline_committed = false;
-        errdefer if (!crev_pipeline_committed) crev_pipeline.deinit();
         const nsir_graph_ptr = try allocator.create(SelfSimilarRelationalGraph);
         var nsir_graph_ptr_committed = false;
         errdefer if (!nsir_graph_ptr_committed) allocator.destroy(nsir_graph_ptr);
@@ -869,9 +856,6 @@ pub const DistributedTrainerFuthark = struct {
         accelerator_ptr_committed = true;
         accelerator_committed = true;
         gpu_embedding_committed = true;
-        crev_kernel_ptr_committed = true;
-        crev_kernel_committed = true;
-        crev_pipeline_committed = true;
         nsir_graph_ptr_committed = true;
         nsir_graph_committed = true;
         knowledge_nsir_graph_ptr_committed = true;
@@ -897,8 +881,6 @@ pub const DistributedTrainerFuthark = struct {
             .runtime_tokenizer_max_input_bytes = runtime_tokenizer_max_input_bytes,
             .batch_buffers = batch_buffers,
             .gpu_embedding = gpu_embedding,
-            .crev_pipeline = crev_pipeline,
-            .crev_kernel = crev_kernel_ptr,
             .nsir_graph = nsir_graph_ptr,
             .knowledge_nsir_graph = knowledge_nsir_graph_ptr,
             .r_gpu = r_gpu_inst,
@@ -1039,9 +1021,6 @@ pub const DistributedTrainerFuthark = struct {
         self.allocator.destroy(self.knowledge_nsir_graph);
         self.nsir_graph.deinit();
         self.allocator.destroy(self.nsir_graph);
-        self.crev_pipeline.deinit();
-        self.crev_kernel.deinit();
-        self.allocator.destroy(self.crev_kernel);
         if (self.target_source) |*source| source.deinit();
         if (self.gpu_embedding) |*emb| emb.deinit();
         self.accelerator.deinit();
@@ -1060,22 +1039,6 @@ pub const DistributedTrainerFuthark = struct {
     fn openReadFile(path: []const u8) !std.fs.File {
         if (std.fs.path.isAbsolute(path)) return std.fs.openFileAbsolute(path, .{ .mode = .read_only });
         return std.fs.cwd().openFile(path, .{ .mode = .read_only });
-    }
-    fn writeF32Array(writer: anytype, values: []const f32, require_nonnegative: bool) !void {
-        try writer.writeInt(u64, @intCast(values.len), .little);
-        var bytes: [16 * 1024]u8 = undefined;
-        var offset: usize = 0;
-        while (offset < values.len) {
-            const count = @min(bytes.len / @sizeOf(f32), values.len - offset);
-            var index: usize = 0;
-            while (index < count) : (index += 1) {
-                const value = values[offset + index];
-                if (!std.math.isFinite(value) or (require_nonnegative and value < 0.0)) return TrainerError.InvalidWeightValue;
-                std.mem.writeInt(u32, bytes[index * 4 ..][0..4], @bitCast(value), .little);
-            }
-            try writer.writeAll(bytes[0 .. count * 4]);
-            offset += count;
-        }
     }
     fn writeF64(writer: anytype, value: f64) !void {
         try writer.writeInt(u64, @as(u64, @bitCast(value)), .little);
@@ -2281,11 +2244,19 @@ pub const DistributedTrainerFuthark = struct {
         if (snapshot.checkpoint_version != CHECKPOINT_VERSION or snapshot.model_dim == 0 or snapshot.model_dim % 2 != 0 or
             snapshot.num_layers == 0 or snapshot.vocab_size == 0 or snapshot.local_batch_size == 0 or snapshot.tokenizer_data.len == 0)
             return TrainerError.CheckpointCorrupted;
-        const rsf_width = try std.math.mul(usize, snapshot.model_dim / 2, accel.rsf_coupling_width);
-        const rsf_count = try std.math.mul(usize, rsf_width, snapshot.num_layers);
+        const rsf_rows = try std.math.mul(usize, snapshot.model_dim / 2, snapshot.num_layers);
+        const rsf_count = try std.math.mul(usize, rsf_rows, accel.rsf_coupling_width);
+        const fisher_count = try std.math.mul(usize, rsf_rows, checkpoint_envelope.RSF_FISHER_WIDTH);
         const state = snapshot.rsf_optimizer_state;
-        for ([_][]const f32{ state.master_weights_s, state.master_weights_t, state.momentum_s, state.momentum_t, state.fisher_s, state.fisher_t }) |buffer| {
+        for ([_][]const f32{ state.master_weights_s, state.master_weights_t, state.momentum_s, state.momentum_t }) |buffer| {
             if (buffer.len != rsf_count) return TrainerError.InvalidWeightsShape;
+        }
+        for ([_][]const f32{ state.fisher_s, state.fisher_t }) |buffer| {
+            if (buffer.len != fisher_count) return TrainerError.InvalidWeightsShape;
+            for (buffer, 0..) |value, index| {
+                if (!checkpoint_envelope.validRsFFisherComponent(index % checkpoint_envelope.RSF_FISHER_WIDTH, value))
+                    return TrainerError.InvalidWeightValue;
+            }
         }
         const embedding = snapshot.embedding_optimizer_state orelse return TrainerError.InvalidCheckpointEmbeddingFlag;
         const embedding_count = try std.math.mul(usize, snapshot.vocab_size, snapshot.model_dim);
@@ -2350,20 +2321,20 @@ pub const DistributedTrainerFuthark = struct {
             .rsf_optimizer_step = snapshot.rsf_optimizer_state.step,
         };
         try checkpoint_envelope.writeMetadata(writer, metadata);
-        try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_s, false);
-        try writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_t, false);
-        try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_s, false);
-        try writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_t, false);
-        try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_s, true);
-        try writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_t, true);
+        try checkpoint_envelope.writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_s, false);
+        try checkpoint_envelope.writeF32Array(writer, snapshot.rsf_optimizer_state.master_weights_t, false);
+        try checkpoint_envelope.writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_s, false);
+        try checkpoint_envelope.writeF32Array(writer, snapshot.rsf_optimizer_state.momentum_t, false);
+        try checkpoint_envelope.writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_s, false);
+        try checkpoint_envelope.writeF32Array(writer, snapshot.rsf_optimizer_state.fisher_t, false);
         if (snapshot.embedding_optimizer_state) |embedding_state| {
             try writer.writeByte(1);
             try writer.writeInt(u64, @intCast(snapshot.embedding_vocab), .little);
             try writer.writeInt(u64, @intCast(snapshot.embedding_dim), .little);
             try writer.writeInt(u64, embedding_state.step, .little);
-            try writeF32Array(writer, embedding_state.master_weights, false);
-            try writeF32Array(writer, embedding_state.momentum, false);
-            try writeF32Array(writer, embedding_state.fisher, true);
+            try checkpoint_envelope.writeF32Array(writer, embedding_state.master_weights, false);
+            try checkpoint_envelope.writeF32Array(writer, embedding_state.momentum, false);
+            try checkpoint_envelope.writeF32Array(writer, embedding_state.fisher, true);
         } else {
             try writer.writeByte(0);
         }
@@ -2371,7 +2342,7 @@ pub const DistributedTrainerFuthark = struct {
             try writer.writeByte(1);
             try writer.writeInt(u64, @intCast(snapshot.target_vocab), .little);
             try writer.writeInt(u64, @intCast(snapshot.target_dim), .little);
-            try writeF32Array(writer, snapshot.target_master_weights, false);
+            try checkpoint_envelope.writeF32Array(writer, snapshot.target_master_weights, false);
         } else {
             try writer.writeByte(0);
         }
@@ -2515,10 +2486,14 @@ pub const DistributedTrainerFuthark = struct {
         defer self.allocator.free(saved_momentum_s);
         const saved_momentum_t = try self.readCheckpointF32Array(&fbs, total_rsf_state, false);
         defer self.allocator.free(saved_momentum_t);
-        const saved_fisher_s = try self.readCheckpointF32Array(&fbs, total_rsf_state, true);
+        const fisher_rows = try std.math.mul(usize, half, self.num_layers);
+        const fisher_count = try std.math.mul(usize, fisher_rows, checkpoint_envelope.RSF_FISHER_WIDTH);
+        const saved_fisher_s = try self.allocator.alloc(f32, fisher_count);
         defer self.allocator.free(saved_fisher_s);
-        const saved_fisher_t = try self.readCheckpointF32Array(&fbs, total_rsf_state, true);
+        try checkpoint_envelope.readRsFFisher(&reader, fisher_rows, saved_fisher_s);
+        const saved_fisher_t = try self.allocator.alloc(f32, fisher_count);
         defer self.allocator.free(saved_fisher_t);
+        try checkpoint_envelope.readRsFFisher(&reader, fisher_rows, saved_fisher_t);
         const has_embedding = try reader.readByte();
         if (has_embedding != 1) return TrainerError.InvalidCheckpointEmbeddingFlag;
         var pending_emb_master: ?[]f32 = null;

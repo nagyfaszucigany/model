@@ -852,6 +852,30 @@ pub const SelfSimilarRelationalGraph = struct {
         self.markTopologyDirty();
     }
 
+    pub fn removeFirstEdgeWithMetadata(
+        self: *SelfSimilarRelationalGraph,
+        source: []const u8,
+        target: []const u8,
+        metadata_key: []const u8,
+        metadata_value: []const u8,
+    ) void {
+        const key = self.getCanonicalEdgeKey(source, target) orelse return;
+        const edges = self.edges.getPtr(key) orelse return;
+        for (edges.items, 0..) |*edge, index| {
+            const value = edge.metadata.get(metadata_key) orelse continue;
+            if (!std.mem.eql(u8, value, metadata_value)) continue;
+
+            var removed = edges.orderedRemove(index);
+            removed.deinit();
+            if (edges.items.len == 0) {
+                edges.deinit();
+                _ = self.edges.remove(key);
+            }
+            self.markTopologyDirty();
+            return;
+        }
+    }
+
     pub fn removeEdge(self: *SelfSimilarRelationalGraph, source: []const u8, target: []const u8) !void {
         const key = self.getCanonicalEdgeKey(source, target) orelse return error.NodeNotFound;
         if (self.edges.fetchRemove(key)) |removed| {
@@ -879,6 +903,21 @@ pub const SelfSimilarRelationalGraph = struct {
             }
         }
         if (changed) self.markTopologyDirty();
+    }
+
+    pub fn removeIsolatedTypedNode(self: *SelfSimilarRelationalGraph, node_id: []const u8, metadata_key: []const u8) void {
+        const node = self.nodes.getPtr(node_id) orelse return;
+        if (!node.metadata.contains(metadata_key)) return;
+
+        var edges = self.edges.keyIterator();
+        while (edges.next()) |edge| {
+            if (std.mem.eql(u8, edge.source, node_id) or std.mem.eql(u8, edge.target, node_id)) return;
+        }
+        var entanglements = self.entanglements.keyIterator();
+        while (entanglements.next()) |pair| {
+            if (std.mem.eql(u8, pair.a, node_id) or std.mem.eql(u8, pair.b, node_id)) return;
+        }
+        self.removeNode(node_id) catch unreachable;
     }
 
     pub fn removeNode(self: *SelfSimilarRelationalGraph, node_id: []const u8) !void {

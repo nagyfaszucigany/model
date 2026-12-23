@@ -15,6 +15,9 @@ const LearnedEmbedding = @import("../core/learned_embedding.zig").LearnedEmbeddi
 const core_relational = @import("../core_relational/mod.zig");
 const ChaosCoreKernel = core_relational.ChaosCoreKernel;
 const CREVPipeline = core_relational.CREVPipeline;
+const crev = core_relational.crev_pipeline;
+const crev_log = std.log.scoped(.crev);
+const MAX_KNOWLEDGE_CUES = 8;
 const EntangledStochasticSymmetryOptimizer = core_relational.EntangledStochasticSymmetryOptimizer;
 const ReasoningOrchestrator = core_relational.ReasoningOrchestrator;
 const SurpriseMemoryManager = core_relational.SurpriseMemoryManager;
@@ -115,18 +118,13 @@ fn checkpointReadF64(reader: anytype) !f64 {
 fn checkpointReadExpectedF32Array(reader: anytype, destination: []f32, nonnegative: bool) !void {
     const length = try reader.readInt(u64, .little);
     if (length != destination.len) return error.InvalidCheckpointWeights;
-    var bytes: [16 * 1024]u8 = undefined;
-    var offset: usize = 0;
-    while (offset < destination.len) {
-        const count = @min(bytes.len / @sizeOf(f32), destination.len - offset);
-        try reader.readNoEof(bytes[0 .. count * @sizeOf(f32)]);
-        var index: usize = 0;
-        while (index < count) : (index += 1) {
-            const value: f32 = @bitCast(mem.readInt(u32, bytes[index * 4 ..][0..4], .little));
-            if (!std.math.isFinite(value) or (nonnegative and value < 0.0)) return error.InvalidCheckpointValue;
-            destination[offset + index] = value;
-        }
-        offset += count;
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        try reader.readNoEof(mem.sliceAsBytes(destination));
+    } else {
+        for (destination) |*value| value.* = @bitCast(try reader.readInt(u32, .little));
+    }
+    for (destination) |value| {
+        if (!std.math.isFinite(value) or (nonnegative and value < 0.0)) return error.InvalidCheckpointValue;
     }
 }
 
@@ -136,7 +134,7 @@ fn checkpointValidateExpectedF32Array(reader: anytype, expected_length: usize, n
     var bytes: [16 * 1024]u8 = undefined;
     var offset: usize = 0;
     while (offset < expected_length) {
-        const count = @min(bytes.len / @sizeOf(f32), expected_length - offset);
+        const count: usize = @min(bytes.len / @sizeOf(f32), expected_length - offset);
         try reader.readNoEof(bytes[0 .. count * @sizeOf(f32)]);
         var index: usize = 0;
         while (index < count) : (index += 1) {
@@ -247,8 +245,9 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_targ
     try checkpointReadExpectedF32Array(&reader, master_t, false);
     try checkpointValidateExpectedF32Array(&reader, stack_length, false);
     try checkpointValidateExpectedF32Array(&reader, stack_length, false);
-    try checkpointValidateExpectedF32Array(&reader, stack_length, true);
-    try checkpointValidateExpectedF32Array(&reader, stack_length, true);
+    const fisher_rows = std.math.mul(usize, rsf_dim, layer_count) catch return error.InvalidCheckpointModel;
+    try checkpoint_schema.readRsFFisher(&reader, fisher_rows, null);
+    try checkpoint_schema.readRsFFisher(&reader, fisher_rows, null);
 
     var model = try ModelFormat.init(allocator, "JAIDE Distributed Checkpoint", "Distributed trainer checkpoint");
     errdefer model.deinit();
@@ -518,6 +517,46 @@ const ConnectionContext = struct {
     client_addr: net.Address,
 };
 
+const TokenSupport = struct {
+    entries: [MAX_KNOWLEDGE_CUES]struct { token: u32, bonus: f64 } = undefined,
+    count: usize = 0,
+
+    fn get(self: *const TokenSupport, token: u32) f64 {
+        var bonus: f64 = 0;
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.token == token) bonus = @max(bonus, entry.bonus);
+        }
+        return bonus;
+    }
+};
+
+const KnowledgeGuidance = struct {
+    entries: [MAX_KNOWLEDGE_CUES]struct { tokens: []u32, confidence: f64 } = undefined,
+    count: usize = 0,
+
+    fn deinit(self: *KnowledgeGuidance, allocator: Allocator) void {
+        for (self.entries[0..self.count]) |entry| allocator.free(entry.tokens);
+    }
+
+    fn nextTokenSupport(self: *const KnowledgeGuidance, generated: []const u32) TokenSupport {
+        var support = TokenSupport{};
+        for (self.entries[0..self.count]) |entry| {
+            if (std.mem.indexOf(u32, generated, entry.tokens) != null) continue;
+            var matched = @min(generated.len, entry.tokens.len - 1);
+            while (matched > 0) : (matched -= 1) {
+                if (std.mem.eql(u32, generated[generated.len - matched ..], entry.tokens[0..matched])) break;
+            }
+            const strength: f64 = if (matched == 0) 0.18 else 0.30;
+            support.entries[support.count] = .{
+                .token = entry.tokens[matched],
+                .bonus = strength * entry.confidence,
+            };
+            support.count += 1;
+        }
+        return support;
+    }
+};
+
 const LoadedInferenceState = struct {
     allocator: Allocator,
     model: ?ModelFormat = null,
@@ -688,6 +727,7 @@ pub const InferenceServer = struct {
         if (source_vocab_size <= RESERVED_TOKEN_COUNT) return error.InvalidModelVocabulary;
 
         if (staged.embedding.?.vocab_size != source_vocab_size or staged.embedding.?.dim != dim * 2) return error.ModelEmbeddingShapeMismatch;
+        tokenizer.allow_dynamic_tokens = false;
 
         staged.nsir_graph = try SelfSimilarRelationalGraph.init(self.allocator);
         staged.chaos_kernel = ChaosCoreKernel.init(self.allocator);
@@ -708,12 +748,27 @@ pub const InferenceServer = struct {
 
         staged.vpu = VPU.init(self.allocator) catch null;
         staged.fnds_manager = FNDSManager.init(self.allocator) catch null;
-        if (staged.chaos_kernel) |*chaos_kernel| {
-            staged.crev_pipeline = CREVPipeline.init(self.allocator, chaos_kernel) catch null;
-        }
+        staged.crev_pipeline = try CREVPipeline.init(self.allocator, &staged.chaos_kernel.?);
+        try staged.crev_pipeline.?.attachGraph(&staged.nsir_graph.?);
+
+        const model_path = try fs.cwd().realpathAlloc(self.allocator, path);
+        defer self.allocator.free(model_path);
+        const default_store_path = try std.fmt.allocPrint(self.allocator, "{s}.crev.json", .{model_path});
+        defer self.allocator.free(default_store_path);
+        const store_path = std.posix.getenv("JAIDE_CREV_STORE") orelse default_store_path;
 
         self.inference_mutex.lock();
         defer self.inference_mutex.unlock();
+
+        const previous_pipeline = if (self.state) |state|
+            if (state.crev_pipeline) |*pipeline| pipeline else null
+        else
+            null;
+        if (previous_pipeline) |pipeline| {
+            try pipeline.syncKnowledgeStore();
+            try staged.crev_pipeline.?.inference_hooks.appendSlice(pipeline.inference_hooks.items);
+        }
+        try staged.crev_pipeline.?.openKnowledgeStore(store_path, previous_pipeline);
 
         if (self.state) |previous| {
             previous.deinit();
@@ -989,8 +1044,14 @@ pub const InferenceServer = struct {
             return;
         }
 
+        self.processCrev(request.text) catch |err| {
+            crev_log.warn("Inference knowledge ingestion failed: {s}", .{@errorName(err)});
+            try sendError(http, allocator, "Knowledge ingestion failed", .internal_server_error);
+            return;
+        };
+
         var embeddings: ?[]f32 = null;
-        errdefer if (embeddings) |emb| allocator.free(emb);
+        defer if (embeddings) |emb| allocator.free(emb);
 
         if (self.state.?.model.?.rsf != null) {
             const dim = (self.state.?.model.?.rsf.?.ctrl orelse {
@@ -1154,24 +1215,24 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (self.state.?.crev_pipeline) |*cp| {
-                _ = cp.processTextStream(request.text) catch {};
-            }
-
             if (request.return_embeddings) embeddings = try allocator.dupe(f32, input_tensor.data[0..@min(dim, 128)]);
         }
 
-        const generated_tokens = self.generateTokens(allocator, final_tokens[final_tokens.len - 1], max_new_tokens) catch {
-            if (embeddings) |values| allocator.free(values);
-            embeddings = null;
+        var guidance = self.collectCrevGuidance(request.text, allocator) catch |err| {
+            crev_log.warn("Inference knowledge lookup failed: {s}", .{@errorName(err)});
+            try sendError(http, allocator, "Knowledge lookup failed", .internal_server_error);
+            return;
+        };
+        defer guidance.deinit(allocator);
+        const generated_tokens = self.generateTokens(allocator, final_tokens[final_tokens.len - 1], max_new_tokens, &guidance) catch {
             try sendError(http, allocator, "Generation failed", .internal_server_error);
             return;
         };
-        errdefer allocator.free(generated_tokens);
+        defer allocator.free(generated_tokens);
         const generated_text = try self.decodeGeneratedText(allocator, generated_tokens);
-        errdefer if (generated_text) |value| allocator.free(value);
+        defer if (generated_text) |value| allocator.free(value);
         const input_tokens_copy = try allocator.dupe(u32, final_tokens);
-        errdefer allocator.free(input_tokens_copy);
+        defer allocator.free(input_tokens_copy);
         _ = self.request_count.fetchAdd(1, .monotonic);
 
         const end_time = std.time.milliTimestamp();
@@ -1236,6 +1297,12 @@ pub const InferenceServer = struct {
                 try writer.writeAll("{\"error\":\"Input must contain at least one token\"}");
                 continue;
             }
+
+            self.processCrev(batch_req.texts[ti]) catch |err| {
+                crev_log.warn("Batch knowledge ingestion failed: {s}", .{@errorName(err)});
+                try writer.writeAll("{\"error\":\"Knowledge ingestion failed\"}");
+                continue;
+            };
 
             var embeddings: ?[]f32 = null;
             defer if (embeddings) |values| allocator.free(values);
@@ -1326,13 +1393,15 @@ pub const InferenceServer = struct {
                         }
                     }
                 }
-
-                if (self.state.?.crev_pipeline) |*cp| {
-                    _ = cp.processTextStream(batch_req.texts[ti]) catch {};
-                }
             }
 
-            const generated_tokens = self.generateTokens(allocator, tokens.items[tokens.items.len - 1], max_gen_tokens) catch {
+            var guidance = self.collectCrevGuidance(batch_req.texts[ti], allocator) catch |err| {
+                crev_log.warn("Batch knowledge lookup failed: {s}", .{@errorName(err)});
+                try writer.writeAll("{\"error\":\"Knowledge lookup failed\"}");
+                continue;
+            };
+            defer guidance.deinit(allocator);
+            const generated_tokens = self.generateTokens(allocator, tokens.items[tokens.items.len - 1], max_gen_tokens, &guidance) catch {
                 try writer.writeAll("{\"error\":\"Generation failed\"}");
                 continue;
             };
@@ -1359,7 +1428,56 @@ pub const InferenceServer = struct {
         try sendJson(http, json, .ok, true);
     }
 
-    fn generateTokens(self: *InferenceServer, allocator: Allocator, prompt_token: u32, max_count: usize) ![]u32 {
+    pub fn registerInferenceHook(self: *InferenceServer, hook: crev.InferenceHook) !void {
+        self.inference_mutex.lock();
+        defer self.inference_mutex.unlock();
+        const state = self.state orelse return error.ModelNotLoaded;
+        const pipeline = if (state.crev_pipeline) |*value| value else return error.KnowledgePipelineUnavailable;
+        try pipeline.registerInferenceHook(hook);
+    }
+
+    fn processCrev(self: *InferenceServer, text: []const u8) !void {
+        const state = self.state orelse return error.ModelNotLoaded;
+        const pipeline = if (state.crev_pipeline) |*value| value else return error.KnowledgePipelineUnavailable;
+        const result = try pipeline.processInferenceText(text);
+        crev_log.debug("Integrated {d} of {d} extracted relations; resolved {d} conflicts", .{
+            result.triplets_integrated, result.triplets_extracted, result.conflicts_resolved,
+        });
+    }
+
+    fn collectCrevGuidance(self: *InferenceServer, text: []const u8, allocator: Allocator) !KnowledgeGuidance {
+        const state = self.state orelse return error.ModelNotLoaded;
+        const pipeline = if (state.crev_pipeline) |*value| value else return error.KnowledgePipelineUnavailable;
+        var cue_buffer: [MAX_KNOWLEDGE_CUES]crev.InferenceCue = undefined;
+        const cues = try pipeline.findInferenceCues(text, &cue_buffer);
+
+        var guidance = KnowledgeGuidance{};
+        errdefer guidance.deinit(allocator);
+        for (cues) |cue| {
+            var tokens = std.ArrayList(u32).init(allocator);
+            defer tokens.deinit();
+            try state.model.?.mgt.?.encode(cue.text, &tokens);
+            if (tokens.items.len == 0) continue;
+            for (tokens.items) |token| {
+                if (token < RESERVED_TOKEN_COUNT or token >= state.embedding.?.vocab_size) break;
+            } else {
+                guidance.entries[guidance.count] = .{
+                    .tokens = try tokens.toOwnedSlice(),
+                    .confidence = cue.confidence,
+                };
+                guidance.count += 1;
+            }
+        }
+        return guidance;
+    }
+
+    fn generateTokens(
+        self: *InferenceServer,
+        allocator: Allocator,
+        prompt_token: u32,
+        max_count: usize,
+        guidance: *const KnowledgeGuidance,
+    ) ![]u32 {
         const state = self.state.?;
         const embedding = &state.embedding.?;
         var tensor = try Tensor.init(allocator, &.{ 1, embedding.dim });
@@ -1377,7 +1495,8 @@ pub const InferenceServer = struct {
                 return error.InferenceInversionDrift;
             }
 
-            last_token = try self.selectTokenFromFlowState(tensor.data);
+            const support = guidance.nextTokenSupport(generated.items);
+            last_token = try self.selectTokenFromFlowState(tensor.data, &support);
             if (last_token == 0) return error.NoValidTokenCandidate;
             try generated.append(last_token);
         }
@@ -1441,7 +1560,7 @@ pub const InferenceServer = struct {
         return max_drift <= tolerance;
     }
 
-    fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32) !u32 {
+    fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32, support: *const TokenSupport) !u32 {
         if (self.state.?.embedding == null) return 0;
         const source = &self.state.?.embedding.?;
         const width = source.dim;
@@ -1458,7 +1577,7 @@ pub const InferenceServer = struct {
         const state_norm = @sqrt(state_norm_sq);
 
         var best_token: u32 = 0;
-        var best_similarity: f64 = -std.math.inf(f64);
+        var best_score: f64 = -std.math.inf(f64);
         var found_candidate = false;
 
         var token_index: usize = RESERVED_TOKEN_COUNT;
@@ -1502,9 +1621,11 @@ pub const InferenceServer = struct {
 
             const similarity = dot / (state_norm * @sqrt(candidate_norm_sq));
             if (!std.math.isFinite(similarity)) continue;
-            if (similarity > best_similarity) {
-                best_similarity = similarity;
-                best_token = @intCast(token_index);
+            const token: u32 = @intCast(token_index);
+            const score = similarity + support.get(token);
+            if (score > best_score) {
+                best_score = score;
+                best_token = token;
                 found_candidate = true;
             }
         }

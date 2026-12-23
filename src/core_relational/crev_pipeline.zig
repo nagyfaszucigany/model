@@ -15,7 +15,7 @@ pub const EdgeQuality = nsir_core.EdgeQuality;
 pub const ChaosCoreKernel = chaos_core.ChaosCoreKernel;
 
 fn clamp01(x: f64) f64 {
-    if (x < 0.0) return 0.0;
+    if (!std.math.isFinite(x) or x < 0.0) return 0.0;
     if (x > 1.0) return 1.0;
     return x;
 }
@@ -181,20 +181,24 @@ fn wordsMatchStem(a: []const u8, b: []const u8) bool {
     const a_lower = std.ascii.lowerString(&a_buf, a);
     const b_lower = std.ascii.lowerString(&b_buf, b);
     if (std.mem.eql(u8, a_lower, b_lower)) return true;
+    if (a_lower.len > 3 and std.mem.endsWith(u8, a_lower, "s") and
+        std.mem.eql(u8, a_lower[0 .. a_lower.len - 1], b_lower)) return true;
+    if (b_lower.len > 3 and std.mem.endsWith(u8, b_lower, "s") and
+        std.mem.eql(u8, b_lower[0 .. b_lower.len - 1], a_lower)) return true;
     const a_stem = stemWord(a_lower);
     const b_stem = stemWord(b_lower);
     if (a_stem.len > 0 and b_stem.len > 0 and std.mem.eql(u8, a_stem, b_stem)) return true;
     return false;
 }
 
-fn matchPatternMorphemeAware(sentence: []const u8, pattern: []const u8, allocator: Allocator) ?MorphemeMatch {
+fn matchPatternMorphemeAware(sentence: []const u8, pattern: []const u8, allocator: Allocator) !?MorphemeMatch {
     var sent_tokens = ArrayList(WordToken).init(allocator);
     defer sent_tokens.deinit();
-    tokenizeIntoWords(sentence, &sent_tokens) catch return null;
+    try tokenizeIntoWords(sentence, &sent_tokens);
 
     var pat_tokens = ArrayList(WordToken).init(allocator);
     defer pat_tokens.deinit();
-    tokenizeIntoWords(pattern, &pat_tokens) catch return null;
+    try tokenizeIntoWords(pattern, &pat_tokens);
 
     if (pat_tokens.items.len == 0 or sent_tokens.items.len == 0) return null;
     if (pat_tokens.items.len > sent_tokens.items.len) return null;
@@ -220,15 +224,24 @@ fn matchPatternMorphemeAware(sentence: []const u8, pattern: []const u8, allocato
     return null;
 }
 
+fn entityGraphId(entity: []const u8) [64]u8 {
+    var hash: [32]u8 = undefined;
+    Sha256.hash(entity, &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
 pub const RelationalTriplet = struct {
     subject: []u8,
     relation: []u8,
     object: []u8,
     confidence: f64,
+    evidence_confidence: f64 = 0,
     source_hash: [32]u8,
     extraction_time: i128,
     allocator: Allocator,
     metadata: StringHashMap([]u8),
+    memory_block: ?[chaos_core.ChaosCoreConfig.BLOCK_ID_SIZE]u8 = null,
+    graph_nodes_added: [2]bool = .{ false, false },
 
     pub fn init(
         allocator: Allocator,
@@ -251,6 +264,7 @@ pub const RelationalTriplet = struct {
             .relation = r,
             .object = o,
             .confidence = clamp01(confidence_in),
+            .evidence_confidence = clamp01(confidence_in),
             .source_hash = hashTripletIdentity(subject, relation, object),
             .extraction_time = now,
             .allocator = allocator,
@@ -279,6 +293,7 @@ pub const RelationalTriplet = struct {
             .relation = r,
             .object = o,
             .confidence = clamp01(confidence_in),
+            .evidence_confidence = clamp01(confidence_in),
             .source_hash = source_hash,
             .extraction_time = extraction_time,
             .allocator = allocator,
@@ -304,34 +319,20 @@ pub const RelationalTriplet = struct {
     }
 
     pub fn clone(self: *const RelationalTriplet, allocator: Allocator) !RelationalTriplet {
-        const s = try allocator.dupe(u8, self.subject);
-        errdefer allocator.free(s);
-        const r = try allocator.dupe(u8, self.relation);
-        errdefer allocator.free(r);
-        const o = try allocator.dupe(u8, self.object);
-        errdefer allocator.free(o);
-
-        var t = RelationalTriplet{
-            .subject = s,
-            .relation = r,
-            .object = o,
-            .confidence = self.confidence,
-            .source_hash = self.source_hash,
-            .extraction_time = self.extraction_time,
-            .allocator = allocator,
-            .metadata = StringHashMap([]u8).init(allocator),
-        };
-        errdefer t.deinit();
-
+        var copy = try RelationalTriplet.initWithHash(
+            allocator,
+            self.subject,
+            self.relation,
+            self.object,
+            self.confidence,
+            self.source_hash,
+            self.extraction_time,
+        );
+        errdefer copy.deinit();
+        copy.evidence_confidence = self.evidence_confidence;
         var it = self.metadata.iterator();
-        while (it.next()) |entry| {
-            const k = try allocator.dupe(u8, entry.key_ptr.*);
-            errdefer allocator.free(k);
-            const v = try allocator.dupe(u8, entry.value_ptr.*);
-            errdefer allocator.free(v);
-            try t.metadata.put(k, v);
-        }
-        return t;
+        while (it.next()) |entry| try copy.setMetadata(entry.key_ptr.*, entry.value_ptr.*);
+        return copy;
     }
 
     pub fn computeHash(self: *const RelationalTriplet) [32]u8 {
@@ -374,21 +375,8 @@ pub const RelationalTriplet = struct {
         object_node: Node,
         edge: Edge,
     } {
-        var subject_id_hash: [32]u8 = undefined;
-        Sha256.hash(self.subject, &subject_id_hash, .{});
-        var subject_id: [16]u8 = undefined;
-        @memcpy(subject_id[0..], subject_id_hash[0..16]);
-
-        var object_id_hash: [32]u8 = undefined;
-        Sha256.hash(self.object, &object_id_hash, .{});
-        var object_id: [16]u8 = undefined;
-        @memcpy(object_id[0..], object_id_hash[0..16]);
-
-        var subject_id_str: [32]u8 = undefined;
-        _ = try std.fmt.bufPrint(subject_id_str[0..], "{s}", .{std.fmt.fmtSliceHexLower(subject_id[0..])});
-
-        var object_id_str: [32]u8 = undefined;
-        _ = try std.fmt.bufPrint(object_id_str[0..], "{s}", .{std.fmt.fmtSliceHexLower(object_id[0..])});
+        const subject_id_str = entityGraphId(self.subject);
+        const object_id_str = entityGraphId(self.object);
 
         const c = clamp01(self.confidence);
         const imag_sq = 1.0 - c * c;
@@ -533,25 +521,27 @@ pub const KnowledgeGraphIndex = struct {
         key: []const u8,
         triplet: *RelationalTriplet,
     ) !void {
-        const gop = try map.getOrPut(key);
-        if (!gop.found_existing) {
-            const key_copy = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(key_copy);
-            gop.key_ptr.* = key_copy;
-            gop.value_ptr.* = ArrayList(*RelationalTriplet).init(self.allocator);
+        if (map.getPtr(key)) |list| {
+            try list.append(triplet);
+            return;
         }
-        try gop.value_ptr.*.append(triplet);
+
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        var list = ArrayList(*RelationalTriplet).init(self.allocator);
+        errdefer list.deinit();
+        try list.append(triplet);
+        try map.putNoClobber(key_copy, list);
     }
 
     pub fn index(self: *KnowledgeGraphIndex, triplet: *RelationalTriplet) !void {
-        try self.all_triplets.append(triplet);
-        errdefer {
-            _ = self.all_triplets.pop();
-        }
-
+        try self.all_triplets.ensureUnusedCapacity(1);
         try self.indexIntoMap(&self.subject_index, triplet.subject, triplet);
+        errdefer _ = self.removeFromMap(&self.subject_index, triplet.subject, triplet);
         try self.indexIntoMap(&self.relation_index, triplet.relation, triplet);
+        errdefer _ = self.removeFromMap(&self.relation_index, triplet.relation, triplet);
         try self.indexIntoMap(&self.object_index, triplet.object, triplet);
+        self.all_triplets.appendAssumeCapacity(triplet);
     }
 
     pub fn query(
@@ -562,6 +552,7 @@ pub const KnowledgeGraphIndex = struct {
         allocator: Allocator,
     ) !ArrayList(*RelationalTriplet) {
         var results = ArrayList(*RelationalTriplet).init(allocator);
+        errdefer results.deinit();
 
         if (subject == null and relation == null and object == null) {
             try results.appendSlice(self.all_triplets.items);
@@ -630,55 +621,13 @@ pub const KnowledgeGraphIndex = struct {
         allocator: Allocator,
     ) !ArrayList(*RelationalTriplet) {
         var results = ArrayList(*RelationalTriplet).init(allocator);
+        errdefer results.deinit();
 
         for (self.all_triplets.items) |t| {
-            var subj_match = true;
-            var rel_match = true;
-            var obj_match = true;
-
-            if (subject) |s| {
-                var s_buf: [256]u8 = undefined;
-                var t_buf: [256]u8 = undefined;
-                if (s.len < s_buf.len and t.subject.len < t_buf.len) {
-                    const s_lower = std.ascii.lowerString(&s_buf, s);
-                    const t_lower = std.ascii.lowerString(&t_buf, t.subject);
-                    const s_stem = stemWord(s_lower);
-                    const t_stem = stemWord(t_lower);
-                    subj_match = std.mem.eql(u8, s_stem, t_stem) or std.mem.eql(u8, s, t.subject);
-                } else {
-                    subj_match = std.mem.eql(u8, s, t.subject);
-                }
-            }
-            if (relation) |r| {
-                var r_buf: [256]u8 = undefined;
-                var t_buf: [256]u8 = undefined;
-                if (r.len < r_buf.len and t.relation.len < t_buf.len) {
-                    const r_lower = std.ascii.lowerString(&r_buf, r);
-                    const t_lower = std.ascii.lowerString(&t_buf, t.relation);
-                    const r_stem = stemWord(r_lower);
-                    const t_stem = stemWord(t_lower);
-                    rel_match = std.mem.eql(u8, r_stem, t_stem) or std.mem.eql(u8, r, t.relation);
-                } else {
-                    rel_match = std.mem.eql(u8, r, t.relation);
-                }
-            }
-            if (object) |o| {
-                var o_buf: [256]u8 = undefined;
-                var t_buf: [256]u8 = undefined;
-                if (o.len < o_buf.len and t.object.len < t_buf.len) {
-                    const o_lower = std.ascii.lowerString(&o_buf, o);
-                    const t_lower = std.ascii.lowerString(&t_buf, t.object);
-                    const o_stem = stemWord(o_lower);
-                    const t_stem = stemWord(t_lower);
-                    obj_match = std.mem.eql(u8, o_stem, t_stem) or std.mem.eql(u8, o, t.object);
-                } else {
-                    obj_match = std.mem.eql(u8, o, t.object);
-                }
-            }
-
-            if (subj_match and rel_match and obj_match) {
-                try results.append(t);
-            }
+            if (subject) |value| if (!wordsMatchStem(value, t.subject)) continue;
+            if (relation) |value| if (!wordsMatchStem(value, t.relation)) continue;
+            if (object) |value| if (!wordsMatchStem(value, t.object)) continue;
+            try results.append(t);
         }
 
         return results;
@@ -831,6 +780,20 @@ pub const StreamBuffer = struct {
         return t;
     }
 
+    fn remove(self: *StreamBuffer, triplet: *RelationalTriplet) void {
+        const count = self.getSize();
+        for (0..count) |offset| {
+            if (self.peekAt(offset) != triplet) continue;
+            for (offset..count - 1) |index| {
+                self.buffer[(self.head + index) % self.capacity] = self.peekAt(index + 1);
+            }
+            self.tail = (self.tail + self.capacity - 1) % self.capacity;
+            self.buffer[self.tail] = null;
+            self.size -= 1;
+            return;
+        }
+    }
+
     pub fn peek(self: *const StreamBuffer) ?*RelationalTriplet {
         if (self.isEmpty()) return null;
         return self.buffer[self.head];
@@ -970,6 +933,173 @@ pub const InferenceHook = struct {
     context: *anyopaque,
 };
 
+const KnowledgeStore = struct {
+    path: []const u8,
+    basename: []const u8,
+    directory: std.fs.Dir,
+    lock: std.fs.File,
+    needs_sync: bool = false,
+
+    const version: u32 = 1;
+    const max_triplets = 10_000;
+    const max_field_bytes = 256;
+    const max_metadata = 8;
+    const max_snapshot_bytes = 64 * 1024 * 1024;
+
+    const Metadata = struct { key: []const u8, value: []const u8 };
+    const Record = struct {
+        subject: []const u8,
+        relation: []const u8,
+        object: []const u8,
+        confidence: f64,
+        evidence_confidence: ?f64 = null,
+        source_hash: [32]u8,
+        extraction_time: i128,
+        metadata: []const Metadata,
+    };
+    const Snapshot = struct { version: u32, triplets: []const Record };
+
+    fn init(allocator: Allocator, path: []const u8, previous: ?KnowledgeStore) !KnowledgeStore {
+        const parent = std.fs.path.dirname(path) orelse ".";
+        var directory = try std.fs.cwd().openDir(parent, .{ .iterate = true });
+        errdefer directory.close();
+        const canonical_parent = try directory.realpathAlloc(allocator, ".");
+        defer allocator.free(canonical_parent);
+        const basename = std.fs.path.basename(path);
+        const canonical_path = try std.fs.path.join(allocator, &.{ canonical_parent, basename });
+        errdefer allocator.free(canonical_path);
+
+        const lock = if (previous != null and std.mem.eql(u8, previous.?.path, canonical_path)) blk: {
+            const handle = try std.posix.dup(previous.?.lock.handle);
+            errdefer std.posix.close(handle);
+            _ = try std.posix.fcntl(handle, std.posix.F.SETFD, std.posix.FD_CLOEXEC);
+            break :blk std.fs.File{ .handle = handle };
+        } else blk: {
+            const lock_name = try std.fmt.allocPrint(allocator, "{s}.lock", .{basename});
+            defer allocator.free(lock_name);
+            break :blk try directory.createFile(lock_name, .{
+                .truncate = false,
+                .mode = 0o600,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+            });
+        };
+        return .{
+            .path = canonical_path,
+            .basename = std.fs.path.basename(canonical_path),
+            .directory = directory,
+            .lock = lock,
+        };
+    }
+
+    fn deinit(self: *KnowledgeStore, allocator: Allocator) void {
+        self.lock.close();
+        self.directory.close();
+        allocator.free(self.path);
+    }
+
+    fn validField(field: []const u8) bool {
+        return field.len > 0 and field.len <= max_field_bytes and std.unicode.utf8ValidateSlice(field);
+    }
+
+    fn validateRecord(triplet: *const RelationalTriplet) !void {
+        if (!validField(triplet.subject) or !validField(triplet.relation) or !validField(triplet.object) or
+            !std.math.isFinite(triplet.confidence) or triplet.confidence <= 0 or
+            !std.math.isFinite(triplet.evidence_confidence) or triplet.evidence_confidence < triplet.confidence or
+            triplet.evidence_confidence > 1 or triplet.metadata.count() > max_metadata)
+            return error.InvalidKnowledgeRecord;
+
+        var metadata = triplet.metadata.iterator();
+        while (metadata.next()) |entry| {
+            if (!validField(entry.key_ptr.*) or entry.value_ptr.*.len > max_field_bytes or
+                !std.unicode.utf8ValidateSlice(entry.value_ptr.*))
+                return error.InvalidKnowledgeRecord;
+        }
+    }
+
+    fn save(self: *KnowledgeStore, pipeline: *CREVPipeline, candidate: *RelationalTriplet, replaced: []*RelationalTriplet) !void {
+        var file = try std.fs.AtomicFile.init(self.basename, 0o600, self.directory, false);
+        defer file.deinit();
+        var buffered = std.io.bufferedWriter(file.file.writer());
+        const writer = buffered.writer();
+        try writer.print("{{\"version\":{d},\"triplets\":[", .{version});
+        var first = true;
+        for (pipeline.knowledge_index.all_triplets.items) |triplet| {
+            if (triplet != candidate and std.mem.indexOfScalar(*RelationalTriplet, replaced, triplet) != null) continue;
+            if (!first) try writer.writeByte(',');
+            first = false;
+
+            var metadata_buffer: [max_metadata]Metadata = undefined;
+            var metadata = triplet.metadata.iterator();
+            var count: usize = 0;
+            while (metadata.next()) |entry| : (count += 1) {
+                metadata_buffer[count] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
+            }
+            try std.json.stringify(Record{
+                .subject = triplet.subject,
+                .relation = triplet.relation,
+                .object = triplet.object,
+                .confidence = triplet.confidence,
+                .evidence_confidence = triplet.evidence_confidence,
+                .source_hash = triplet.source_hash,
+                .extraction_time = triplet.extraction_time,
+                .metadata = metadata_buffer[0..count],
+            }, .{}, writer);
+        }
+        try writer.writeAll("]}");
+        try buffered.flush();
+        if (try file.file.getEndPos() > max_snapshot_bytes) return error.KnowledgeCapacityExceeded;
+        try file.file.sync();
+        try file.finish();
+        self.needs_sync = true;
+    }
+};
+
+const QueryWords = struct {
+    text: []const u8,
+    offset: usize = 0,
+
+    fn isWordByte(byte: u8) bool {
+        return std.ascii.isAlphanumeric(byte) or byte >= 0x80 or byte == '\'';
+    }
+
+    fn next(self: *QueryWords) ?[]const u8 {
+        while (self.offset < self.text.len and !isWordByte(self.text[self.offset])) self.offset += 1;
+        const start = self.offset;
+        while (self.offset < self.text.len and isWordByte(self.text[self.offset])) self.offset += 1;
+        return if (self.offset > start) self.text[start..self.offset] else null;
+    }
+};
+
+fn startsWithQuestionWord(sentence: []const u8) bool {
+    var words = QueryWords{ .text = sentence };
+    const first = words.next() orelse return false;
+    const question_words = [_][]const u8{ "what", "which", "who", "whom", "whose", "where", "when", "why", "how" };
+    for (question_words) |word| {
+        if (std.ascii.eqlIgnoreCase(first, word)) return true;
+    }
+    return false;
+}
+
+fn promptContains(terms: []const []const u8, phrase: []const u8) bool {
+    var words = QueryWords{ .text = phrase };
+    const first = words.next() orelse return false;
+    for (terms, 0..) |term, index| {
+        if (!wordsMatchStem(first, term)) continue;
+        var rest = words;
+        var remaining = index + 1;
+        while (rest.next()) |word| : (remaining += 1) {
+            if (remaining == terms.len or !wordsMatchStem(word, terms[remaining])) break;
+        } else return true;
+    }
+    return false;
+}
+
+pub const InferenceCue = struct {
+    text: []const u8,
+    confidence: f64,
+};
+
 pub const CREVPipeline = struct {
     kernel: *ChaosCoreKernel,
     triplet_buffer: StreamBuffer,
@@ -983,6 +1113,9 @@ pub const CREVPipeline = struct {
     start_time: i128,
     total_confidence_sum: f64,
     relation_patterns: ArrayList(RelationPattern),
+    default_pattern_count: usize = 0,
+    graph: ?*SelfSimilarRelationalGraph = null,
+    store: ?KnowledgeStore = null,
     tokenizer_config: TokenizerConfig,
     relation_statistics: StringHashMap(RelationStatistics),
     entity_statistics: StringHashMap(EntityStatistics),
@@ -1012,6 +1145,18 @@ pub const CREVPipeline = struct {
             self.avg_confidence += delta / @as(f64, @floatFromInt(self.count));
             const delta2 = x - self.avg_confidence;
             self.m2 += delta * delta2;
+        }
+
+        fn remove(self: *RelationStatistics, confidence: f64) void {
+            if (self.count <= 1) {
+                self.* = RelationStatistics.init();
+                return;
+            }
+            const delta = confidence - self.avg_confidence;
+            self.count -= 1;
+            self.avg_confidence -= delta / @as(f64, @floatFromInt(self.count));
+            self.m2 = @max(0.0, self.m2 - delta * (confidence - self.avg_confidence));
+            self.total_confidence -= confidence;
         }
 
         pub fn getVariance(self: *const RelationStatistics) f64 {
@@ -1062,7 +1207,11 @@ pub const CREVPipeline = struct {
             .inference_hooks = ArrayList(InferenceHook).init(allocator),
         };
         errdefer pipeline.deinit();
-        try pipeline.initializeDefaultPatterns();
+        pipeline.initializeDefaultPatterns() catch |err| {
+            pipeline.default_pattern_count = pipeline.relation_patterns.items.len;
+            return err;
+        };
+        pipeline.default_pattern_count = pipeline.relation_patterns.items.len;
         return pipeline;
     }
 
@@ -1082,13 +1231,28 @@ pub const CREVPipeline = struct {
         try self.relation_patterns.append(.{ .pattern = " causes ", .relation_type = "causes", .weight = 0.7 });
         try self.relation_patterns.append(.{ .pattern = " leads to ", .relation_type = "leads_to", .weight = 0.7 });
         try self.relation_patterns.append(.{ .pattern = " related to ", .relation_type = "related_to", .weight = 0.5 });
+        try self.relation_patterns.append(.{ .pattern = " is an ", .relation_type = "is_a", .weight = 0.9 });
+        try self.relation_patterns.append(.{ .pattern = " is part of ", .relation_type = "part_of", .weight = 0.85 });
+        try self.relation_patterns.append(.{ .pattern = " is located in ", .relation_type = "located_in", .weight = 0.8 });
+        try self.relation_patterns.append(.{ .pattern = " is related to ", .relation_type = "related_to", .weight = 0.5 });
+        try self.relation_patterns.append(.{ .pattern = " is not an ", .relation_type = "is_not", .weight = 0.9 });
+        try self.relation_patterns.append(.{ .pattern = " is not a ", .relation_type = "is_not", .weight = 0.9 });
+        try self.relation_patterns.append(.{ .pattern = " lacks ", .relation_type = "lacks", .weight = 0.8 });
+        try self.relation_patterns.append(.{ .pattern = " does not own ", .relation_type = "does_not_own", .weight = 0.8 });
+        try self.relation_patterns.append(.{ .pattern = " excludes ", .relation_type = "excludes", .weight = 0.85 });
+        try self.relation_patterns.append(.{ .pattern = " prevents ", .relation_type = "prevents", .weight = 0.7 });
     }
 
     pub fn deinit(self: *CREVPipeline) void {
         self.is_running = false;
         self.triplet_buffer.deinit();
         self.knowledge_index.deinit();
+        for (self.relation_patterns.items[self.default_pattern_count..]) |pattern| {
+            self.allocator.free(pattern.pattern);
+            self.allocator.free(pattern.relation_type);
+        }
         self.relation_patterns.deinit();
+        if (self.store) |*store| store.deinit(self.allocator);
 
         var rel_it = self.relation_statistics.iterator();
         while (rel_it.next()) |entry| {
@@ -1106,122 +1270,69 @@ pub const CREVPipeline = struct {
     }
 
     pub fn processTextStream(self: *CREVPipeline, text: []const u8) !PipelineResult {
-        const start_ns = @as(i64, @truncate(std.time.nanoTimestamp()));
-        var result = PipelineResult.init();
-
-        var triplets = try self.extractTriplets(text);
-        defer triplets.deinit();
-
-        result.triplets_extracted = triplets.items.len;
-        self.extraction_count += triplets.items.len;
-
-        for (triplets.items) |triplet| {
-            var validation_result = try self.validateTriplet(triplet);
-            defer validation_result.deinit();
-
-            self.validation_count += 1;
-
-            if (validation_result.is_valid) {
-                result.triplets_validated += 1;
-                triplet.confidence = clamp01(validation_result.confidence_adjusted);
-
-                var integrated_triplet: *RelationalTriplet = triplet;
-
-                if (validation_result.hasConflicts()) {
-                    const resolved = try self.resolveConflicts(triplet, validation_result.conflicts.items);
-                    result.conflicts_resolved += validation_result.conflictCount();
-                    self.conflict_count += validation_result.conflictCount();
-
-                    if (resolved != triplet) {
-                        triplet.deinit();
-                        self.allocator.destroy(triplet);
-                        integrated_triplet = resolved;
-                    }
-                }
-
-                try self.integrateTriplet(integrated_triplet);
-                result.triplets_integrated += 1;
-                self.integration_count += 1;
-            } else {
-                triplet.deinit();
-                self.allocator.destroy(triplet);
-            }
-        }
-
-        const end_ns = @as(i64, @truncate(std.time.nanoTimestamp()));
-        result.processing_time_ns = end_ns - start_ns;
-        result.stage = .indexing;
-        return result;
+        if (!self.is_running) return error.PipelineStopped;
+        const timer = try std.time.Timer.start();
+        return self.processTriplets(try self.extractTriplets(text), timer);
     }
 
     pub fn processStructuredDataStream(self: *CREVPipeline, data: []const u8) !PipelineResult {
-        const start_ns = @as(i64, @truncate(std.time.nanoTimestamp()));
-        var result = PipelineResult.init();
-
-        var triplets = try self.extractTripletsFromStructured(data);
-        defer triplets.deinit();
-
-        result.triplets_extracted = triplets.items.len;
-        self.extraction_count += triplets.items.len;
-
-        for (triplets.items) |triplet| {
-            var validation_result = try self.validateTriplet(triplet);
-            defer validation_result.deinit();
-
-            self.validation_count += 1;
-
-            if (validation_result.is_valid) {
-                result.triplets_validated += 1;
-                triplet.confidence = clamp01(validation_result.confidence_adjusted);
-
-                try self.integrateTriplet(triplet);
-                result.triplets_integrated += 1;
-                self.integration_count += 1;
-            } else {
-                triplet.deinit();
-                self.allocator.destroy(triplet);
-            }
-        }
-
-        const end_ns = @as(i64, @truncate(std.time.nanoTimestamp()));
-        result.processing_time_ns = end_ns - start_ns;
-        result.stage = .indexing;
-        return result;
+        if (!self.is_running) return error.PipelineStopped;
+        const timer = try std.time.Timer.start();
+        return self.processTriplets(try self.extractTripletsFromStructured(data), timer);
     }
 
     pub fn processImageMetadataStream(self: *CREVPipeline, metadata: []const u8) !PipelineResult {
-        const start_ns = @as(i64, @truncate(std.time.nanoTimestamp()));
+        if (!self.is_running) return error.PipelineStopped;
+        const timer = try std.time.Timer.start();
+        return self.processTriplets(try self.extractTripletsFromImageMetadata(metadata), timer);
+    }
+
+    fn processTriplets(self: *CREVPipeline, extracted: ArrayList(*RelationalTriplet), start: std.time.Timer) !PipelineResult {
+        var triplets = extracted;
+        var consumed: usize = 0;
+        defer {
+            for (triplets.items[consumed..]) |triplet| self.destroyTriplet(triplet);
+            triplets.deinit();
+        }
+
         var result = PipelineResult.init();
-
-        var triplets = try self.extractTripletsFromImageMetadata(metadata);
-        defer triplets.deinit();
-
         result.triplets_extracted = triplets.items.len;
         self.extraction_count += triplets.items.len;
 
         for (triplets.items) |triplet| {
-            var validation_result = try self.validateTriplet(triplet);
-            defer validation_result.deinit();
-
+            var validation = try self.validateTriplet(triplet);
+            defer validation.deinit();
             self.validation_count += 1;
 
-            if (validation_result.is_valid) {
-                result.triplets_validated += 1;
-                triplet.confidence = clamp01(validation_result.confidence_adjusted);
-
-                try self.integrateTriplet(triplet);
-                result.triplets_integrated += 1;
-                self.integration_count += 1;
-            } else {
-                triplet.deinit();
-                self.allocator.destroy(triplet);
+            if (!validation.is_valid) {
+                self.destroyTriplet(triplet);
+                consumed += 1;
+                continue;
             }
+
+            result.triplets_validated += 1;
+            triplet.confidence = validation.confidence_adjusted;
+            const resolution = try self.resolveConflicts(triplet, validation.conflicts.items);
+            if (resolution == triplet and try self.commitTriplet(triplet, false)) {
+                result.triplets_integrated += 1;
+            } else {
+                self.destroyTriplet(triplet);
+            }
+            result.conflicts_resolved += validation.conflictCount();
+            self.conflict_count += validation.conflictCount();
+            consumed += 1;
         }
 
-        const end_ns = @as(i64, @truncate(std.time.nanoTimestamp()));
-        result.processing_time_ns = end_ns - start_ns;
+        var timer = start;
+        result.processing_time_ns = @intCast(@min(timer.read(), std.math.maxInt(i64)));
         result.stage = .indexing;
+        try self.syncKnowledgeStore();
         return result;
+    }
+
+    fn destroyTriplet(self: *CREVPipeline, triplet: *RelationalTriplet) void {
+        triplet.deinit();
+        self.allocator.destroy(triplet);
     }
 
     pub fn extractTriplets(self: *CREVPipeline, text: []const u8) !ArrayList(*RelationalTriplet) {
@@ -1242,7 +1353,7 @@ pub const CREVPipeline = struct {
         while (i < text.len) : (i += 1) {
             const c = text[i];
             if (c == '.' or c == '!' or c == '?' or c == '\n') {
-                if (i > start) {
+                if (i > start and c != '?') {
                     const sentence = std.mem.trim(u8, text[start..i], " \t\r\n");
                     if (sentence.len >= self.tokenizer_config.min_entity_length) {
                         try sentences.append(sentence);
@@ -1259,9 +1370,10 @@ pub const CREVPipeline = struct {
         }
 
         for (sentences.items) |sentence| {
+            if (startsWithQuestionWord(sentence)) continue;
             var best_match: ?struct { match_start: usize, match_end: usize, pat: RelationPattern } = null;
             for (self.relation_patterns.items) |pattern| {
-                if (matchPatternMorphemeAware(sentence, pattern.pattern, self.allocator)) |m| {
+                if (try matchPatternMorphemeAware(sentence, pattern.pattern, self.allocator)) |m| {
                     const match_len = m.match_end - m.match_start;
                     const best_len = if (best_match) |bm| bm.match_end - bm.match_start else @as(usize, 0);
                     if (best_match == null or match_len > best_len) {
@@ -1293,6 +1405,7 @@ pub const CREVPipeline = struct {
                                 object,
                                 confidence,
                             );
+                            errdefer triplet.deinit();
                             try triplets.append(triplet);
                         }
                     }
@@ -1328,7 +1441,7 @@ pub const CREVPipeline = struct {
 
             if (fields.items.len >= 3) {
                 const conf = if (fields.items.len >= 4)
-                    clamp01(std.fmt.parseFloat(f64, fields.items[3]) catch 0.8)
+                    clamp01(std.fmt.parseFloat(f64, fields.items[3]) catch continue)
                 else
                     0.8;
 
@@ -1347,6 +1460,7 @@ pub const CREVPipeline = struct {
                     obj,
                     conf,
                 );
+                errdefer triplet.deinit();
                 try triplets.append(triplet);
             }
         }
@@ -1383,6 +1497,7 @@ pub const CREVPipeline = struct {
                     value,
                     0.9,
                 );
+                errdefer triplet.deinit();
                 try triplet.setMetadata("source_type", "image_metadata");
                 try triplets.append(triplet);
             }
@@ -1421,10 +1536,13 @@ pub const CREVPipeline = struct {
 
     pub fn validateTriplet(self: *CREVPipeline, triplet: *RelationalTriplet) !ValidationResult {
         var result = ValidationResult.init(self.allocator, triplet);
+        errdefer result.deinit();
 
         if (triplet.subject.len < self.tokenizer_config.min_entity_length or
             triplet.object.len < self.tokenizer_config.min_entity_length or
-            triplet.relation.len == 0)
+            triplet.subject.len > self.tokenizer_config.max_entity_length or
+            triplet.object.len > self.tokenizer_config.max_entity_length or
+            triplet.relation.len == 0 or triplet.relation.len > KnowledgeStore.max_field_bytes)
         {
             result.is_valid = false;
             result.setValidationMethod("basic_checks");
@@ -1440,16 +1558,19 @@ pub const CREVPipeline = struct {
             return result;
         }
 
-        var existing_triplets = try self.knowledge_index.query(triplet.subject, null, triplet.object, self.allocator);
+        var existing_triplets = try self.knowledge_index.queryMorphemeAware(triplet.subject, null, triplet.object, self.allocator);
         defer existing_triplets.deinit();
 
         for (existing_triplets.items) |existing| {
-            if (!self.checkConsistency(triplet, existing)) {
+            if (std.ascii.eqlIgnoreCase(triplet.subject, existing.subject) and
+                std.ascii.eqlIgnoreCase(triplet.object, existing.object) and
+                !self.checkConsistency(triplet, existing))
+            {
                 try result.addConflict(existing);
             }
         }
 
-        result.anomaly_score = try self.computeAnomalyScore(triplet);
+        result.anomaly_score = self.computeAnomalyScore(triplet);
 
         if (result.anomaly_score > 0.85) {
             result.is_valid = false;
@@ -1457,58 +1578,35 @@ pub const CREVPipeline = struct {
             return result;
         }
 
-        var adjusted = triplet.confidence * (1.0 - result.anomaly_score * 0.3);
-        if (result.hasConflicts()) adjusted *= 0.9;
-        result.confidence_adjusted = clamp01(adjusted);
+        result.confidence_adjusted = clamp01(triplet.confidence * (1.0 - result.anomaly_score * 0.3));
 
         result.setValidationMethod("full_validation");
         return result;
     }
 
-    fn computeAnomalyScore(self: *CREVPipeline, triplet: *RelationalTriplet) !f64 {
-        var weighted_sum: f64 = 0.0;
-        var total_weight: f64 = 0.0;
-
-        if (self.relation_statistics.get(triplet.relation)) |stats| {
-            if (stats.count > 10) {
-                const std_dev = stats.getStdDev();
-                if (std_dev > 0.0) {
-                    const z = @abs(triplet.confidence - stats.avg_confidence) / std_dev;
-                    const a = @min(1.0, z / 3.0);
-                    const w = 0.3;
-                    weighted_sum += a * w;
-                    total_weight += w;
-                }
-            }
-        }
-
+    fn computeAnomalyScore(self: *CREVPipeline, triplet: *RelationalTriplet) f64 {
         const subject_known = self.entity_statistics.contains(triplet.subject);
         const object_known = self.entity_statistics.contains(triplet.object);
+        const entity_novelty: f64 = if (!subject_known and !object_known)
+            0.4
+        else if (!subject_known or !object_known)
+            0.2
+        else
+            0.0;
 
-        if (!subject_known and !object_known) {
-            const w = 0.4;
-            weighted_sum += 1.0 * w;
-            total_weight += w;
-        } else if (!subject_known or !object_known) {
-            const w = 0.2;
-            weighted_sum += 1.0 * w;
-            total_weight += w;
-        }
+        const stats = self.relation_statistics.get(triplet.relation) orelse return entity_novelty + 0.15;
+        if (stats.count <= 10) return entity_novelty;
 
-        if (!self.relation_statistics.contains(triplet.relation)) {
-            const w = 0.15;
-            weighted_sum += 1.0 * w;
-            total_weight += w;
-        }
-
-        if (total_weight == 0.0) return 0.0;
-        return clamp01(weighted_sum / total_weight);
+        const spread = @max(stats.getStdDev(), 0.05);
+        const deviation = @max(0.0, stats.avg_confidence - triplet.confidence) / spread;
+        const confidence_anomaly = @min(1.0, deviation / 3.0);
+        return entity_novelty + (1.0 - entity_novelty) * confidence_anomaly;
     }
 
     pub fn checkConsistency(self: *CREVPipeline, triplet: *RelationalTriplet, existing: *RelationalTriplet) bool {
         _ = self;
 
-        if (std.mem.eql(u8, triplet.relation, existing.relation)) {
+        if (std.ascii.eqlIgnoreCase(triplet.relation, existing.relation)) {
             return true;
         }
 
@@ -1521,8 +1619,8 @@ pub const CREVPipeline = struct {
         };
 
         for (contradicting_pairs) |pair| {
-            if ((std.mem.eql(u8, triplet.relation, pair[0]) and std.mem.eql(u8, existing.relation, pair[1])) or
-                (std.mem.eql(u8, triplet.relation, pair[1]) and std.mem.eql(u8, existing.relation, pair[0])))
+            if ((std.ascii.eqlIgnoreCase(triplet.relation, pair[0]) and std.ascii.eqlIgnoreCase(existing.relation, pair[1])) or
+                (std.ascii.eqlIgnoreCase(triplet.relation, pair[1]) and std.ascii.eqlIgnoreCase(existing.relation, pair[0])))
             {
                 return false;
             }
@@ -1536,81 +1634,259 @@ pub const CREVPipeline = struct {
         triplet: *RelationalTriplet,
         conflicts: []*RelationalTriplet,
     ) !*RelationalTriplet {
-        if (conflicts.len == 0) return triplet;
-
-        var best = triplet;
-        for (conflicts) |c| {
-            if (c.confidence > best.confidence) best = c;
+        _ = self;
+        var winner = triplet;
+        for (conflicts) |existing| {
+            if (existing.confidence >= winner.confidence) winner = existing;
         }
-
-        if (best == triplet) return triplet;
-
-        const new_triplet = try self.allocator.create(RelationalTriplet);
-        errdefer self.allocator.destroy(new_triplet);
-        new_triplet.* = try best.clone(self.allocator);
-
-        const a = clamp01(triplet.confidence);
-        const b = clamp01(best.confidence);
-        const denom = a + b;
-        new_triplet.confidence = if (denom > 0.0) (a * a + b * b) / denom else b;
-        new_triplet.confidence = clamp01(new_triplet.confidence);
-
-        return new_triplet;
+        return winner;
     }
 
     pub fn integrateTriplet(self: *CREVPipeline, triplet: *RelationalTriplet) !void {
-        try self.knowledge_index.index(triplet);
-        self.total_confidence_sum += triplet.confidence;
-
-        try self.updateStatistics(triplet);
-
-        if (!self.triplet_buffer.push(triplet)) {
-            _ = self.triplet_buffer.pop();
-            _ = self.triplet_buffer.push(triplet);
-        }
-
-        const data = try std.fmt.allocPrint(self.allocator, "{s}|{s}|{s}|{d:.6}", .{
-            triplet.subject,
-            triplet.relation,
-            triplet.object,
-            triplet.confidence,
-        });
-        defer self.allocator.free(data);
-
-        _ = try self.kernel.allocateMemory(data, null);
+        if (!self.is_running) return error.PipelineStopped;
+        triplet.evidence_confidence = @max(triplet.evidence_confidence, triplet.confidence);
+        if (!try self.commitTriplet(triplet, false)) self.destroyTriplet(triplet);
     }
 
-    fn updateStatistics(self: *CREVPipeline, triplet: *RelationalTriplet) !void {
-        const rel_gop = try self.relation_statistics.getOrPut(triplet.relation);
-        if (!rel_gop.found_existing) {
-            const key_copy = try self.allocator.dupe(u8, triplet.relation);
-            errdefer self.allocator.free(key_copy);
-            rel_gop.key_ptr.* = key_copy;
-            rel_gop.value_ptr.* = RelationStatistics.init();
-        }
-        rel_gop.value_ptr.*.update(triplet.confidence);
+    pub fn attachGraph(self: *CREVPipeline, graph: *SelfSimilarRelationalGraph) !void {
+        if (self.knowledge_index.count() != 0 or self.graph != null) return error.GraphAlreadyInitialized;
+        self.graph = graph;
+    }
 
-        const subj_gop = try self.entity_statistics.getOrPut(triplet.subject);
-        if (!subj_gop.found_existing) {
-            const key_copy = try self.allocator.dupe(u8, triplet.subject);
-            errdefer self.allocator.free(key_copy);
-            subj_gop.key_ptr.* = key_copy;
-            subj_gop.value_ptr.* = EntityStatistics.init();
-        }
-        subj_gop.value_ptr.*.count += 1;
-        subj_gop.value_ptr.*.as_subject += 1;
-        subj_gop.value_ptr.*.total_confidence += triplet.confidence;
+    pub fn openKnowledgeStore(self: *CREVPipeline, path: []const u8, previous: ?*const CREVPipeline) !void {
+        if (self.store != null or self.knowledge_index.count() != 0) return error.KnowledgeStoreAlreadyInitialized;
+        var store = try KnowledgeStore.init(self.allocator, path, if (previous) |pipeline| pipeline.store else null);
+        errdefer store.deinit(self.allocator);
 
-        const obj_gop = try self.entity_statistics.getOrPut(triplet.object);
-        if (!obj_gop.found_existing) {
-            const key_copy = try self.allocator.dupe(u8, triplet.object);
-            errdefer self.allocator.free(key_copy);
-            obj_gop.key_ptr.* = key_copy;
-            obj_gop.value_ptr.* = EntityStatistics.init();
+        if (store.directory.openFile(store.basename, .{})) |file| {
+            defer file.close();
+            if ((try file.stat()).kind != .file) return error.InvalidKnowledgeStore;
+            const source = try file.readToEndAlloc(self.allocator, KnowledgeStore.max_snapshot_bytes);
+            defer self.allocator.free(source);
+            const parsed = try std.json.parseFromSlice(KnowledgeStore.Snapshot, self.allocator, source, .{});
+            defer parsed.deinit();
+
+            if (parsed.value.version != KnowledgeStore.version) return error.UnsupportedKnowledgeStoreVersion;
+            if (parsed.value.triplets.len > KnowledgeStore.max_triplets) return error.KnowledgeCapacityExceeded;
+            errdefer {
+                while (self.knowledge_index.all_triplets.getLastOrNull()) |triplet| {
+                    self.removeIntegratedTriplet(triplet, true);
+                    self.integration_count -= 1;
+                }
+            }
+            for (parsed.value.triplets) |stored| {
+                const triplet = try self.allocator.create(RelationalTriplet);
+                errdefer self.allocator.destroy(triplet);
+                triplet.* = try RelationalTriplet.initWithHash(
+                    self.allocator,
+                    stored.subject,
+                    stored.relation,
+                    stored.object,
+                    stored.confidence,
+                    stored.source_hash,
+                    stored.extraction_time,
+                );
+                errdefer triplet.deinit();
+                triplet.evidence_confidence = stored.evidence_confidence orelse stored.confidence;
+                if (stored.confidence <= 0 or stored.confidence > 1 or !std.math.isFinite(stored.confidence) or
+                    stored.metadata.len > KnowledgeStore.max_metadata)
+                    return error.InvalidKnowledgeRecord;
+
+                for (stored.metadata) |entry| {
+                    if (triplet.metadata.contains(entry.key)) return error.InvalidKnowledgeRecord;
+                    try triplet.setMetadata(entry.key, entry.value);
+                }
+                if (!try self.commitTriplet(triplet, true)) return error.InvalidKnowledgeRecord;
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
         }
-        obj_gop.value_ptr.*.count += 1;
-        obj_gop.value_ptr.*.as_object += 1;
-        obj_gop.value_ptr.*.total_confidence += triplet.confidence;
+        self.store = store;
+    }
+
+    pub fn syncKnowledgeStore(self: *CREVPipeline) !void {
+        if (self.store) |*store| {
+            if (store.needs_sync) {
+                try std.posix.fsync(store.directory.fd);
+                store.needs_sync = false;
+            }
+        }
+    }
+
+    fn conflictsWith(self: *CREVPipeline, candidate: *RelationalTriplet, existing: *RelationalTriplet) bool {
+        return std.ascii.eqlIgnoreCase(candidate.subject, existing.subject) and
+            std.ascii.eqlIgnoreCase(candidate.object, existing.object) and
+            (std.ascii.eqlIgnoreCase(candidate.relation, existing.relation) or !self.checkConsistency(candidate, existing));
+    }
+
+    fn commitTriplet(self: *CREVPipeline, triplet: *RelationalTriplet, restoring: bool) !bool {
+        try KnowledgeStore.validateRecord(triplet);
+        if (self.store != null) try self.syncKnowledgeStore();
+
+        var replaced = ArrayList(*RelationalTriplet).init(self.allocator);
+        defer replaced.deinit();
+        for (self.knowledge_index.all_triplets.items) |existing| {
+            if (!self.conflictsWith(triplet, existing)) continue;
+            if (restoring) return error.InvalidKnowledgeRecord;
+            if (triplet.confidence <= existing.confidence) return false;
+            if (std.ascii.eqlIgnoreCase(triplet.relation, existing.relation) and
+                triplet.evidence_confidence <= existing.evidence_confidence)
+                return false;
+            try replaced.append(existing);
+        }
+        const remaining = self.knowledge_index.count() - replaced.items.len;
+        if (remaining >= KnowledgeStore.max_triplets) {
+            if (restoring) return error.KnowledgeCapacityExceeded;
+            try replaced.append(self.knowledge_index.all_triplets.items[0]);
+        }
+
+        try self.prepareStatistic(RelationStatistics, &self.relation_statistics, triplet.relation);
+        errdefer self.removeUnusedStatistic(RelationStatistics, &self.relation_statistics, triplet.relation);
+        try self.prepareStatistic(EntityStatistics, &self.entity_statistics, triplet.subject);
+        errdefer self.removeUnusedStatistic(EntityStatistics, &self.entity_statistics, triplet.subject);
+        try self.prepareStatistic(EntityStatistics, &self.entity_statistics, triplet.object);
+        errdefer self.removeUnusedStatistic(EntityStatistics, &self.entity_statistics, triplet.object);
+
+        try self.knowledge_index.index(triplet);
+        errdefer _ = self.knowledge_index.remove(triplet);
+
+        const new_nodes = if (self.graph) |graph| try self.projectTriplet(graph, triplet) else [2]bool{ false, false };
+        errdefer if (self.graph) |graph| {
+            const subject = entityGraphId(triplet.subject);
+            const object = entityGraphId(triplet.object);
+            graph.removeEdgeSingle(&subject, &object) catch unreachable;
+            if (new_nodes[1]) graph.removeNode(&object) catch unreachable;
+            if (new_nodes[0]) graph.removeNode(&subject) catch unreachable;
+        };
+
+        const data = try std.json.stringifyAlloc(self.allocator, .{
+            .schema = "jaide.crev.relation.v1",
+            .subject = triplet.subject,
+            .relation = triplet.relation,
+            .object = triplet.object,
+            .confidence = triplet.confidence,
+        }, .{});
+        defer self.allocator.free(data);
+        const block = try self.kernel.allocateMemory(data, null);
+        errdefer _ = self.kernel.storage.removeBlock(block);
+
+        if (self.store) |*store| try store.save(self, triplet, replaced.items);
+
+        triplet.memory_block = block;
+        triplet.graph_nodes_added = new_nodes;
+        self.updateStatistics(triplet, true);
+        for (replaced.items) |old| self.removeIntegratedTriplet(old, false);
+        if (self.triplet_buffer.isFull()) _ = self.triplet_buffer.pop();
+        _ = self.triplet_buffer.push(triplet);
+        self.integration_count += 1;
+        return true;
+    }
+
+    fn removeIntegratedTriplet(self: *CREVPipeline, triplet: *RelationalTriplet, rollback: bool) void {
+        if (self.graph) |graph| {
+            const subject = entityGraphId(triplet.subject);
+            const object = entityGraphId(triplet.object);
+            graph.removeFirstEdgeWithMetadata(&subject, &object, "crev_relation", triplet.relation);
+            if (rollback) {
+                if (triplet.graph_nodes_added[1]) graph.removeNode(&object) catch unreachable;
+                if (triplet.graph_nodes_added[0]) graph.removeNode(&subject) catch unreachable;
+            } else {
+                graph.removeIsolatedTypedNode(&subject, "crev_entity");
+                graph.removeIsolatedTypedNode(&object, "crev_entity");
+            }
+        }
+        if (triplet.memory_block) |block| _ = self.kernel.storage.removeBlock(block);
+        _ = self.knowledge_index.remove(triplet);
+        self.updateStatistics(triplet, false);
+        self.triplet_buffer.remove(triplet);
+        self.destroyTriplet(triplet);
+    }
+
+    fn projectTriplet(self: *CREVPipeline, graph: *SelfSimilarRelationalGraph, triplet: *RelationalTriplet) ![2]bool {
+        var elements = try triplet.toGraphElements(self.allocator);
+        var subject_owned = true;
+        var object_owned = true;
+        var edge_owned = true;
+        defer if (subject_owned) elements.subject_node.deinit();
+        defer if (object_owned) elements.object_node.deinit();
+        defer if (edge_owned) elements.edge.deinit();
+
+        const subject = elements.edge.source;
+        const object = elements.edge.target;
+        const add_subject = graph.getNodeConst(subject) == null;
+        if (add_subject) {
+            try elements.subject_node.setMetadata("crev_entity", "true");
+            try graph.addNode(elements.subject_node);
+            subject_owned = false;
+        }
+        const subject_id = entityGraphId(triplet.subject);
+        errdefer if (add_subject) graph.removeNode(&subject_id) catch unreachable;
+
+        const add_object = graph.getNodeConst(object) == null;
+        if (add_object) {
+            try elements.object_node.setMetadata("crev_entity", "true");
+            try graph.addNode(elements.object_node);
+            object_owned = false;
+        }
+        const object_id = entityGraphId(triplet.object);
+        errdefer if (add_object) graph.removeNode(&object_id) catch unreachable;
+
+        try elements.edge.setMetadata("crev_relation", triplet.relation);
+        edge_owned = false;
+        try graph.addEdge(subject, object, elements.edge);
+        return .{ add_subject, add_object };
+    }
+
+    pub fn inferenceConfidence(self: *const CREVPipeline, triplet: *const RelationalTriplet) f64 {
+        const graph = self.graph orelse return triplet.confidence;
+        const subject = entityGraphId(triplet.subject);
+        const object = entityGraphId(triplet.object);
+        const edges = graph.getEdgesConst(&subject, &object) orelse return 0.0;
+        for (edges) |edge| {
+            const relation = edge.metadata.get("crev_relation") orelse continue;
+            if (std.mem.eql(u8, relation, triplet.relation)) return @min(triplet.confidence, clamp01(edge.weight));
+        }
+        return 0.0;
+    }
+
+    fn prepareStatistic(self: *CREVPipeline, comptime T: type, map: *StringHashMap(T), name: []const u8) !void {
+        if (map.contains(name)) return;
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        try map.putNoClobber(key, T.init());
+    }
+
+    fn removeUnusedStatistic(self: *CREVPipeline, comptime T: type, map: *StringHashMap(T), name: []const u8) void {
+        if (map.get(name)) |stats| {
+            if (stats.count == 0) self.allocator.free(map.fetchRemove(name).?.key);
+        }
+    }
+
+    fn updateStatistics(self: *CREVPipeline, triplet: *RelationalTriplet, adding: bool) void {
+        const relation = self.relation_statistics.getPtr(triplet.relation).?;
+        if (adding) {
+            relation.update(triplet.confidence);
+            self.total_confidence_sum += triplet.confidence;
+        } else {
+            relation.remove(triplet.confidence);
+            self.total_confidence_sum -= triplet.confidence;
+            self.removeUnusedStatistic(RelationStatistics, &self.relation_statistics, triplet.relation);
+        }
+        for ([_][]const u8{ triplet.subject, triplet.object }, 0..) |name, index| {
+            const entity = self.entity_statistics.getPtr(name).?;
+            const role = if (index == 0) &entity.as_subject else &entity.as_object;
+            if (adding) {
+                role.* += 1;
+                entity.count += 1;
+                entity.total_confidence += triplet.confidence;
+            } else {
+                role.* -= 1;
+                entity.count -= 1;
+                entity.total_confidence -= triplet.confidence;
+                self.removeUnusedStatistic(EntityStatistics, &self.entity_statistics, name);
+            }
+        }
     }
 
     pub fn queryKnowledgeGraph(
@@ -1631,8 +1907,8 @@ pub const CREVPipeline = struct {
             .total_extractions = self.extraction_count,
             .total_validations = self.validation_count,
             .total_integrations = self.integration_count,
-            .average_confidence = if (self.integration_count > 0)
-                self.total_confidence_sum / @as(f64, @floatFromInt(self.integration_count))
+            .average_confidence = if (self.knowledge_index.count() > 0)
+                self.total_confidence_sum / @as(f64, @floatFromInt(self.knowledge_index.count()))
             else
                 0.0,
             .conflict_rate = if (self.validation_count > 0)
@@ -1718,6 +1994,59 @@ pub const CREVPipeline = struct {
         return results;
     }
 
+    pub fn findInferenceCues(self: *CREVPipeline, prompt: []const u8, cues: []InferenceCue) ![]InferenceCue {
+        if (cues.len == 0) return cues;
+
+        var words = QueryWords{ .text = prompt };
+        var term_buffer: [256][]const u8 = undefined;
+        var term_count: usize = 0;
+        while (term_count < term_buffer.len) : (term_count += 1) {
+            term_buffer[term_count] = words.next() orelse break;
+        }
+        const terms = term_buffer[0..term_count];
+        if (terms.len == 0) return cues[0..0];
+
+        var relation: ?RelationPattern = null;
+        for (self.relation_patterns.items) |pattern| {
+            const previous_length = if (relation) |previous| previous.pattern.len else 0;
+            if (pattern.pattern.len > previous_length and promptContains(terms, pattern.pattern)) {
+                relation = pattern;
+            }
+        }
+
+        var knowledge = try self.queryInferenceKnowledge(null, if (relation) |pattern| pattern.relation_type else null, null);
+        defer knowledge.deinit();
+        var count: usize = 0;
+        for (knowledge.items) |triplet| {
+            const subject_mentioned = promptContains(terms, triplet.subject);
+            const object_mentioned = promptContains(terms, triplet.object);
+            if (subject_mentioned == object_mentioned) continue;
+            const target = if (subject_mentioned) triplet.object else triplet.subject;
+            const confidence = self.inferenceConfidence(triplet);
+            if (confidence <= 0.0) continue;
+
+            for (cues[0..count], 0..) |cue, index| {
+                if (!std.ascii.eqlIgnoreCase(cue.text, target)) continue;
+                if (cue.confidence >= confidence) break;
+                std.mem.copyForwards(InferenceCue, cues[index .. count - 1], cues[index + 1 .. count]);
+                count -= 1;
+                insertCue(cues, &count, .{ .text = target, .confidence = confidence });
+                break;
+            } else insertCue(cues, &count, .{ .text = target, .confidence = confidence });
+        }
+        return cues[0..count];
+    }
+
+    fn insertCue(cues: []InferenceCue, count: *usize, cue: InferenceCue) void {
+        var position: usize = 0;
+        while (position < count.* and cues[position].confidence >= cue.confidence) : (position += 1) {}
+        if (position == cues.len) return;
+        const last = @min(count.*, cues.len - 1);
+        std.mem.copyBackwards(InferenceCue, cues[position + 1 .. last + 1], cues[position..last]);
+        cues[position] = cue;
+        count.* = @min(count.* + 1, cues.len);
+    }
+
     pub fn getInferencePipelineStatistics(self: *CREVPipeline) PipelineStatistics {
         return self.getPipelineStatistics();
     }
@@ -1726,3 +2055,157 @@ pub const CREVPipeline = struct {
         return self.is_running;
     }
 };
+
+test "inference learns cold-start relations, resolves conflicts and restores the graph" {
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(directory);
+    const path = try std.fs.path.join(allocator, &.{ directory, "knowledge.json" });
+    defer allocator.free(path);
+
+    {
+        var kernel = ChaosCoreKernel.init(allocator);
+        defer kernel.deinit();
+        var graph = try SelfSimilarRelationalGraph.init(allocator);
+        defer graph.deinit();
+        var pipeline = try CREVPipeline.init(allocator, &kernel);
+        defer pipeline.deinit();
+        try pipeline.attachGraph(&graph);
+        try pipeline.openKnowledgeStore(path, null);
+
+        const result = try pipeline.processInferenceText("Budapest is a city. Hungary contains Budapest. Water causes erosion.");
+        try std.testing.expectEqual(@as(usize, 3), result.triplets_integrated);
+        const duplicate = try pipeline.processInferenceText("Water causes erosion.");
+        try std.testing.expectEqual(@as(usize, 0), duplicate.triplets_integrated);
+        const question = try pipeline.processInferenceText("What causes erosion?\nWhat causes erosion");
+        try std.testing.expectEqual(@as(usize, 0), question.triplets_extracted);
+
+        var cues: [8]InferenceCue = undefined;
+        const answers = try pipeline.findInferenceCues("What causes erosion?", &cues);
+        try std.testing.expectEqual(@as(usize, 1), answers.len);
+        try std.testing.expectEqualStrings("Water", answers[0].text);
+
+        const previous = pipeline.knowledge_index.queryBySubject("Water")[0];
+        const previous_block = previous.memory_block.?;
+        try std.testing.expect(kernel.readMemory(previous_block) != null);
+        const weaker = try pipeline.processStructuredDataStream("Water,prevents,erosion,0.55");
+        try std.testing.expectEqual(@as(usize, 0), weaker.triplets_integrated);
+
+        const stronger = try pipeline.processStructuredDataStream("Water,prevents,erosion,0.98");
+        try std.testing.expectEqual(@as(usize, 1), stronger.triplets_integrated);
+        try std.testing.expectEqual(@as(usize, 3), pipeline.getKnowledgeGraphSize());
+        try std.testing.expect(kernel.readMemory(previous_block) == null);
+        try std.testing.expectEqual(@as(usize, 1), graph.getEdgesConst(&entityGraphId("Water"), &entityGraphId("erosion")).?.len);
+    }
+
+    var kernel = ChaosCoreKernel.init(allocator);
+    defer kernel.deinit();
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+    var pipeline = try CREVPipeline.init(allocator, &kernel);
+    defer pipeline.deinit();
+    try pipeline.attachGraph(&graph);
+    try pipeline.openKnowledgeStore(path, null);
+    try std.testing.expectEqual(@as(usize, 3), pipeline.getKnowledgeGraphSize());
+    const duplicate = try pipeline.processInferenceText("Budapest is a city.");
+    try std.testing.expectEqual(@as(usize, 0), duplicate.triplets_integrated);
+
+    var cues: [8]InferenceCue = undefined;
+    const answers = try pipeline.findInferenceCues("What prevents erosion?", &cues);
+    try std.testing.expectEqual(@as(usize, 1), answers.len);
+    try std.testing.expectEqualStrings("Water", answers[0].text);
+    try std.testing.expectEqual(@as(usize, 0), (try pipeline.findInferenceCues("What causes erosion?", &cues)).len);
+}
+
+test "inference ingestion and lookup invoke their hooks" {
+    const allocator = std.testing.allocator;
+    const Observer = struct {
+        starts: usize = 0,
+        integrations: usize = 0,
+        queries: usize = 0,
+        results: usize = 0,
+
+        fn beforeProcess(context: *anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (text.len != 0) self.starts += 1;
+        }
+
+        fn afterProcess(context: *anyopaque, result: *PipelineResult) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.integrations += result.triplets_integrated;
+        }
+
+        fn beforeQuery(context: *anyopaque, _: ?[]const u8, relation: ?[]const u8, _: ?[]const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (relation) |name| {
+                if (std.mem.eql(u8, name, "causes")) self.queries += 1;
+            }
+        }
+
+        fn afterQuery(context: *anyopaque, count: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.results += count;
+        }
+    };
+
+    var kernel = ChaosCoreKernel.init(allocator);
+    defer kernel.deinit();
+    var pipeline = try CREVPipeline.init(allocator, &kernel);
+    defer pipeline.deinit();
+
+    var observer = Observer{};
+    try pipeline.registerInferenceHook(.{
+        .context = &observer,
+        .pre_process = Observer.beforeProcess,
+        .post_process = Observer.afterProcess,
+        .pre_query = Observer.beforeQuery,
+        .post_query = Observer.afterQuery,
+    });
+
+    _ = try pipeline.processInferenceText("Water causes erosion.");
+    var cues: [2]InferenceCue = undefined;
+    const answers = try pipeline.findInferenceCues("What causes erosion?", &cues);
+    try std.testing.expectEqualStrings("Water", answers[0].text);
+    try std.testing.expectEqual(@as(usize, 1), observer.starts);
+    try std.testing.expectEqual(@as(usize, 1), observer.integrations);
+    try std.testing.expectEqual(@as(usize, 1), observer.queries);
+    try std.testing.expectEqual(@as(usize, 1), observer.results);
+}
+
+test "failed knowledge save rolls back every index and can be retried" {
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(directory);
+    const path = try std.fs.path.join(allocator, &.{ directory, "knowledge.json" });
+    defer allocator.free(path);
+
+    var kernel = ChaosCoreKernel.init(allocator);
+    defer kernel.deinit();
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+    var pipeline = try CREVPipeline.init(allocator, &kernel);
+    defer pipeline.deinit();
+    try pipeline.attachGraph(&graph);
+    try pipeline.openKnowledgeStore(path, null);
+
+    try temporary.dir.makeDir("knowledge.json");
+    try std.testing.expectError(error.IsDir, pipeline.processInferenceText("The Eiffel Tower is located in Paris."));
+    try std.testing.expectEqual(@as(usize, 0), pipeline.getKnowledgeGraphSize());
+    try std.testing.expectEqual(@as(usize, 0), pipeline.triplet_buffer.getSize());
+    try std.testing.expectEqual(@as(usize, 0), pipeline.entity_statistics.count());
+    try std.testing.expectEqual(@as(usize, 0), pipeline.relation_statistics.count());
+    try std.testing.expectEqual(@as(usize, 0), graph.nodes.count());
+    try std.testing.expectEqual(@as(usize, 0), graph.edges.count());
+    try std.testing.expectEqual(@as(usize, 0), kernel.storage.storage.count());
+
+    try temporary.dir.deleteDir("knowledge.json");
+    const result = try pipeline.processInferenceText("The Eiffel Tower is located in Paris.");
+    try std.testing.expectEqual(@as(usize, 1), result.triplets_integrated);
+    const relations = pipeline.knowledge_index.queryBySubject("The Eiffel Tower");
+    try std.testing.expectEqual(@as(usize, 1), relations.len);
+    try std.testing.expectEqualStrings("located_in", relations[0].relation);
+}

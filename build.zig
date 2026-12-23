@@ -232,6 +232,17 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&semantic_check_obj.step);
     check_step.dependOn(&distributed_check_obj.step);
 
+    const crev_tests = b.addTest(.{
+        .name = "crev-tests",
+        .root_source_file = b.path("src/test_root_crev.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    crev_tests.root_module.addOptions("build_options", build_options);
+    const run_crev_tests = b.addRunArtifact(crev_tests);
+    const test_crev_step = b.step("test-crev", "Test CREV integration, recovery, and persistence");
+    test_crev_step.dependOn(&run_crev_tests.step);
+
     const rsf_substrate_tests = b.addTest(.{
         .name = "rsf-substrate-tests",
         .root_source_file = b.path("src/tests/rsf_substrate_test.zig"),

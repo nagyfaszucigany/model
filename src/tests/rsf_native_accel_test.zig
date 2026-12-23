@@ -226,7 +226,9 @@ test "Futhark training handles masked ranks and updates both optimizer states" {
     const lengths = [_]usize{ 3, 0 };
     var input = try embedding.forwardPadded(&tokens, &lengths, 3);
     defer input.deinit();
-    var target = try embedding.forwardPadded(&predictions, &lengths, 3);
+    var frozen = try jaide.accel.FrozenEmbedding.initFromTrainableMaster(&embedding);
+    defer frozen.deinit();
+    var target = try frozen.forwardPadded(&predictions, &lengths, 3);
     defer target.deinit();
     {
         var empty = try model.fusedTrainingStep(&input, &target, &.{ 0, 0 }, true, 0, 1, 1, -0.001);

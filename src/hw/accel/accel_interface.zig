@@ -4593,6 +4593,7 @@ pub const FrozenEmbedding = struct {
             .scratch_positions_cap = 0,
         };
         try frozen.checkInvariantsWithOwnerUnlocked(owner);
+        owner.retain();
         return frozen;
     }
 
