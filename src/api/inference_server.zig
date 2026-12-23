@@ -35,6 +35,7 @@ const checkpoint_schema = @import("../distributed/checkpoint_envelope.zig");
 
 const RESERVED_TOKEN_COUNT: usize = 4;
 const DISTRIBUTED_CHECKPOINT_MAGIC = checkpoint_schema.MAGIC;
+const ngram_filter = @import("ngram_filter.zig");
 const context_embedding = @import("../core/context_embedding.zig");
 const MAX_DISTRIBUTED_CHECKPOINT_FILE_SIZE: u64 = 1 << 40;
 const MAX_DISTRIBUTED_MODEL_DIM: u64 = 1 << 20;
@@ -429,6 +430,7 @@ const RateLimiter = struct {
 pub const InferenceRequest = struct {
     text: []const u8,
     max_tokens: ?usize = null,
+    no_repeat_ngram_size: usize = ngram_filter.default_size,
     return_embeddings: bool = false,
 
     pub fn fromJson(allocator: Allocator, json: []const u8) !InferenceRequest {
@@ -441,6 +443,7 @@ pub const InferenceRequest = struct {
         const text_val = root.object.get("text") orelse return error.MissingTextField;
         if (text_val != .string) return error.InvalidTextField;
 
+        const no_repeat_ngram_size = try ngram_filter.parse(root);
         var max_tokens: ?usize = null;
         if (root.object.get("max_tokens")) |mt| {
             if (mt != .null) {
@@ -458,6 +461,7 @@ pub const InferenceRequest = struct {
         return InferenceRequest{
             .text = try allocator.dupe(u8, text_val.string),
             .max_tokens = max_tokens,
+            .no_repeat_ngram_size = no_repeat_ngram_size,
             .return_embeddings = return_embeddings,
         };
     }
@@ -1228,7 +1232,7 @@ pub const InferenceServer = struct {
             return;
         };
         defer guidance.deinit(allocator);
-        const generated_tokens = self.generateTokens(allocator, final_tokens, max_new_tokens, &guidance) catch {
+        const generated_tokens = self.generateTokens(allocator, final_tokens, max_new_tokens, request.no_repeat_ngram_size, &guidance) catch {
             try sendError(http, allocator, "Generation failed", .internal_server_error);
             return;
         };
@@ -1405,7 +1409,7 @@ pub const InferenceServer = struct {
                 continue;
             };
             defer guidance.deinit(allocator);
-            const generated_tokens = self.generateTokens(allocator, tokens.items, max_gen_tokens, &guidance) catch {
+            const generated_tokens = self.generateTokens(allocator, tokens.items, max_gen_tokens, batch_req.no_repeat_ngram_size, &guidance) catch {
                 try writer.writeAll("{\"error\":\"Generation failed\"}");
                 continue;
             };
@@ -1480,6 +1484,7 @@ pub const InferenceServer = struct {
         allocator: Allocator,
         prompt_tokens: []const u32,
         max_count: usize,
+        no_repeat_ngram_size: usize,
         guidance: *const KnowledgeGuidance,
     ) ![]u32 {
         const state = self.state.?;
@@ -1493,6 +1498,9 @@ pub const InferenceServer = struct {
         var prefix: [context_embedding.order]u32 = undefined;
         var count = @min(prefix.len, prompt_tokens.len);
         @memcpy(prefix[0..count], prompt_tokens[prompt_tokens.len - count ..]);
+        const filter_active = no_repeat_ngram_size > 0 and no_repeat_ngram_size < max_count;
+        const blocked = try allocator.alloc(bool, if (filter_active) embedding.vocab_size else 0);
+        defer allocator.free(blocked);
         const original = try allocator.alloc(f32, embedding.dim);
         defer allocator.free(original);
         for (0..max_count) |_| {
@@ -1510,8 +1518,12 @@ pub const InferenceServer = struct {
             }
 
             const support = guidance.nextTokenSupport(generated.items);
-            const next_token = try self.selectTokenFromFlowState(tensor.data, &support);
-            if (next_token == 0) return error.NoValidTokenCandidate;
+            if (filter_active) ngram_filter.mark(blocked, generated.items, no_repeat_ngram_size);
+            const next_token = try self.selectTokenFromFlowState(tensor.data, &support, blocked);
+            if (next_token == 0) {
+                if (filter_active and std.mem.allEqual(bool, blocked[RESERVED_TOKEN_COUNT..], true)) break;
+                return error.NoValidTokenCandidate;
+            }
             try generated.append(next_token);
             if (count == prefix.len) {
                 std.mem.copyForwards(u32, prefix[0 .. count - 1], prefix[1..]);
@@ -1580,7 +1592,7 @@ pub const InferenceServer = struct {
         return max_drift <= tolerance;
     }
 
-    fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32, support: *const TokenSupport) !u32 {
+    fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32, support: *const TokenSupport, blocked: []const bool) !u32 {
         if (self.state.?.embedding == null) return 0;
         const source = &self.state.?.embedding.?;
         const width = source.dim;
@@ -1602,6 +1614,7 @@ pub const InferenceServer = struct {
 
         var token_index: usize = RESERVED_TOKEN_COUNT;
         while (token_index < source.vocab_size) : (token_index += 1) {
+            if (blocked.len != 0 and blocked[token_index]) continue;
             const row_start = token_index * width;
             const row_end = row_start + width;
             const weights = self.state.?.frozen_target orelse source.weight.data;
@@ -1678,6 +1691,7 @@ pub const InferenceServer = struct {
 pub const BatchInferenceRequest = struct {
     texts: [][]const u8,
     max_tokens: ?usize = null,
+    no_repeat_ngram_size: usize = ngram_filter.default_size,
     return_embeddings: bool = false,
 
     pub fn fromJson(allocator: Allocator, json: []const u8) !BatchInferenceRequest {
@@ -1706,6 +1720,7 @@ pub const BatchInferenceRequest = struct {
             texts[n] = try allocator.dupe(u8, texts_array.array.items[n].string);
         }
 
+        const no_repeat_ngram_size = try ngram_filter.parse(root);
         var max_tokens: ?usize = null;
         if (root.object.get("max_tokens")) |mt| {
             if (mt != .null) {
@@ -1723,6 +1738,7 @@ pub const BatchInferenceRequest = struct {
         return BatchInferenceRequest{
             .texts = texts,
             .max_tokens = max_tokens,
+            .no_repeat_ngram_size = no_repeat_ngram_size,
             .return_embeddings = return_embeddings,
         };
     }
