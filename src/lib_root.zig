@@ -1,3 +1,4 @@
+pub const context_embedding = @import("core/context_embedding.zig");
 pub const types = @import("core/types.zig");
 pub const tensor = @import("core/tensor.zig");
 pub const learned_embedding = @import("core/learned_embedding.zig");

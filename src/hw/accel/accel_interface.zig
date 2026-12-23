@@ -1,6 +1,7 @@
 const std = @import("std");
 const cuda = @import("cuda_bindings.zig");
 const futhark = @import("futhark_bindings.zig");
+const context_embedding = @import("../../core/context_embedding.zig");
 const core_tensor = @import("../../core/tensor.zig");
 const core_memory = @import("../../core/memory.zig");
 const types = @import("../../core/types.zig");
@@ -3705,6 +3706,7 @@ pub const embedding_scratch_initial_lengths: usize = 256;
 pub const embedding_scratch_initial_positions: usize = 1024;
 
 pub const EmbeddingAccelerator = struct {
+    contextual: bool = false,
     owner: ?*ContextOwner,
     allocator: std.mem.Allocator,
     weight: FutharkArray2DF16,
@@ -3965,7 +3967,20 @@ pub const EmbeddingAccelerator = struct {
         return self.scratch_positions_buf[0..count];
     }
 
-    fn convertTokensUnlocked(self: *Self, tokens: []const u32) AccelError![]i64 {
+    fn convertTokensUnlocked(self: *Self, tokens: []const u32, sequence_length: usize) AccelError![]i64 {
+        if (self.contextual) {
+            const order = context_embedding.order;
+            if (self.dim % order != 0 or sequence_length == 0) return AccelError.InvalidDimensions;
+            const target = try self.ensureScratchTokensUnlocked(try checkedElementCount2(tokens.len, order));
+            for (tokens, 0..) |token, i| {
+                if (token >= self.vocab_size) return AccelError.InvalidToken;
+                const prefix = tokens[i - i % sequence_length .. i + 1];
+                for (context_embedding.rows(prefix, self.vocab_size), 0..) |row, block| {
+                    target[i * order + block] = try checkedSigned(row * order + block);
+                }
+            }
+            return target;
+        }
         const target = try self.ensureScratchTokensUnlocked(tokens.len);
         for (tokens, target) |token, *slot| {
             if (@as(usize, token) >= self.vocab_size) return AccelError.InvalidToken;
@@ -4006,7 +4021,7 @@ pub const EmbeddingAccelerator = struct {
         defer owner.unlock();
         try self.checkInvariantsWithOwnerUnlocked(owner);
 
-        const token_i64s = try self.convertTokensUnlocked(tokens);
+        const token_i64s = try self.convertTokensUnlocked(tokens, sequence_length);
         const lengths_i64 = try self.convertLengthsUnlocked(sequence_lengths, sequence_length);
         const positions_i64 = try self.convertPositionsUnlocked(sequence_length);
 
@@ -4019,7 +4034,8 @@ pub const EmbeddingAccelerator = struct {
 
         const handle = try owner.requireHandleUnlocked();
         var output: ?*futhark.struct_futhark_f16_3d = null;
-        const rc = futhark.futhark_entry_embedding_forward_padded(
+        const run = if (self.contextual) &futhark.futhark_entry_embedding_context_forward else &futhark.futhark_entry_embedding_forward_padded;
+        const rc = run(
             handle,
             &output,
             token_array.arr,
@@ -4054,7 +4070,7 @@ pub const EmbeddingAccelerator = struct {
         try self.checkInvariantsWithOwnerUnlocked(owner);
         try gradient_output.requireLiveUnlocked();
 
-        const token_i64s = try self.convertTokensUnlocked(tokens);
+        const token_i64s = try self.convertTokensUnlocked(tokens, gradient_output.dim1);
         const lengths_i64 = try self.convertLengthsUnlocked(sequence_lengths, gradient_output.dim1);
 
         var token_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, token_i64s);
@@ -4067,7 +4083,8 @@ pub const EmbeddingAccelerator = struct {
         var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions);
         defer position_array.deinitUnlocked();
         var new_gradient: ?*futhark.struct_futhark_f32_2d = null;
-        const rc = futhark.futhark_entry_embedding_backward_padded(
+        const run = if (self.contextual) &futhark.futhark_entry_embedding_context_backward else &futhark.futhark_entry_embedding_backward_padded;
+        const rc = run(
             handle,
             &new_gradient,
             token_array.arr,

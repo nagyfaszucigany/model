@@ -2,6 +2,16 @@ const std = @import("std");
 
 pub const MAGIC = [8]u8{ 'J', 'A', 'I', 'D', 'E', 'C', 'K', 'P' };
 pub const VERSION: u32 = 7;
+pub const CONTEXT_VERSION: u32 = 8;
+
+pub fn supportedVersion(version: u32) bool {
+    return version == VERSION or version == CONTEXT_VERSION;
+}
+
+pub fn validContext(version: u32, dim: u64, frozen: bool) bool {
+    return version == VERSION or (version == CONTEXT_VERSION and dim % @import("../core/context_embedding.zig").order == 0 and frozen);
+}
+
 pub const ENDIAN_MARKER: u32 = 0x01020304;
 pub const TRAILER: u32 = 0xDEADBEEF;
 

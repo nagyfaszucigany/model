@@ -291,3 +291,53 @@ test "independent target embeddings are deterministic and survive export" {
         try std.testing.expect(differs);
     }
 }
+
+test "contextual embedding agrees with inference and scatters exact gradients within each sequence" {
+    const allocator = std.testing.allocator;
+    var model = try jaide.accel.RSFAccelerator.initMultiLayerWithSeed(8, 2, allocator, true, 431);
+    defer model.deinit();
+    var embedding = try jaide.accel.EmbeddingAccelerator.init(allocator, &model.ctx, 23, 8, 17);
+    defer embedding.deinit();
+    embedding.contextual = true;
+    const tokens = [_]u32{ 4, 5, 6, 7, 8, 6, 4, 9, 6, 7, 8, 0 };
+    const lengths = [_]usize{ 6, 5 };
+    const data = try embedding.weight.valuesFlat(allocator);
+    defer allocator.free(data);
+    var source: [23 * 8]f32 = undefined;
+    for (data, &source) |value, *out| out.* = value;
+    var input = try embedding.forwardPadded(&tokens, &lengths, 6);
+    defer input.deinit();
+    const actual = try input.valuesFlat(allocator);
+    defer allocator.free(actual);
+    var expected_gradient = [_]f32{0} ** (23 * 8);
+    var values: [12 * 8]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @floatFromInt(i + 1);
+    for (lengths, 0..) |length, b| {
+        for (0..6) |t| {
+            const offset = (b * 6 + t) * 8;
+            var expected = [_]f32{0} ** 8;
+            if (t < length) {
+                const prefix = tokens[b * 6 ..][0 .. t + 1];
+                try jaide.context_embedding.gather(&expected, &source, prefix);
+                for (jaide.context_embedding.rows(prefix, 23), 0..) |row, block| {
+                    for (0..2) |k| {
+                        const col = block * 2 + k;
+                        expected_gradient[row * 8 + col] += values[offset + col];
+                    }
+                }
+            }
+            for (expected, actual[offset..][0..8]) |value, found| try std.testing.expectEqual(value, @as(f32, found));
+        }
+    }
+    try std.testing.expectEqualSlices(f16, actual[0..8], actual[48..56]);
+    try std.testing.expect(!std.mem.eql(f16, actual[32..40], actual[80..88]));
+    var delta = try jaide.accel.FutharkArray3DF32.newFromFlat(&model.ctx, &values, 2, 6, 8);
+    defer delta.deinit();
+    try embedding.backwardPaddedAccumulate(&tokens, &lengths, &delta);
+    const gradient = try embedding.readGradient(allocator);
+    defer allocator.free(gradient);
+    try std.testing.expectEqualSlices(f32, &expected_gradient, gradient);
+    var row: [8]f32 = undefined;
+    try std.testing.expectError(error.InvalidContextToken, jaide.context_embedding.gather(&row, &source, &.{23}));
+    try std.testing.expectError(error.InvalidContextDimensions, jaide.context_embedding.gather(&row, &source, &.{}));
+}

@@ -209,6 +209,26 @@ entry embedding_backward_padded [n][batch_size][seq_len][dim][vocab_size]
   let values = map (map sanitize_f32) (flatten grad_output)
   in reduce_by_index grad_weight (map2 (+)) (replicate dim 0f32) (flatten indices) values
 
+entry embedding_context_forward [n][batch][seq][vocab][dim]
+  (tokens: [n]i64) (lengths: [batch]i64) (_positions: [seq]i64)
+  (weight: [vocab][dim]f16) : *[batch][seq][dim]f16 =
+  let width = assert (dim % 4 == 0 && n == batch*seq*4) (dim/4)
+  let blocks = unflatten (flatten weight :> [(vocab*4)*width]f16)
+  let ids = embedding_indices tokens (map (*4) lengths) (iota (seq*4)) (vocab*4)
+  let result = map (map (\i -> if i < 0 then replicate width 0f16 else blocks[i])) ids
+  in unflatten (unflatten (flatten (flatten result) :> [(batch*seq)*dim]f16))
+
+entry embedding_context_backward [n][batch][seq][vocab][dim]
+  (tokens: [n]i64) (lengths: [batch]i64) (_positions: [seq]i64)
+  (grad_output: [batch][seq][dim]f32)
+  (grad_weight: *[vocab][dim]f32) : *[vocab][dim]f32 =
+  let width = assert (dim % 4 == 0 && n == batch*seq*4) (dim/4)
+  let blocks = unflatten (flatten grad_weight :> [(vocab*4)*width]f32)
+  let ids = embedding_indices tokens (map (*4) lengths) (iota (seq*4)) (vocab*4)
+  let values = unflatten (map sanitize_f32 (flatten (flatten grad_output)) :> [(batch*(seq*4))*width]f32)
+  let result = reduce_by_index blocks (map2 (+)) (replicate width 0f32) (flatten ids) values
+  in unflatten (flatten result :> [vocab*dim]f32)
+
 let norm64 [n] (x: [n]f64) = f64.sqrt (f64.sum (map (\v -> v*v) x))
 
 let unit_vector [n] (x: [n]f64) (fallback: [n]f64) =

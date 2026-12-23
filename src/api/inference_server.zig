@@ -35,7 +35,7 @@ const checkpoint_schema = @import("../distributed/checkpoint_envelope.zig");
 
 const RESERVED_TOKEN_COUNT: usize = 4;
 const DISTRIBUTED_CHECKPOINT_MAGIC = checkpoint_schema.MAGIC;
-const DISTRIBUTED_CHECKPOINT_VERSION = checkpoint_schema.VERSION;
+const context_embedding = @import("../core/context_embedding.zig");
 const MAX_DISTRIBUTED_CHECKPOINT_FILE_SIZE: u64 = 1 << 40;
 const MAX_DISTRIBUTED_MODEL_DIM: u64 = 1 << 20;
 const MAX_DISTRIBUTED_LAYER_COUNT: u64 = 1 << 20;
@@ -194,7 +194,7 @@ fn checkpointSkipGraph(reader: anytype) !void {
     }
 }
 
-fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_target: *?[]f32) !ModelFormat {
+fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_target: *?[]f32, contextual: *bool) !ModelFormat {
     const file = try checkpointOpenReadFile(path);
     defer file.close();
 
@@ -209,13 +209,15 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_targ
     var magic: [8]u8 = undefined;
     try reader.readNoEof(&magic);
     if (!mem.eql(u8, magic[0..], DISTRIBUTED_CHECKPOINT_MAGIC[0..])) return error.InvalidCheckpointMagic;
-    if (try reader.readInt(u32, .little) != DISTRIBUTED_CHECKPOINT_VERSION) return error.UnsupportedCheckpointVersion;
+    const version = try reader.readInt(u32, .little);
+    if (!checkpoint_schema.supportedVersion(version)) return error.UnsupportedCheckpointVersion;
     if (try reader.readInt(u32, .little) != checkpoint_schema.ENDIAN_MARKER) return error.InvalidCheckpointStructure;
 
     const metadata = checkpoint_schema.readMetadata(&reader) catch |err| switch (err) {
         error.InvalidFloat, error.InvalidBoolean => return error.InvalidCheckpointStructure,
         else => return err,
     };
+    if (!checkpoint_schema.validContext(version, metadata.model_dim, metadata.target_source_frozen)) return error.InvalidCheckpointModel;
     const model_dim_u64 = metadata.model_dim;
     const layer_count_u64 = metadata.layer_count;
     const vocab_size_u64 = metadata.vocab_size;
@@ -318,6 +320,7 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_targ
     _ = reader.inner.readByte() catch |err| {
         if (err != error.EndOfStream) return err;
         model.setMGT(tokenizer_ptr);
+        contextual.* = version == checkpoint_schema.CONTEXT_VERSION;
         frozen_target.* = target_weights;
         return model;
     };
@@ -562,6 +565,7 @@ const LoadedInferenceState = struct {
     model: ?ModelFormat = null,
     ssi: ?SSI = null,
     frozen_target: ?[]f32 = null,
+    contextual: bool = false,
     embedding: ?LearnedEmbedding = null,
     nsir_graph: ?SelfSimilarRelationalGraph = null,
     chaos_kernel: ?ChaosCoreKernel = null,
@@ -710,7 +714,7 @@ pub const InferenceServer = struct {
         errdefer staged.deinit();
 
         staged.model = if (try isDistributedCheckpoint(path))
-            try loadDistributedCheckpoint(self.allocator, path, &staged.frozen_target)
+            try loadDistributedCheckpoint(self.allocator, path, &staged.frozen_target, &staged.contextual)
         else
             try importModel(path, self.allocator);
 
@@ -1224,7 +1228,7 @@ pub const InferenceServer = struct {
             return;
         };
         defer guidance.deinit(allocator);
-        const generated_tokens = self.generateTokens(allocator, final_tokens[final_tokens.len - 1], max_new_tokens, &guidance) catch {
+        const generated_tokens = self.generateTokens(allocator, final_tokens, max_new_tokens, &guidance) catch {
             try sendError(http, allocator, "Generation failed", .internal_server_error);
             return;
         };
@@ -1401,7 +1405,7 @@ pub const InferenceServer = struct {
                 continue;
             };
             defer guidance.deinit(allocator);
-            const generated_tokens = self.generateTokens(allocator, tokens.items[tokens.items.len - 1], max_gen_tokens, &guidance) catch {
+            const generated_tokens = self.generateTokens(allocator, tokens.items, max_gen_tokens, &guidance) catch {
                 try writer.writeAll("{\"error\":\"Generation failed\"}");
                 continue;
             };
@@ -1474,7 +1478,7 @@ pub const InferenceServer = struct {
     fn generateTokens(
         self: *InferenceServer,
         allocator: Allocator,
-        prompt_token: u32,
+        prompt_tokens: []const u32,
         max_count: usize,
         guidance: *const KnowledgeGuidance,
     ) ![]u32 {
@@ -1485,20 +1489,36 @@ pub const InferenceServer = struct {
 
         var generated = std.ArrayList(u32).init(allocator);
         errdefer generated.deinit();
-        var last_token = prompt_token;
+        if (prompt_tokens.len == 0) return error.InvalidInferenceToken;
+        var prefix: [context_embedding.order]u32 = undefined;
+        var count = @min(prefix.len, prompt_tokens.len);
+        @memcpy(prefix[0..count], prompt_tokens[prompt_tokens.len - count ..]);
+        const original = try allocator.alloc(f32, embedding.dim);
+        defer allocator.free(original);
         for (0..max_count) |_| {
-            if (last_token >= embedding.vocab_size) return error.InvalidInferenceToken;
-            const source = embedding.weight.data[@as(usize, last_token) * embedding.dim ..][0..embedding.dim];
-            @memcpy(tensor.data, source);
+            if (state.contextual) {
+                try context_embedding.gather(original, embedding.weight.data, prefix[0..count]);
+            } else {
+                const last_token = prefix[count - 1];
+                if (last_token >= embedding.vocab_size) return error.InvalidInferenceToken;
+                @memcpy(original, embedding.weight.data[@as(usize, last_token) * embedding.dim ..][0..embedding.dim]);
+            }
+            @memcpy(tensor.data, original);
             try state.model.?.rsf.?.forward(&tensor);
-            if (!self.symplecticInversionDriftPasses(allocator, source, source.len, source.len, tensor.data)) {
+            if (!self.symplecticInversionDriftPasses(allocator, original, original.len, original.len, tensor.data)) {
                 return error.InferenceInversionDrift;
             }
 
             const support = guidance.nextTokenSupport(generated.items);
-            last_token = try self.selectTokenFromFlowState(tensor.data, &support);
-            if (last_token == 0) return error.NoValidTokenCandidate;
-            try generated.append(last_token);
+            const next_token = try self.selectTokenFromFlowState(tensor.data, &support);
+            if (next_token == 0) return error.NoValidTokenCandidate;
+            try generated.append(next_token);
+            if (count == prefix.len) {
+                std.mem.copyForwards(u32, prefix[0 .. count - 1], prefix[1..]);
+                count -= 1;
+            }
+            prefix[count] = next_token;
+            count += 1;
         }
         return generated.toOwnedSlice();
     }

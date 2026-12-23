@@ -351,6 +351,25 @@ pub extern "c" fn futhark_entry_embedding_backward_padded(
     grad_weight: ?*const struct_futhark_f32_2d,
 ) c_int;
 
+pub extern "c" fn futhark_entry_embedding_context_forward(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_3d,
+    tokens: ?*const struct_futhark_i64_1d,
+    lengths: ?*const struct_futhark_i64_1d,
+    positions: ?*const struct_futhark_i64_1d,
+    weight: ?*const struct_futhark_f16_2d,
+) c_int;
+
+pub extern "c" fn futhark_entry_embedding_context_backward(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_2d,
+    tokens: ?*const struct_futhark_i64_1d,
+    lengths: ?*const struct_futhark_i64_1d,
+    positions: ?*const struct_futhark_i64_1d,
+    grad_output: ?*const struct_futhark_f32_3d,
+    grad_weight: ?*const struct_futhark_f32_2d,
+) c_int;
+
 pub extern "c" fn futhark_entry_stack_spectral_normalize_exact(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_opaque_tup3_stack_spectral,

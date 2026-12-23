@@ -17,6 +17,7 @@ const sfd = @import("../optimizer/sfd.zig");
 const mmap_dataset = @import("mmap_token_dataset.zig");
 pub const CHECKPOINT_MAGIC = checkpoint_envelope.MAGIC;
 pub const CHECKPOINT_VERSION = checkpoint_envelope.VERSION;
+pub const CONTEXT_VERSION = checkpoint_envelope.CONTEXT_VERSION;
 pub const CHECKPOINT_TRAILER = checkpoint_envelope.TRAILER;
 pub const sfd_fisher_gamma_default: f32 = 0.99;
 pub const sfd_fisher_epsilon_default: f32 = 1e-8;
@@ -723,7 +724,7 @@ pub const DistributedTrainerFuthark = struct {
         if (coordinator.world_size == 0) return TrainerError.InvalidWorldSize;
         if (coordinator.rank >= coordinator.world_size) return TrainerError.InvalidRank;
         if (config.max_line_size == 0) return TrainerError.InvalidMaxLineSize;
-        if (config.checkpoint_version != CHECKPOINT_VERSION) return TrainerError.InvalidCheckpointVersion;
+        if (!checkpoint_envelope.validContext(config.checkpoint_version, model_dim, config.target_source_frozen)) return TrainerError.InvalidCheckpointVersion;
         if (!std.math.isFinite(config.esso_initial_temperature) or config.esso_initial_temperature <= 0.0) return TrainerError.InvalidOptimizerConfiguration;
         if (!std.math.isFinite(config.esso_cooling_rate) or config.esso_cooling_rate <= 0.0 or config.esso_cooling_rate > 1.0) return TrainerError.InvalidOptimizerConfiguration;
         if (config.esso_max_iterations == 0) return TrainerError.InvalidOptimizerConfiguration;
@@ -812,6 +813,7 @@ pub const DistributedTrainerFuthark = struct {
             actual_model_dim,
             config.embedding_seed,
         );
+        gpu_embedding.contextual = config.checkpoint_version == CONTEXT_VERSION;
         var gpu_embedding_committed = false;
         errdefer if (!gpu_embedding_committed) gpu_embedding.deinit();
         var target_source: ?accel.FrozenEmbedding = null;
@@ -900,6 +902,7 @@ pub const DistributedTrainerFuthark = struct {
     fn verifyConfigConsistency(self: *DistributedTrainerFuthark, local_vocab_size: usize) !void {
         if (self.coordinator.world_size <= 1) return;
         const config_values = [_]u64{
+            self.config.checkpoint_version,
             @as(u32, @bitCast(self.learning_rate)),
             @as(u32, @bitCast(self.momentum)),
             self.config.optimizer_warmup_steps,
@@ -2241,7 +2244,7 @@ pub const DistributedTrainerFuthark = struct {
         std.debug.print("Checkpoint saved to {s} at step {d}\n", .{ path, snapshot.global_step });
     }
     pub fn writeCheckpointSnapshotFile(snapshot: *const CheckpointSnapshot, path: []const u8) !void {
-        if (snapshot.checkpoint_version != CHECKPOINT_VERSION or snapshot.model_dim == 0 or snapshot.model_dim % 2 != 0 or
+        if (!checkpoint_envelope.validContext(snapshot.checkpoint_version, snapshot.model_dim, snapshot.target_source_frozen) or snapshot.model_dim == 0 or snapshot.model_dim % 2 != 0 or
             snapshot.num_layers == 0 or snapshot.vocab_size == 0 or snapshot.local_batch_size == 0 or snapshot.tokenizer_data.len == 0)
             return TrainerError.CheckpointCorrupted;
         const rsf_rows = try std.math.mul(usize, snapshot.model_dim / 2, snapshot.num_layers);
@@ -2402,7 +2405,9 @@ pub const DistributedTrainerFuthark = struct {
         if (length < 16) return TrainerError.CheckpointCorrupted;
         const raw_data = try std.posix.mmap(null, length, std.posix.PROT.READ, .{ .TYPE = .PRIVATE }, file.handle, 0);
         defer std.posix.munmap(raw_data);
-        const checkpoint_payload = checkpoint_envelope.validate(raw_data, CHECKPOINT_MAGIC, CHECKPOINT_VERSION) catch |err| switch (err) {
+        const file_version = std.mem.readInt(u32, raw_data[8..12], .little);
+        if (!checkpoint_envelope.supportedVersion(file_version)) return TrainerError.CheckpointVersionMismatch;
+        const checkpoint_payload = checkpoint_envelope.validate(raw_data, CHECKPOINT_MAGIC, file_version) catch |err| switch (err) {
             error.Truncated, error.ChecksumMismatch, error.EndiannessMismatch => return TrainerError.CheckpointCorrupted,
             error.MagicMismatch => return TrainerError.CheckpointMagicMismatch,
             error.VersionMismatch => return TrainerError.CheckpointVersionMismatch,
@@ -2413,12 +2418,13 @@ pub const DistributedTrainerFuthark = struct {
         try reader.readNoEof(magic_buf[0..]);
         if (!std.mem.eql(u8, magic_buf[0..], CHECKPOINT_MAGIC[0..])) return TrainerError.CheckpointMagicMismatch;
         const version = try reader.readInt(u32, .little);
-        if (version != CHECKPOINT_VERSION) return TrainerError.CheckpointVersionMismatch;
+        if (version != file_version) return TrainerError.CheckpointVersionMismatch;
         if (try reader.readInt(u32, .little) != checkpoint_envelope.ENDIAN_MARKER) return TrainerError.CheckpointCorrupted;
         const metadata = checkpoint_envelope.readMetadata(reader) catch |err| switch (err) {
             error.InvalidFloat, error.InvalidBoolean => return TrainerError.CheckpointCorrupted,
             else => return err,
         };
+        if (!checkpoint_envelope.validContext(version, metadata.model_dim, metadata.target_source_frozen)) return TrainerError.InvalidCheckpointVersion;
         const saved_global_step = metadata.global_step;
         const saved_model_dim = std.math.cast(usize, metadata.model_dim) orelse return TrainerError.ModelDimMismatch;
         const saved_num_layers = std.math.cast(usize, metadata.layer_count) orelse return TrainerError.NumLayersMismatch;
@@ -2616,6 +2622,7 @@ pub const DistributedTrainerFuthark = struct {
                 pending_emb_dim,
                 master,
             );
+            loaded_gpu_embedding.?.contextual = version == CONTEXT_VERSION;
             try loaded_gpu_embedding.?.setOptimizerState(
                 master,
                 pending_emb_momentum orelse return TrainerError.CheckpointCorrupted,
@@ -2673,6 +2680,7 @@ pub const DistributedTrainerFuthark = struct {
         self.learning_rate = saved_learning_rate;
         self.momentum = saved_momentum;
         self.global_step = saved_global_step;
+        self.config.checkpoint_version = version;
         self.config.learning_rate = saved_learning_rate;
         self.config.momentum = saved_momentum;
         self.config.fisher_gamma = saved_fisher_gamma;
