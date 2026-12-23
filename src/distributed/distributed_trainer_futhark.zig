@@ -821,7 +821,7 @@ pub const DistributedTrainerFuthark = struct {
         };
         if (config.target_source_frozen) {
             std.debug.print("[Trainer] allocating frozen target embeddings f16-only\n", .{});
-            target_source = try accel.FrozenEmbedding.initFromTrainableMaster(&gpu_embedding);
+            target_source = try accel.FrozenEmbedding.initIndependent(&accelerator_ptr.ctx, allocator, vocab_size_init, actual_model_dim, config.embedding_seed);
         }
         std.debug.print("[Trainer] model buffers ready\n", .{});
         const nsir_graph_ptr = try allocator.create(SelfSimilarRelationalGraph);
@@ -1612,7 +1612,7 @@ pub const DistributedTrainerFuthark = struct {
         self: *DistributedTrainerFuthark,
         flat_input_tokens: []const u32,
         real_sequence_lengths: []const usize,
-        input_delta: *FutharkArray3DF16,
+        input_delta: *accel.FutharkArray3DF32,
     ) !void {
         if (self.gpu_embedding == null or flat_input_tokens.len == 0) return;
         const embedding = &self.gpu_embedding.?;

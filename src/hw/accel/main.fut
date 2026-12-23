@@ -203,10 +203,10 @@ entry embedding_forward_padded [n][batch_size][seq_len][vocab_size][dim]
 
 entry embedding_backward_padded [n][batch_size][seq_len][dim][vocab_size]
   (tokens: [n]i64) (lengths: [batch_size]i64) (positions: [seq_len]i64)
-  (grad_output: [batch_size][seq_len][dim]f16)
+  (grad_output: [batch_size][seq_len][dim]f32)
   (grad_weight: *[vocab_size][dim]f32) : *[vocab_size][dim]f32 =
   let indices = embedding_indices tokens lengths positions vocab_size
-  let values = map (map (\v -> sanitize_f32 (f32.f16 v))) (flatten grad_output)
+  let values = map (map sanitize_f32) (flatten grad_output)
   in reduce_by_index grad_weight (map2 (+)) (replicate dim 0f32) (flatten indices) values
 
 let norm64 [n] (x: [n]f64) = f64.sqrt (f64.sum (map (\v -> v*v) x))
@@ -468,8 +468,8 @@ let scale_gradients [l][h] (factor: f32) (values: [l][h][2]f64) =
   map (map (map (\v -> finite32 (v * f64.f32 factor)))) values
 
 let padded_delta [k][d] (batch: i64) (seq: i64) (indices: [k]i64) (values: [k][d]f32) =
-  let dest = replicate (batch*seq) (replicate d 0f16)
-  in unflatten (scatter dest indices (map (map to_half) values)) :> [batch][seq][d]f16
+  let dest = replicate (batch*seq) (replicate d 0f32)
+  in unflatten (scatter dest indices values) :> [batch][seq][d]f32
 
 entry rsf_stack_backward_gradients_fused [batch_size][seq_len][half][num_layers]
   (final_outputs: [batch_size][seq_len][half*2]f16)
@@ -488,7 +488,7 @@ entry rsf_stack_backward_gradients_fused [batch_size][seq_len][half][num_layers]
   (diffusion: bool)
   (radix: i64) (block: i64) (stages: i64)
   : (*[num_layers][half][2]f32, *[num_layers][half][2]f32,
-     *[batch_size][seq_len][half*2]f16,
+     *[batch_size][seq_len][half*2]f32,
      f32, f32, f32) =
   let p = assert (reconstruction_alpha >= 0 && forward_scale >= 0 && gradient_scale >= 0)
           (flow_config clip_min clip_max diffusion radix block stages)
@@ -527,7 +527,7 @@ entry rsf_stack_midpoint_fused [batch_size][seq_len][half][num_layers]
   (gradient_scale: f32)
   (radix: i64) (block: i64) (stages: i64)
   : (*[num_layers][half][2]f32, *[num_layers][half][2]f32,
-     *[batch_size][seq_len][half*2]f16,
+     *[batch_size][seq_len][half*2]f32,
      f32, f32, f32) =
   let p = flow_config clip_min clip_max diffusion radix block stages
   let split = num_layers/2

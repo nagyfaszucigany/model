@@ -186,6 +186,21 @@ class AcceleratedNumerics(unittest.TestCase):
                                  weights, weights, True, 1, -5, 5, 1, 1, 0, False, 1, 2, 1)
             self.close(result, [weights, weights, t, 0, 0, 0])
 
+    def test_sub_half_delta_survives_embedding_reduction(self):
+        scale = 2 ** -27
+        w = [[[0, 0]]]
+        x = [[[1, 0], [1, 0], [1, 0]]]
+        y = [[[1, 1], [1, 1], [1, 1]]]
+        target = [[[0, 0], [0, 0], [0, 0]]]
+        _, _, delta, _, _, _ = self.invoke(
+            "rsf_stack_backward_gradients_fused", y, target, x, [2], w, w,
+            True, 1, -5, 5, 0, scale, 0, False, 1, 2, 1)
+        expected = scale / math.sqrt(2)
+        self.close(delta, [[[expected, 0], [expected, 0], [0, 0]]], 1e-13)
+        gradient, = self.invoke("embedding_backward_padded", [1, 1, 0], [2],
+                                [0, 1, 2], delta, [[0, 0], [0, 0]])
+        self.close(gradient, [[0, 0], [2 * expected, 0]], 1e-13)
+
     def test_saturated_residual(self):
         w = [[[0, 0]]]
         result = self.invoke("rsf_stack_backward_gradients_fused", [[[200, -200]]], [[[0, 0]]],

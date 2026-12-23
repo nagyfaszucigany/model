@@ -259,3 +259,35 @@ test "Futhark training handles masked ranks and updates both optimizer states" {
     defer allocator.free(cleared);
     for (cleared) |value| try std.testing.expectEqual(@as(f32, 0), value);
 }
+
+test "independent target embeddings are deterministic and survive export" {
+    const allocator = std.testing.allocator;
+    var model = try jaide.accel.RSFAccelerator.initMultiLayerWithSeed(8, 2, allocator, true, 431);
+    defer model.deinit();
+    var embedding = try jaide.accel.EmbeddingAccelerator.init(allocator, &model.ctx, 6, 8, 17);
+    defer embedding.deinit();
+    var target = try jaide.accel.FrozenEmbedding.initIndependent(&model.ctx, allocator, 6, 8, 17);
+    defer target.deinit();
+    var second = try jaide.accel.FrozenEmbedding.initIndependent(&model.ctx, allocator, 6, 8, 17);
+    defer second.deinit();
+    const weights = try target.exportAsF32(allocator);
+    defer allocator.free(weights);
+    const repeated = try second.exportAsF32(allocator);
+    defer allocator.free(repeated);
+    try std.testing.expectEqualSlices(f32, weights, repeated);
+    var restored = try jaide.accel.FrozenEmbedding.initFromMasterWeights(&model.ctx, allocator, 6, 8, weights);
+    defer restored.deinit();
+    const roundtrip = try restored.exportAsF32(allocator);
+    defer allocator.free(roundtrip);
+    try std.testing.expectEqualSlices(f32, weights, roundtrip);
+    const source = try embedding.weight.valuesFlat(allocator);
+    defer allocator.free(source);
+    for (0..6) |row| {
+        var differs = false;
+        for (0..8) |col| {
+            const index = row * 8 + col;
+            if (@as(f32, source[index]) != weights[index]) differs = true;
+        }
+        try std.testing.expect(differs);
+    }
+}

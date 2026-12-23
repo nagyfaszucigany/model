@@ -178,12 +178,12 @@ pub fn estimate(config: EstimateConfig) MemoryError!Estimate {
     try out.add("batch_input_embeddings_f16", act, false);
     try out.add("batch_target_embeddings_f16", act, false);
     try out.add("batch_final_outputs_f16", act, false);
-    try out.add("batch_input_delta_f16", act, false);
+    try out.add("batch_input_delta_f32", try mulU64(act, 2), false);
     try out.add("batch_tokens_i64", try bytesOf(rows, 8), false);
     try out.add("batch_lengths_i64", try bytesOf(@intCast(config.batch_size), 8), false);
     const replay_bytes = try mulU64(act, 8);
     try out.add("rsf_four_layer_replay_f32", replay_bytes, false);
-    out.activation_bytes = try addU64(try mulU64(act, 4), replay_bytes);
+    out.activation_bytes = try addU64(try mulU64(act, 5), replay_bytes);
 
     if (config.world_size > 1) {
         try out.add("nccl_rsf_grad_buffers", two_f32, false);

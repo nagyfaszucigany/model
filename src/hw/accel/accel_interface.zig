@@ -2039,7 +2039,7 @@ pub const FusedStepState = enum {
 
 fn freeFusedTupleUnlocked(owner: *ContextOwner, tuple: *futhark.struct_futhark_opaque_tup6_fused_stack_gradients) void {
     if (owner.requireHandleUnlocked()) |handle| {
-        _ = futhark.futhark_free_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32(handle, tuple);
+        _ = futhark.futhark_free_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(handle, tuple);
     } else |_| {}
 }
 
@@ -2059,7 +2059,7 @@ pub const FusedStepResult = struct {
     owner: ?*ContextOwner,
     stack_gradient_s: FutharkArray3DF32,
     stack_gradient_t: FutharkArray3DF32,
-    input_delta: FutharkArray3DF16,
+    input_delta: FutharkArray3DF32,
     pending: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients,
     state: FusedStepState,
     scalars: FusedStepScalars,
@@ -2073,7 +2073,7 @@ pub const FusedStepResult = struct {
         owner: *ContextOwner,
         gradient_s: *futhark.struct_futhark_f32_3d,
         gradient_t: *futhark.struct_futhark_f32_3d,
-        delta: *futhark.struct_futhark_f16_3d,
+        delta: *futhark.struct_futhark_f32_3d,
         tuple: *futhark.struct_futhark_opaque_tup6_fused_stack_gradients,
         layers: usize,
         half: usize,
@@ -2087,7 +2087,7 @@ pub const FusedStepResult = struct {
             .owner = owner,
             .stack_gradient_s = FutharkArray3DF32.adoptUnlocked(owner, gradient_s, layers, half, columns),
             .stack_gradient_t = FutharkArray3DF32.adoptUnlocked(owner, gradient_t, layers, half, columns),
-            .input_delta = FutharkArray3DF16.adoptUnlocked(owner, delta, batch, time, features),
+            .input_delta = FutharkArray3DF32.adoptUnlocked(owner, delta, batch, time, features),
             .pending = tuple,
             .state = .pending,
             .scalars = .{ .loss = 0.0, .reconstruction_loss = 0.0, .logdet_mean = 0.0 },
@@ -2128,9 +2128,9 @@ pub const FusedStepResult = struct {
         var loss: f32 = 0.0;
         var reconstruction: f32 = 0.0;
         var logdet: f32 = 0.0;
-        const p3 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_3(handle, &loss, tuple);
-        const p4 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_4(handle, &reconstruction, tuple);
-        const p5 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_5(handle, &logdet, tuple);
+        const p3 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_3(handle, &loss, tuple);
+        const p4 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_4(handle, &reconstruction, tuple);
+        const p5 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_5(handle, &logdet, tuple);
         const sync_status = owner.syncContextUnlocked();
         freeFusedTupleUnlocked(owner, tuple);
         self.pending = null;
@@ -2823,14 +2823,14 @@ pub const RSFAccelerator = struct {
 
         var gradient_s: ?*futhark.struct_futhark_f32_3d = null;
         var gradient_t: ?*futhark.struct_futhark_f32_3d = null;
-        var delta: ?*futhark.struct_futhark_f16_3d = null;
-        const p0 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
-        const p1 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
-        const p2 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_2(handle, &delta, pending_tuple);
+        var delta: ?*futhark.struct_futhark_f32_3d = null;
+        const p0 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
+        const p1 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
+        const p2 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_2(handle, &delta, pending_tuple);
         if (p0 != 0 or p1 != 0 or p2 != 0 or gradient_s == null or gradient_t == null or delta == null) {
             if (gradient_s) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             if (gradient_t) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
-            if (delta) |produced| _ = futhark.futhark_free_f16_3d(handle, produced);
+            if (delta) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             freeFusedTupleUnlocked(owner, pending_tuple);
             return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
         }
@@ -2839,13 +2839,13 @@ pub const RSFAccelerator = struct {
         const shapes_valid = blk: {
             validateShapeF32_3DUnlocked(owner, gradient_s.?, self.num_layers, half, columns) catch break :blk false;
             validateShapeF32_3DUnlocked(owner, gradient_t.?, self.num_layers, half, columns) catch break :blk false;
-            validateShapeF16_3DUnlocked(owner, delta.?, inputs.dim0, inputs.dim1, inputs.dim2) catch break :blk false;
+            validateShapeF32_3DUnlocked(owner, delta.?, inputs.dim0, inputs.dim1, inputs.dim2) catch break :blk false;
             break :blk true;
         };
         if (!shapes_valid) {
             _ = futhark.futhark_free_f32_3d(handle, gradient_s.?);
             _ = futhark.futhark_free_f32_3d(handle, gradient_t.?);
-            _ = futhark.futhark_free_f16_3d(handle, delta.?);
+            _ = futhark.futhark_free_f32_3d(handle, delta.?);
             freeFusedTupleUnlocked(owner, pending_tuple);
             return AccelError.FutharkShapeFailed;
         }
@@ -3394,14 +3394,14 @@ pub const RSFAccelerator = struct {
 
         var gradient_s: ?*futhark.struct_futhark_f32_3d = null;
         var gradient_t: ?*futhark.struct_futhark_f32_3d = null;
-        var delta: ?*futhark.struct_futhark_f16_3d = null;
-        const p0 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
-        const p1 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
-        const p2 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_2(handle, &delta, pending_tuple);
+        var delta: ?*futhark.struct_futhark_f32_3d = null;
+        const p0 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
+        const p1 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
+        const p2 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_2(handle, &delta, pending_tuple);
         if (p0 != 0 or p1 != 0 or p2 != 0 or gradient_s == null or gradient_t == null or delta == null) {
             if (gradient_s) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             if (gradient_t) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
-            if (delta) |produced| _ = futhark.futhark_free_f16_3d(handle, produced);
+            if (delta) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             freeFusedTupleUnlocked(owner, pending_tuple);
             return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
         }
@@ -3410,13 +3410,13 @@ pub const RSFAccelerator = struct {
         const shapes_valid = blk: {
             validateShapeF32_3DUnlocked(owner, gradient_s.?, self.num_layers, half, columns) catch break :blk false;
             validateShapeF32_3DUnlocked(owner, gradient_t.?, self.num_layers, half, columns) catch break :blk false;
-            validateShapeF16_3DUnlocked(owner, delta.?, inputs.dim0, inputs.dim1, inputs.dim2) catch break :blk false;
+            validateShapeF32_3DUnlocked(owner, delta.?, inputs.dim0, inputs.dim1, inputs.dim2) catch break :blk false;
             break :blk true;
         };
         if (!shapes_valid) {
             _ = futhark.futhark_free_f32_3d(handle, gradient_s.?);
             _ = futhark.futhark_free_f32_3d(handle, gradient_t.?);
-            _ = futhark.futhark_free_f16_3d(handle, delta.?);
+            _ = futhark.futhark_free_f32_3d(handle, delta.?);
             freeFusedTupleUnlocked(owner, pending_tuple);
             return AccelError.FutharkShapeFailed;
         }
@@ -4039,7 +4039,7 @@ pub const EmbeddingAccelerator = struct {
         self: *Self,
         tokens: []const u32,
         sequence_lengths: []const usize,
-        gradient_output: *FutharkArray3DF16,
+        gradient_output: *FutharkArray3DF32,
     ) AccelError!void {
         const owner = try self.requireOwnerLive();
         const handle_context = self.context();
@@ -4570,6 +4570,23 @@ pub const FrozenEmbedding = struct {
     scratch_positions_cap: usize,
 
     const Self = @This();
+
+    pub fn initIndependent(
+        ctx: *FutharkContext,
+        allocator: std.mem.Allocator,
+        vocab_size: usize,
+        dim: usize,
+        embedding_seed: u64,
+    ) AccelError!Self {
+        if (vocab_size == 0 or dim == 0) return AccelError.InvalidDimensions;
+        const total = try checkedElementCount2(vocab_size, dim);
+        const values = try allocHost(f32, allocator, total);
+        defer allocator.free(values);
+        var rng = std.Random.DefaultPrng.init(embedding_seed ^ 0x7461726765745f31);
+        const random = rng.random();
+        for (values) |*value| value.* = (random.float(f32) - 0.5) * 0.02;
+        return initFromMasterWeights(ctx, allocator, vocab_size, dim, values);
+    }
 
     pub fn initFromTrainableMaster(src: *EmbeddingAccelerator) AccelError!Self {
         const owner = try src.requireOwnerLive();
