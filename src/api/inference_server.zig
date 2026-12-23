@@ -538,11 +538,15 @@ const TokenSupport = struct {
 };
 
 const KnowledgeGuidance = struct {
-    entries: [MAX_KNOWLEDGE_CUES]struct { tokens: []u32, confidence: f64 } = undefined,
+    entries: [MAX_KNOWLEDGE_CUES]struct { tokens: []u32, confidence: f64, direct: bool } = undefined,
     count: usize = 0,
 
     fn deinit(self: *KnowledgeGuidance, allocator: Allocator) void {
         for (self.entries[0..self.count]) |entry| allocator.free(entry.tokens);
+    }
+
+    fn completedAnswer(self: *const KnowledgeGuidance, generated: []const u32) bool {
+        return self.count == 1 and self.entries[0].direct and std.mem.eql(u32, generated, self.entries[0].tokens);
     }
 
     fn nextTokenSupport(self: *const KnowledgeGuidance, generated: []const u32) TokenSupport {
@@ -553,7 +557,7 @@ const KnowledgeGuidance = struct {
             while (matched > 0) : (matched -= 1) {
                 if (std.mem.eql(u32, generated[generated.len - matched ..], entry.tokens[0..matched])) break;
             }
-            const strength: f64 = if (matched == 0) 0.18 else 0.30;
+            const strength: f64 = if (entry.direct) (if (matched == 0) 1.0 else 2.0) else (if (matched == 0) 0.18 else 0.30);
             support.entries[support.count] = .{
                 .token = entry.tokens[matched],
                 .bonus = strength * entry.confidence,
@@ -1472,6 +1476,7 @@ pub const InferenceServer = struct {
                 guidance.entries[guidance.count] = .{
                     .tokens = try tokens.toOwnedSlice(),
                     .confidence = cue.confidence,
+                    .direct = cue.direct,
                 };
                 guidance.count += 1;
             }
@@ -1525,6 +1530,7 @@ pub const InferenceServer = struct {
                 return error.NoValidTokenCandidate;
             }
             try generated.append(next_token);
+            if (guidance.completedAnswer(generated.items)) break;
             if (count == prefix.len) {
                 std.mem.copyForwards(u32, prefix[0 .. count - 1], prefix[1..]);
                 count -= 1;

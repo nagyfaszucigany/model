@@ -1097,6 +1097,7 @@ fn promptContains(terms: []const []const u8, phrase: []const u8) bool {
 
 pub const InferenceCue = struct {
     text: []const u8,
+    direct: bool = false,
     confidence: f64,
 };
 
@@ -2014,10 +2015,24 @@ pub const CREVPipeline = struct {
             }
         }
 
-        var knowledge = try self.queryInferenceKnowledge(null, if (relation) |pattern| pattern.relation_type else null, null);
+        const question = startsWithQuestionWord(prompt);
+        const fact_question = std.ascii.eqlIgnoreCase(terms[0], "what") or std.ascii.eqlIgnoreCase(terms[0], "who") or
+            std.ascii.eqlIgnoreCase(terms[0], "which") or std.ascii.eqlIgnoreCase(terms[0], "where") or
+            std.ascii.eqlIgnoreCase(terms[0], "whom");
+        var relation_name: ?[]const u8 = if (relation) |pattern| pattern.relation_type else null;
+        if (question and (relation_name == null or std.mem.eql(u8, relation_name.?, "is"))) {
+            if (std.ascii.eqlIgnoreCase(terms[0], "where") and (promptContains(terms, "located") or relation_name != null)) {
+                relation_name = "located_in";
+            } else if (promptContains(terms, "have") and (promptContains(terms, "does") or promptContains(terms, "do"))) {
+                relation_name = "has";
+            }
+        }
+        const copula = question and relation_name != null and std.mem.eql(u8, relation_name.?, "is");
+        var knowledge = try self.queryInferenceKnowledge(null, if (copula) null else relation_name, null);
         defer knowledge.deinit();
         var count: usize = 0;
         for (knowledge.items) |triplet| {
+            if (copula and !std.mem.eql(u8, triplet.relation, "is") and !std.mem.eql(u8, triplet.relation, "is_a")) continue;
             const subject_mentioned = promptContains(terms, triplet.subject);
             const object_mentioned = promptContains(terms, triplet.object);
             if (subject_mentioned == object_mentioned) continue;
@@ -2030,9 +2045,9 @@ pub const CREVPipeline = struct {
                 if (cue.confidence >= confidence) break;
                 std.mem.copyForwards(InferenceCue, cues[index .. count - 1], cues[index + 1 .. count]);
                 count -= 1;
-                insertCue(cues, &count, .{ .text = target, .confidence = confidence });
+                insertCue(cues, &count, .{ .text = target, .confidence = confidence, .direct = fact_question and relation_name != null });
                 break;
-            } else insertCue(cues, &count, .{ .text = target, .confidence = confidence });
+            } else insertCue(cues, &count, .{ .text = target, .confidence = confidence, .direct = fact_question and relation_name != null });
         }
         return cues[0..count];
     }
@@ -2208,4 +2223,25 @@ test "failed knowledge save rolls back every index and can be retried" {
     const relations = pipeline.knowledge_index.queryBySubject("The Eiffel Tower");
     try std.testing.expectEqual(@as(usize, 1), relations.len);
     try std.testing.expectEqualStrings("located_in", relations[0].relation);
+}
+
+test "interrogative forms preserve the requested relation" {
+    const allocator = std.testing.allocator;
+    var kernel = ChaosCoreKernel.init(allocator);
+    defer kernel.deinit();
+    var pipeline = try CREVPipeline.init(allocator, &kernel);
+    defer pipeline.deinit();
+    const result = try pipeline.processInferenceText("Linden is a village. Linden is located in North Valley. Linden has gardens.");
+    try std.testing.expectEqual(@as(usize, 3), result.triplets_integrated);
+    var cues: [8]InferenceCue = undefined;
+    for ([_][]const u8{ "Where is Linden located?", "What is Linden?", "What does Linden have?" }, [_][]const u8{ "North Valley", "village", "gardens" }) |question, target| {
+        const answers = try pipeline.findInferenceCues(question, &cues);
+        try std.testing.expectEqual(@as(usize, 1), answers.len);
+        try std.testing.expectEqualStrings(target, answers[0].text);
+        try std.testing.expect(answers[0].direct);
+    }
+    const explanation = try pipeline.findInferenceCues("Why is Linden a settlement?", &cues);
+    for (explanation) |cue| try std.testing.expect(!cue.direct);
+    const broad = try pipeline.findInferenceCues("Linden", &cues);
+    for (broad) |cue| try std.testing.expect(!cue.direct);
 }
