@@ -181,6 +181,11 @@ CHECK_ABI(futhark_entry_rsf_forward, int,
     int64_t,
     int64_t,
     int64_t);
+CHECK_ABI(futhark_entry_zeros_matrix_f32, int,
+    struct futhark_context *,
+    struct futhark_f32_2d **,
+    int64_t,
+    int64_t);
 CHECK_ABI(futhark_entry_scale_matrix_f32, int,
     struct futhark_context *,
     struct futhark_f32_2d **,

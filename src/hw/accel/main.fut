@@ -178,6 +178,9 @@ entry embedding_update_sfd_master [vocab_size][dim]
     in apply_step w delta (trust_scale p w delta))) master_weight momentum fisher
   in (weights, momentum, fisher)
 
+entry zeros_matrix_f32 (rows: i64) (cols: i64) : *[rows][cols]f32 =
+  replicate rows (replicate cols 0f32)
+
 entry scale_matrix_f32 [rows][columns] (values: *[rows][columns]f32) (scale_factor: f32) : *[rows][columns]f32 =
   map (map (\value -> finite32 (wide value * wide scale_factor))) values
 

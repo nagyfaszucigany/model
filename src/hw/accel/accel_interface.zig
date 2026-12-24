@@ -1466,10 +1466,17 @@ pub const FutharkArray2DF32 = struct {
     pub fn newZerosUnlocked(owner: *ContextOwner, allocator: std.mem.Allocator, rows: usize, cols: usize) AccelError!Self {
         if (rows == 0 or cols == 0) return AccelError.InvalidDimensions;
         const total = try checkedElementCount2(rows, cols);
-        const zeros = try allocHost(f32, allocator, total);
-        defer allocator.free(zeros);
-        @memset(zeros, 0.0);
-        return newFromFlatUnlocked(owner, zeros, rows, cols);
+        _ = allocator;
+        _ = try checkedSigned(try checkedElementCount2(total, @sizeOf(f32)));
+        const handle = try owner.requireHandleUnlocked();
+        var out: ?*futhark.struct_futhark_f32_2d = null;
+        errdefer if (out) |arr| {
+            _ = futhark.futhark_free_f32_2d(handle, arr);
+        };
+        const rc = futhark.futhark_entry_zeros_matrix_f32(handle, &out, try checkedSigned(rows), try checkedSigned(cols));
+        if (rc != 0 or out == null) return owner.recordFailureUnlocked(AccelError.FutharkArrayNewFailed);
+        try validateShapeF32_2DUnlocked(owner, out.?, rows, cols);
+        return Self.adoptUnlocked(owner, out.?, rows, cols);
     }
 
     pub fn fromTensor(ctx: *FutharkContext, tensor: *const core_tensor.Tensor) AccelError!Self {

@@ -133,6 +133,13 @@ pub extern "c" fn futhark_entry_rsf_forward(
     stages: i64,
 ) c_int;
 
+pub extern "c" fn futhark_entry_zeros_matrix_f32(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_2d,
+    rows: i64,
+    cols: i64,
+) c_int;
+
 pub extern "c" fn futhark_entry_scale_matrix_f32(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f32_2d,

@@ -48,6 +48,11 @@ class AcceleratedNumerics(unittest.TestCase):
             self.assertTrue(math.isclose(value, expected, abs_tol=tolerance, rel_tol=tolerance),
                             f"{value} != {expected}")
 
+    def test_zero_matrix(self):
+        for rows, cols in [(2, 37), (11, 5), (1, 1)]:
+            result, = self.invoke("zeros_matrix_f32", rows, cols)
+            self.close(result, [[0.0] * cols for _ in range(rows)])
+
     def test_matmul_cancellation(self):
         result, = self.invoke("matmul", [[3e38, 3e38, 2]], [[2], [-2], [3]])
         self.close(result, [[6]])
