@@ -430,3 +430,37 @@ test "midpoint volume and collision adjoints agree with finite differences" {
         }
     }
 }
+
+test "discarding a spectral update restores the previous embedding and both iteration vectors" {
+    const allocator = std.testing.allocator;
+    const Embedding = jaide.accel.EmbeddingAccelerator;
+    const Vector = jaide.accel.FutharkArray1DF32;
+    var model = try jaide.accel.RSFAccelerator.initMultiLayerWithSeed(8, 2, allocator, true, 431);
+    defer model.deinit();
+    var embedding = try Embedding.init(allocator, &model.ctx, 6, 8, 17);
+    defer embedding.deinit();
+    const initial_u = [_]f32{ 1, 0, 0, 0, 0, 0 };
+    const initial_v = [_]f32{ 0, 1, 0, 0, 0, 0, 0, 0 };
+    var u = try Vector.newFromSlice(&model.ctx, &initial_u);
+    defer u.deinit();
+    var v = try Vector.newFromSlice(&model.ctx, &initial_v);
+    defer v.deinit();
+    const rms = try embedding.sourceRootMeanSquare();
+    var previous: ?Embedding.Previous = null;
+    var spectral: ?Embedding.SpectralPrevious = null;
+    {
+        defer Embedding.Previous.finish(&previous, &embedding, false);
+        defer Embedding.SpectralPrevious.finish(&spectral, &embedding, &u, &v, false);
+        try embedding.stageUpdate(&previous, 0.001, 0.9, 0.99, 1e-8, 0.05, 0.001);
+        try embedding.stageSpectralNormalize(&u, &v, 5, 0.001, &spectral);
+        try std.testing.expect(try embedding.sourceRootMeanSquare() < rms);
+    }
+    try std.testing.expectEqual(rms, try embedding.sourceRootMeanSquare());
+    try std.testing.expectEqual(@as(u64, 0), embedding.optimizer_step);
+    const restored_u = try u.valuesSlice(allocator);
+    defer allocator.free(restored_u);
+    const restored_v = try v.valuesSlice(allocator);
+    defer allocator.free(restored_v);
+    try std.testing.expectEqualSlices(f32, &initial_u, restored_u);
+    try std.testing.expectEqualSlices(f32, &initial_v, restored_v);
+}

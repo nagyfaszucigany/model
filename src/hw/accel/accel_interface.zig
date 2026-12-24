@@ -4523,6 +4523,38 @@ pub const EmbeddingAccelerator = struct {
         power_iters: usize,
         target: f32,
     ) AccelError!void {
+        var previous: ?SpectralPrevious = null;
+        defer if (previous) |*old| old.deinit();
+        try self.stageSpectralNormalize(u, v, power_iters, target, &previous);
+    }
+
+    pub const SpectralPrevious = struct {
+        u: FutharkArray1DF32,
+        v: FutharkArray1DF32,
+        before: f32,
+        after: f32,
+
+        pub fn finish(previous: *?SpectralPrevious, embedding: *Self, u: *FutharkArray1DF32, v: *FutharkArray1DF32, commit: bool) void {
+            if (previous.*) |*old| {
+                if (!commit) {
+                    std.mem.swap(FutharkArray1DF32, &old.u, u);
+                    std.mem.swap(FutharkArray1DF32, &old.v, v);
+                    embedding.last_spectral_before = old.before;
+                    embedding.last_spectral_after = old.after;
+                }
+                old.deinit();
+                previous.* = null;
+            }
+        }
+
+        pub fn deinit(old: *SpectralPrevious) void {
+            old.u.deinit();
+            old.v.deinit();
+        }
+    };
+
+    pub fn stageSpectralNormalize(self: *Self, u: *FutharkArray1DF32, v: *FutharkArray1DF32, power_iters: usize, target: f32, previous: *?SpectralPrevious) AccelError!void {
+        if (previous.* != null) return AccelError.InvalidResourceState;
         const owner = try self.requireOwnerLive();
         const handle_context = self.context();
         try u.requireSameContext(&handle_context);
@@ -4565,55 +4597,29 @@ pub const EmbeddingAccelerator = struct {
         const p4 = futhark.futhark_project_opaque_tup5_arr2d_f32_arr1d_f32_arr1d_f32_f32_f32_4(handle, &sigma_after, pending);
         const sync_status = owner.syncContextUnlocked();
         _ = futhark.futhark_free_opaque_tup5_arr2d_f32_arr1d_f32_arr1d_f32_f32_f32(handle, pending);
-        const master_handle = new_master orelse return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
-        const u_handle = new_u orelse {
-            _ = futhark.futhark_free_f32_2d(handle, master_handle);
-            return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
+        var adopted = false;
+        defer if (!adopted) {
+            if (new_master) |arr| _ = futhark.futhark_free_f32_2d(handle, arr);
+            if (new_u) |arr| _ = futhark.futhark_free_f32_1d(handle, arr);
+            if (new_v) |arr| _ = futhark.futhark_free_f32_1d(handle, arr);
         };
-        const v_handle = new_v orelse {
-            _ = futhark.futhark_free_f32_2d(handle, master_handle);
-            _ = futhark.futhark_free_f32_1d(handle, u_handle);
+        if (p0 != 0 or p1 != 0 or p2 != 0 or p3 != 0 or p4 != 0 or new_master == null or new_u == null or new_v == null)
             return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
-        };
-        if (p0 != 0 or p1 != 0 or p2 != 0 or p3 != 0 or p4 != 0) {
-            _ = futhark.futhark_free_f32_2d(handle, master_handle);
-            _ = futhark.futhark_free_f32_1d(handle, u_handle);
-            _ = futhark.futhark_free_f32_1d(handle, v_handle);
-            return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
-        }
-        if (sync_status) |_| {} else |sync_error| {
-            _ = futhark.futhark_free_f32_2d(handle, master_handle);
-            _ = futhark.futhark_free_f32_1d(handle, u_handle);
-            _ = futhark.futhark_free_f32_1d(handle, v_handle);
-            return owner.recordFailureUnlocked(sync_error);
-        }
-        if (!std.math.isFinite(sigma_before) or !std.math.isFinite(sigma_after)) {
-            _ = futhark.futhark_free_f32_2d(handle, master_handle);
-            _ = futhark.futhark_free_f32_1d(handle, u_handle);
-            _ = futhark.futhark_free_f32_1d(handle, v_handle);
-            return owner.recordFailureUnlocked(AccelError.FutharkNormalizationFailed);
-        }
-        const shapes_valid = blk: {
-            validateShapeF32_2DUnlocked(owner, master_handle, self.vocab_size, self.dim) catch break :blk false;
-            validateShapeF32_1DUnlocked(owner, u_handle, self.vocab_size) catch break :blk false;
-            validateShapeF32_1DUnlocked(owner, v_handle, self.dim) catch break :blk false;
-            break :blk true;
-        };
-        if (!shapes_valid) {
-            _ = futhark.futhark_free_f32_2d(handle, master_handle);
-            _ = futhark.futhark_free_f32_1d(handle, u_handle);
-            _ = futhark.futhark_free_f32_1d(handle, v_handle);
-            return AccelError.FutharkShapeFailed;
-        }
-
+        try sync_status;
+        if (!std.math.isFinite(sigma_before) or !std.math.isFinite(sigma_after)) return owner.recordFailureUnlocked(AccelError.FutharkNormalizationFailed);
+        const master_handle = new_master.?;
+        const u_handle = new_u.?;
+        const v_handle = new_v.?;
+        try validateShapeF32_2DUnlocked(owner, master_handle, self.vocab_size, self.dim);
+        try validateShapeF32_1DUnlocked(owner, u_handle, self.vocab_size);
+        try validateShapeF32_1DUnlocked(owner, v_handle, self.dim);
         var new_shadow = try convertMasterHandleToF16_2DUnlocked(owner, master_handle, self.vocab_size, self.dim);
         var committed_shadow = false;
         defer if (!committed_shadow) new_shadow.deinitUnlocked();
 
         var old_master = self.master_weight;
         var old_weight = self.weight;
-        var old_u = u.*;
-        var old_v = v.*;
+        previous.* = .{ .u = u.*, .v = v.*, .before = self.last_spectral_before, .after = self.last_spectral_after };
 
         self.master_weight = FutharkArray2DF32.adoptUnlocked(owner, master_handle, self.vocab_size, self.dim);
         self.weight = new_shadow;
@@ -4623,8 +4629,7 @@ pub const EmbeddingAccelerator = struct {
 
         old_master.deinitUnlocked();
         old_weight.deinitUnlocked();
-        old_u.deinitUnlocked();
-        old_v.deinitUnlocked();
+        adopted = true;
 
         self.last_spectral_before = sigma_before;
         self.last_spectral_after = sigma_after;

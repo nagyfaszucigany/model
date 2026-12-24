@@ -562,11 +562,17 @@ const StepSynchronizer = struct {
             _ = captureFailure(&failure, trainer.accelerator.spectralNormalizeLayers(trainer.config.spectral_target_norm));
             if (failure == null and trainer.coordinator.isRoot()) std.debug.print("[Rank 0] step={d} rsf_sigma_before={d} rsf_sigma_after={d}\n", .{ job.step, trainer.accelerator.spectralBefore(), trainer.accelerator.spectralAfter() });
         }
+        const had_spectral_state = trainer.gpu_spectral_u != null;
+        var spectral_previous: ?accel.EmbeddingAccelerator.SpectralPrevious = null;
+        defer {
+            if (spectral_previous != null) accel.EmbeddingAccelerator.SpectralPrevious.finish(&spectral_previous, trainable, &trainer.gpu_spectral_u.?, &trainer.gpu_spectral_v.?, committed);
+            if (!committed and !had_spectral_state) trainer.resetSpectralState();
+        }
         const interval = trainer.config.embedding_spectral_interval;
         if (failure == null and interval > 0 and job.step % interval == 0) {
             const embedding = &trainer.gpu_embedding.?;
             const before = captureFailure(&failure, embedding.sourceRootMeanSquare());
-            if (failure == null) _ = captureFailure(&failure, trainer.applyEmbeddingSpectralNormalization());
+            if (failure == null) _ = captureFailure(&failure, trainer.applyEmbeddingSpectralNormalization(&spectral_previous));
             if (failure == null) {
                 const after = captureFailure(&failure, embedding.sourceRootMeanSquare());
                 if (failure == null and trainer.coordinator.isRoot()) std.debug.print("[Rank 0] step={d} embedding_sigma_before={d} embedding_sigma_after={d} rms_before={d} rms_after={d}\n", .{ job.step, embedding.last_spectral_before, embedding.last_spectral_after, before.?, after.? });
@@ -3000,7 +3006,7 @@ pub const DistributedTrainerFuthark = struct {
         self.gpu_spectral_u = new_u;
         self.gpu_spectral_v = new_v;
     }
-    fn applyEmbeddingSpectralNormalization(self: *DistributedTrainerFuthark) !void {
+    fn applyEmbeddingSpectralNormalization(self: *DistributedTrainerFuthark, previous: *?accel.EmbeddingAccelerator.SpectralPrevious) !void {
         if (self.gpu_embedding == null) return;
         const embedding = &self.gpu_embedding.?;
         const rows = embedding.vocab_size;
@@ -3013,11 +3019,12 @@ pub const DistributedTrainerFuthark = struct {
             const context = &self.accelerator.ctx;
             context.mutex.lock();
             defer context.mutex.unlock();
-            try embedding.spectralNormalize(
+            try embedding.stageSpectralNormalize(
                 u,
                 v,
                 self.config.spectral_iterations,
                 self.config.embedding_spectral_target,
+                previous,
             );
         }
         try self.accelerator.sync();
