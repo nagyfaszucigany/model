@@ -231,14 +231,14 @@ test "Futhark training handles masked ranks and updates both optimizer states" {
     var target = try frozen.forwardPadded(&predictions, &lengths, 3);
     defer target.deinit();
     {
-        var empty = try model.fusedTrainingStep(&input, &target, &.{ 0, 0 }, true, 0, 1, 1, -0.001);
+        var empty = try model.fusedTrainingStep(&input, &target, &.{ 0, 0 }, true, 0, 1, 1, 0.001, 0, 0, 0, 0);
         defer empty.deinit();
         const metrics = try empty.finalize();
         try std.testing.expectEqual(@as(f32, 0), metrics.loss);
         try std.testing.expectEqual(@as(f32, 0), metrics.reconstruction_loss);
         try std.testing.expectEqual(@as(f32, 0), metrics.logdet_mean);
     }
-    var step = try model.fusedTrainingStep(&input, &target, &lengths, true, 1, 0.3, 1, -0.001);
+    var step = try model.fusedTrainingStep(&input, &target, &lengths, true, 1, 0.3, 1, 0.001, 0, 0, 0, 0);
     defer step.deinit();
     const metrics = try step.finalize();
     try std.testing.expect(metrics.loss > 0);

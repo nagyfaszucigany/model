@@ -907,6 +907,28 @@ pub fn main() !void {
     const weight_floor = (try parseOptionalEnvironmentF32(allocator, "JAIDE_SFD_WEIGHT_FLOOR")) orelse 1e-3;
     const gradient_clip_norm = (try parseOptionalEnvironmentF32(allocator, "JAIDE_GRADIENT_CLIP_NORM")) orelse 1.0;
     const logdet_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_LOGDET_WEIGHT")) orelse dtf.fused_logdet_weight_default;
+    const volume_weight: ?f32 = try parseOptionalEnvironmentF32(allocator, "JAIDE_VOLUME_WEIGHT");
+    const prediction_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_PREDICTION_WEIGHT")) orelse 1.0;
+    const reconstruction_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_RECONSTRUCTION_WEIGHT")) orelse 1.0;
+    const phase_a_prediction_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_PHASE_A_PREDICTION_WEIGHT")) orelse 0.0;
+    const reconstruction_noise = (try parseOptionalEnvironmentF32(allocator, "JAIDE_RECONSTRUCTION_NOISE")) orelse 0.02;
+    const angular_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_ANGULAR_WEIGHT")) orelse 0.1;
+    const angular_margin = (try parseOptionalEnvironmentF32(allocator, "JAIDE_ANGULAR_MARGIN")) orelse 0.2;
+    const norm_stability_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_NORM_STABILITY_WEIGHT")) orelse 1.0;
+    const rsf_spectral_interval = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_RSF_SPECTRAL_INTERVAL")) orelse 100;
+    const embedding_spectral_target = (try parseOptionalEnvironmentF32(allocator, "JAIDE_EMBEDDING_SPECTRAL_TARGET")) orelse 0.9;
+    const embedding_rms_target = (try parseOptionalEnvironmentF32(allocator, "JAIDE_EMBEDDING_RMS_TARGET")) orelse 0.0;
+    if (!std.math.isFinite(prediction_weight) or prediction_weight < 0.0 or
+        !std.math.isFinite(reconstruction_weight) or reconstruction_weight < 0.0 or
+        !std.math.isFinite(phase_a_prediction_weight) or phase_a_prediction_weight < 0.0 or
+        !std.math.isFinite(reconstruction_noise) or reconstruction_noise < 0.0 or
+        !std.math.isFinite(angular_weight) or angular_weight < 0.0 or
+        !std.math.isFinite(angular_margin) or angular_margin < 0.0 or
+        !std.math.isFinite(norm_stability_weight) or norm_stability_weight < 0.0 or
+        (volume_weight != null and !std.math.isFinite(volume_weight.?)) or
+        rsf_spectral_interval == 0 or
+        !std.math.isFinite(embedding_spectral_target) or embedding_spectral_target <= 0.0 or
+        !std.math.isFinite(embedding_rms_target) or embedding_rms_target < 0.0) return error.InvalidConfig;
     const checkpoint_version = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_CHECKPOINT_VERSION")) orelse dtf.CHECKPOINT_VERSION;
     const seed_offset = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_SEED_OFFSET")) orelse 0;
     const embedding_seed = std.math.add(u64, 42, std.math.cast(u64, seed_offset) orelse return error.InvalidConfig) catch return error.InvalidConfig;
@@ -1019,6 +1041,17 @@ pub fn main() !void {
         trainer_config.trust_ratio = trust_ratio;
         trainer_config.weight_floor = weight_floor;
         trainer_config.logdet_weight = logdet_weight;
+        trainer_config.volume_weight = volume_weight;
+        trainer_config.prediction_weight = prediction_weight;
+        trainer_config.reconstruction_weight = reconstruction_weight;
+        trainer_config.phase_a_prediction_weight = phase_a_prediction_weight;
+        trainer_config.reconstruction_noise = reconstruction_noise;
+        trainer_config.angular_weight = angular_weight;
+        trainer_config.angular_margin = angular_margin;
+        trainer_config.norm_stability_weight = norm_stability_weight;
+        trainer_config.rsf_spectral_interval = rsf_spectral_interval;
+        trainer_config.embedding_spectral_target = embedding_spectral_target;
+        trainer_config.embedding_rms_target = embedding_rms_target;
 
         const components = TrainerComponents{
             .tokenizer = tokenizer,
@@ -1068,6 +1101,38 @@ pub fn main() !void {
         return err;
     };
     const resumed_from_checkpoint = resume_checkpoint_owned != null;
+    if (resumed_from_checkpoint and trainer.coordinator.isRoot()) {
+        const final_cfg = trainer.config;
+        std.debug.print(
+            "[Rank 0] resume applied checkpoint config: checkpoint_version={d} global_step={d} learning_rate={d} momentum={d} grad_mean={} clip=({d},{d}) clip_norm={d} logdet_weight={d} reconstruction_alpha={d} prediction_weight={d} reconstruction_weight={d} angular_weight={d} angular_margin={d} norm_stability_weight={d} reconstruction_noise={d} volume_weight_set={} spectral_interval={d} rsf_spectral_interval={d} spectral_target={d} embedding_spectral_target={d} embedding_rms_target={d} phase_a_steps={d} phase_b_steps={d}\n",
+            .{
+                final_cfg.checkpoint_version,
+                trainer.global_step,
+                final_cfg.learning_rate,
+                final_cfg.momentum,
+                final_cfg.grad_mean,
+                final_cfg.clip_min,
+                final_cfg.clip_max,
+                final_cfg.gradient_clip_norm,
+                final_cfg.logdet_weight,
+                final_cfg.reconstruction_alpha,
+                final_cfg.prediction_weight,
+                final_cfg.reconstruction_weight,
+                final_cfg.angular_weight,
+                final_cfg.angular_margin,
+                final_cfg.norm_stability_weight,
+                final_cfg.reconstruction_noise,
+                final_cfg.volume_weight != null,
+                final_cfg.spectral_interval,
+                final_cfg.rsf_spectral_interval,
+                final_cfg.spectral_target_norm,
+                final_cfg.embedding_spectral_target,
+                final_cfg.embedding_rms_target,
+                final_cfg.phase_a_steps,
+                final_cfg.phase_b_steps,
+            },
+        );
+    }
 
     std.debug.print(
         "[Rank {d}] learning_rate={d}\n",
@@ -1080,6 +1145,14 @@ pub fn main() !void {
     std.debug.print(
         "[Rank {d}] target_source_frozen={} shuffle_target_control={} spectral_depth_compensation={}\n",
         .{ rank, target_source_frozen, shuffle_target_control, spectral_depth_compensation },
+    );
+    std.debug.print(
+        "[Rank {d}] objective weights: logdet_weight={d} volume_weight_set={} prediction_weight={d} reconstruction_weight={d} phase_a_prediction_weight={d} reconstruction_noise={d} angular_weight={d} angular_margin={d} norm_stability_weight={d}\n",
+        .{ rank, logdet_weight, volume_weight != null, prediction_weight, reconstruction_weight, phase_a_prediction_weight, reconstruction_noise, angular_weight, angular_margin, norm_stability_weight },
+    );
+    std.debug.print(
+        "[Rank {d}] spectral config: spectral_interval={d} rsf_spectral_interval={d} spectral_target={d} embedding_spectral_target={d} embedding_rms_target={d} spectral_iterations={d}\n",
+        .{ rank, spectral_interval, rsf_spectral_interval, spectral_target_norm, embedding_spectral_target, embedding_rms_target, spectral_iterations },
     );
     std.debug.print(
         "[Rank {d}] grad_mean={} normalized_gradient_flow={} gradient_clip={d} trust_ratio={d} weight_floor={d} logdet_weight={d} spectral_target={d} spectral_iterations={d} spectral_interval={d}\n",

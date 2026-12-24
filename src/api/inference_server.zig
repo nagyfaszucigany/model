@@ -1230,7 +1230,19 @@ pub const InferenceServer = struct {
                 }
             }
 
-            if (request.return_embeddings) embeddings = try allocator.dupe(f32, input_tensor.data[0..@min(dim, 128)]);
+            if (request.return_embeddings) {
+                var inverse_state = try input_tensor.clone(allocator);
+                defer inverse_state.deinit();
+                self.state.?.model.?.rsf.?.inverse(&inverse_state) catch {
+                    try sendError(http, allocator, "Inverse pass failed", .internal_server_error);
+                    return;
+                };
+                const z_len = input_tensor.data.len;
+                const paired = try allocator.alloc(f32, z_len * 2);
+                @memcpy(paired[0..z_len], input_tensor.data);
+                @memcpy(paired[z_len .. z_len * 2], inverse_state.data);
+                embeddings = paired;
+            }
         }
 
         var guidance = self.collectCrevGuidance(request.text, allocator) catch |err| {
@@ -1331,7 +1343,19 @@ pub const InferenceServer = struct {
                     try writer.writeAll("{\"error\":\"Forward pass failed\"}");
                     continue;
                 };
-                if (batch_req.return_embeddings) embeddings = try allocator.dupe(f32, input_tensor.data[0..@min(dim, 128)]);
+                if (batch_req.return_embeddings) {
+                    var inverse_state = try input_tensor.clone(allocator);
+                    defer inverse_state.deinit();
+                    rsf_model.inverse(&inverse_state) catch {
+                        writer.writeAll("{\"error\":\"Inverse pass failed\"}") catch {};
+                        continue;
+                    };
+                    const z_len = input_tensor.data.len;
+                    const paired = try allocator.alloc(f32, z_len * 2);
+                    @memcpy(paired[0..z_len], input_tensor.data);
+                    @memcpy(paired[z_len .. z_len * 2], inverse_state.data);
+                    embeddings = paired;
+                }
 
                 if (self.state.?.ssi) |*ssi_idx| {
                     if (self.state.?.model.?.rsf) |base_model| {

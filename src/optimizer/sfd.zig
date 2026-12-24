@@ -57,7 +57,8 @@ pub const BlockInv = struct {
 pub fn blockInverseSqrt(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
     const Ad = A + lambda;
     const Cd = C + lambda;
-    const det_raw = Ad * Cd - B * B;
+    const Bd = B / (1.0 + lambda);
+    const det_raw = Ad * Cd - Bd * Bd;
     const det = if (det_raw > MIN_DET) det_raw else MIN_DET;
     const sqrt_det = @sqrt(det);
     const S = @sqrt(Ad + Cd + 2.0 * sqrt_det);
@@ -65,7 +66,7 @@ pub fn blockInverseSqrt(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
     const alpha = if (denom > 0.0) 1.0 / denom else 0.0;
     return .{
         .inv00 = alpha * (Cd + sqrt_det),
-        .inv01 = -alpha * B,
+        .inv01 = -alpha * Bd,
         .inv11 = alpha * (Ad + sqrt_det),
     };
 }
@@ -73,11 +74,12 @@ pub fn blockInverseSqrt(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
 pub fn blockInverseFisher(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
     const Ad = A + lambda;
     const Cd = C + lambda;
-    const det_raw = Ad * Cd - B * B;
+    const Bd = B / (1.0 + lambda);
+    const det_raw = Ad * Cd - Bd * Bd;
     const det = if (det_raw > MIN_DET) det_raw else MIN_DET;
     return .{
         .inv00 = Cd / det,
-        .inv01 = -B / det,
+        .inv01 = -Bd / det,
         .inv11 = Ad / det,
     };
 }
@@ -478,8 +480,10 @@ pub const SFD = struct {
         const step_f: f32 = @floatFromInt(next_step);
         const m_corr = @max(1.0 - std.math.pow(f32, self.cfg.beta1, step_f), self.cfg.eps);
         const f_corr = @max(1.0 - std.math.pow(f32, self.cfg.fisher_gamma, step_f), self.cfg.eps);
-        const lr_eff = lr * warmupFactor(next_step, self.cfg.warmup_steps);
-        const lambda: f64 = self.cfg.fisher_epsilon;
+        const warm = warmupFactor(next_step, self.cfg.warmup_steps);
+        const lr_eff = lr * warm;
+        const warm_denom: f64 = @max(@as(f64, warm), @as(f64, self.cfg.eps));
+        const lambda: f64 = @max(@as(f64, self.cfg.fisher_epsilon), @as(f64, self.cfg.fisher_epsilon) / warm_denom);
         const gamma = self.cfg.fisher_gamma;
         const cap = self.cfg.fisher_max;
         var grad_sq: f64 = 0.0;
@@ -544,9 +548,9 @@ pub const SFD = struct {
                     const mb = if (std.math.isFinite(mb_cand)) mb_cand else mb_old;
                     M[d * coupling_width + WEIGHT_COLUMN] = mw;
                     M[d * coupling_width + BIAS_COLUMN] = mb;
-                    const Fww = F[d * 3 + 0];
-                    const Fwb = F[d * 3 + 1];
-                    const Fbb = F[d * 3 + 2];
+                    const Fww = capDiag(F[d * 3 + 0], cap);
+                    const Fwb = capOff(F[d * 3 + 1], cap);
+                    const Fbb = capDiag(F[d * 3 + 2], cap);
                     fisher_sum += @as(f64, Fww) + @as(f64, Fbb);
                     fisher_n += 2;
                     off_sum += @abs(@as(f64, Fwb));
