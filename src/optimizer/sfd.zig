@@ -27,7 +27,7 @@ pub const SFDConfig = struct {
     beta1: f32 = 0.9,
     fisher_gamma: f32 = 0.99,
     fisher_epsilon: f32 = 1e-8,
-    fisher_mode: FisherMode = .rsf_gauss_newton,
+    fisher_mode: FisherMode = .gradient,
     eps: f32 = 1e-8,
     clip_threshold: f32 = 0.1,
     weight_floor: f32 = 1e-3,
@@ -57,8 +57,12 @@ pub const BlockInv = struct {
 pub fn blockInverseSqrt(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
     const Ad = A + lambda;
     const Cd = C + lambda;
-    const det_raw = Ad * Cd - B * B;
-    const det = if (det_raw > MIN_DET) det_raw else MIN_DET;
+    const det = @max(0, A * C - B * B) + lambda * (A + C + lambda);
+    if (det == 0) {
+        const trace = A + C;
+        if (trace == 0) return .{ .inv00 = 0, .inv01 = 0, .inv11 = 0 };
+        return .{ .inv00 = A / (trace * trace), .inv01 = B / (trace * trace), .inv11 = C / (trace * trace) };
+    }
     const sqrt_det = @sqrt(det);
     const S = @sqrt(Ad + Cd + 2.0 * sqrt_det);
     const denom = sqrt_det * S;
@@ -73,8 +77,12 @@ pub fn blockInverseSqrt(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
 pub fn blockInverseFisher(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
     const Ad = A + lambda;
     const Cd = C + lambda;
-    const det_raw = Ad * Cd - B * B;
-    const det = if (det_raw > MIN_DET) det_raw else MIN_DET;
+    const det = @max(0, A * C - B * B) + lambda * (A + C + lambda);
+    if (det == 0) {
+        const trace = A + C;
+        if (trace == 0) return .{ .inv00 = 0, .inv01 = 0, .inv11 = 0 };
+        return .{ .inv00 = A / (trace * trace), .inv01 = B / (trace * trace), .inv11 = C / (trace * trace) };
+    }
     return .{
         .inv00 = Cd / det,
         .inv01 = -B / det,
@@ -82,7 +90,7 @@ pub fn blockInverseFisher(A: f64, B: f64, C: f64, lambda: f64) BlockInv {
     };
 }
 
-fn validateConfig(cfg: SFDConfig) !void {
+pub fn validateConfig(cfg: SFDConfig) !void {
     if (!std.math.isFinite(cfg.beta1) or cfg.beta1 < 0.0 or cfg.beta1 >= 1.0) return error.InvalidBeta1;
     if (!std.math.isFinite(cfg.fisher_gamma) or cfg.fisher_gamma < 0.0 or cfg.fisher_gamma >= 1.0) return error.InvalidFisherGamma;
     if (!std.math.isFinite(cfg.fisher_epsilon) or cfg.fisher_epsilon < 1.0e-12) return error.InvalidFisherEpsilon;
@@ -453,8 +461,11 @@ pub const SFD = struct {
         const wb = keep * F[base + 1] + mix * p_wb;
         const bb = keep * F[base + 2] + mix * p_bb;
         F[base + 0] = capDiag(ww, cap);
-        F[base + 1] = capOff(wb, cap);
         F[base + 2] = capDiag(bb, cap);
+        const product = @as(f64, F[base]) * F[base + 2];
+        const bound: f32 = @floatCast(@sqrt(product));
+        const cross = std.math.clamp(wb, -bound, bound);
+        F[base + 1] = if (@as(f64, cross) * cross > product) @bitCast(@as(u32, @bitCast(cross)) - 1) else cross;
     }
 
     pub fn step(self: *SFD, model: *RSF, lr: f32) !StepStats {
@@ -474,6 +485,10 @@ pub const SFD = struct {
         defer allocator.free(prod_t);
         const gn = try allocator.alloc(f32, blen);
         defer allocator.free(gn);
+        const previous = try self.exportFlatState(allocator);
+        defer allocator.free(previous);
+        try self.validateFlatState(previous);
+        errdefer self.importFlatState(previous) catch unreachable;
         const next_step = try std.math.add(u64, self.step_count, 1);
         const step_f: f32 = @floatFromInt(next_step);
         const m_corr = @max(1.0 - std.math.pow(f32, self.cfg.beta1, step_f), self.cfg.eps);
@@ -498,6 +513,9 @@ pub const SFD = struct {
             try model.readLayerGradientProducts(l, .s, prod_s);
             try model.readLayerGradientProducts(l, .t, prod_t);
             try model.readLayerGaussNewton(l, gn);
+            for ([_][]const f32{ gs, gt, prod_s, prod_t, gn }) |values| {
+                for (values) |v| if (!std.math.isFinite(v)) return error.NonFinite;
+            }
             var d: usize = 0;
             while (d < self.dim) : (d += 1) {
                 const gsw = safeGradient(gs[d * coupling_width + WEIGHT_COLUMN]);
@@ -529,8 +547,6 @@ pub const SFD = struct {
                 const masters = [_]*Tensor{ &self.master_s[l], &self.master_t[l] };
                 const grads_w = [_]f32{ gsw, gtw };
                 const grads_b = [_]f32{ gsb, gtb };
-                const raw_w = [_]f32{ gs[d * coupling_width + WEIGHT_COLUMN], gt[d * coupling_width + WEIGHT_COLUMN] };
-                const raw_b = [_]f32{ gs[d * coupling_width + BIAS_COLUMN], gt[d * coupling_width + BIAS_COLUMN] };
                 var br: usize = 0;
                 while (br < 2) : (br += 1) {
                     const F = branches[br].data;
@@ -540,8 +556,9 @@ pub const SFD = struct {
                     const mb_old = M[d * coupling_width + BIAS_COLUMN];
                     const mw_cand = self.cfg.beta1 * mw_old + (1.0 - self.cfg.beta1) * grads_w[br];
                     const mb_cand = self.cfg.beta1 * mb_old + (1.0 - self.cfg.beta1) * grads_b[br];
-                    const mw = if (std.math.isFinite(mw_cand)) mw_cand else mw_old;
-                    const mb = if (std.math.isFinite(mb_cand)) mb_cand else mb_old;
+                    if (!std.math.isFinite(mw_cand) or !std.math.isFinite(mb_cand)) return error.NonFinite;
+                    const mw = mw_cand;
+                    const mb = mb_cand;
                     M[d * coupling_width + WEIGHT_COLUMN] = mw;
                     M[d * coupling_width + BIAS_COLUMN] = mb;
                     const Fww = F[d * 3 + 0];
@@ -562,34 +579,21 @@ pub const SFD = struct {
                     const Cd = Fhat_bb + lambda;
                     const cond = conditionNumber(Ad, Fhat_wb, Cd);
                     if (cond > cond_max) cond_max = cond;
-                    const inv = blockInverseFisher(Fhat_ww, Fhat_wb, Fhat_bb, lambda);
                     const mhw: f64 = @as(f64, mw) / @as(f64, m_corr);
                     const mhb: f64 = @as(f64, mb) / @as(f64, m_corr);
-                    const ng = applyBlockVec(inv, mhw, mhb);
-                    var dw: f32 = @floatCast(@as(f64, lr_eff) * ng.y0);
-                    var db: f32 = @floatCast(@as(f64, lr_eff) * ng.y1);
+                    const det = @max(0, Fhat_ww * Fhat_bb - Fhat_wb * Fhat_wb) + lambda * (Fhat_ww + Fhat_bb + lambda);
+                    const dw = lr_eff * ((Fhat_bb * mhw - Fhat_wb * mhb) + lambda * mhw) / det;
+                    const db = lr_eff * ((Fhat_ww * mhb - Fhat_wb * mhw) + lambda * mhb) / det;
+                    if (!std.math.isFinite(dw) or !std.math.isFinite(db)) return error.NonFinite;
                     const tw = W[d * coupling_width + WEIGHT_COLUMN];
                     const tb = W[d * coupling_width + BIAS_COLUMN];
-                    const max_w = self.cfg.clip_threshold * @max(@abs(tw), self.cfg.weight_floor);
-                    const max_b = self.cfg.clip_threshold * @max(@abs(tb), self.cfg.weight_floor);
+                    const max_w = @as(f64, self.cfg.clip_threshold) * @max(@abs(tw), self.cfg.weight_floor);
+                    const max_b = @as(f64, self.cfg.clip_threshold) * @max(@abs(tb), self.cfg.weight_floor);
+                    const factor = @min(if (@abs(dw) > max_w) max_w / @abs(dw) else 1.0, if (@abs(db) > max_b) max_b / @abs(db) else 1.0);
                     components += 2;
-                    if (@abs(dw) > max_w) {
-                        dw = std.math.clamp(dw, -max_w, max_w);
-                        clipped += 1;
-                    }
-                    if (@abs(db) > max_b) {
-                        db = std.math.clamp(db, -max_b, max_b);
-                        clipped += 1;
-                    }
-                    const both_grad_finite = std.math.isFinite(raw_w[br]) and std.math.isFinite(raw_b[br]);
-                    if (both_grad_finite and std.math.isFinite(dw) and std.math.isFinite(db)) {
-                        const nw = tw - dw;
-                        const nb = tb - db;
-                        if (std.math.isFinite(nw) and std.math.isFinite(nb)) {
-                            W[d * coupling_width + WEIGHT_COLUMN] = nw;
-                            W[d * coupling_width + BIAS_COLUMN] = nb;
-                        }
-                    }
+                    if (factor < 1) clipped += 2;
+                    W[d * coupling_width + WEIGHT_COLUMN] = @floatCast(tw - factor * dw);
+                    W[d * coupling_width + BIAS_COLUMN] = @floatCast(tb - factor * db);
                 }
             }
             const sigma_s = try tensor_mod.constrainCouplingSpectralNorm(&self.master_s[l], self.cfg.spectral_target);
@@ -597,16 +601,15 @@ pub const SFD = struct {
             const target: f64 = self.cfg.spectral_target;
             if (sigma_s > target * (1.0 + SPECTRAL_REPROJECT_REL)) spectral_reprojected = true;
             if (sigma_t > target * (1.0 + SPECTRAL_REPROJECT_REL)) spectral_reprojected = true;
-            try model.writeLayerWeights(l, self.master_s[l].data[0..plen], self.master_t[l].data[0..plen]);
         }
-        try model.notifyWeightsChanged();
-        self.step_count = next_step;
         const grad_norm = @sqrt(grad_sq);
         const fisher_mean = if (fisher_n == 0) 0.0 else fisher_sum / @as(f64, @floatFromInt(fisher_n));
         const off_mean = if (fisher_n == 0) 0.0 else off_sum / @as(f64, @floatFromInt(self.num_layers * self.dim * 2));
         const rho_mean = if (rho_n == 0) 0.0 else rho_sum / @as(f64, @floatFromInt(rho_n));
         const clip_frac = if (components == 0) 0.0 else @as(f64, @floatFromInt(clipped)) / @as(f64, @floatFromInt(components));
         if (!std.math.isFinite(grad_norm) or !std.math.isFinite(fisher_mean) or !std.math.isFinite(off_mean) or !std.math.isFinite(rho_mean) or !std.math.isFinite(clip_frac)) return error.NonFinite;
+        try model.commitWeights(self.master_s, self.master_t);
+        self.step_count = next_step;
         return .{
             .step = self.step_count,
             .lr_effective = lr_eff,
@@ -700,13 +703,18 @@ pub const SFD = struct {
         return out;
     }
 
-    pub fn importFlatState(self: *SFD, state: []const f32) !void {
+    fn validateFlatState(self: *SFD, state: []const f32) !void {
         if (!self.initialized) return error.NotInitialized;
         const total = try self.flatLen();
         if (state.len != total) return error.InvalidDataLength;
         for (state) |value| {
             if (!std.math.isFinite(value)) return error.NonFinite;
         }
+        const offset = 4 * self.num_layers * try pairLen(self.dim);
+        if (!tensor_mod.validCovarianceBlocks(state[offset..])) return error.InvalidCovariance;
+    }
+    pub fn importFlatState(self: *SFD, state: []const f32) !void {
+        try self.validateFlatState(state);
         const plen = try pairLen(self.dim);
         const blen = try blockLen(self.dim);
         var off: usize = 0;
@@ -747,6 +755,7 @@ pub const SFD = struct {
         const blen = try blockLen(self.dim);
         const expected = try checkedMul(try checkedMul(self.num_layers, blen), 2);
         if (blocks.len != expected) return error.InvalidDataLength;
+        if (!tensor_mod.validCovarianceBlocks(blocks)) return error.InvalidCovariance;
         var off: usize = 0;
         var l: usize = 0;
         while (l < self.num_layers) : (l += 1) {

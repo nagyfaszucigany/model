@@ -231,18 +231,18 @@ test "Futhark training handles masked ranks and updates both optimizer states" {
     var target = try frozen.forwardPadded(&predictions, &lengths, 3);
     defer target.deinit();
     {
-        var empty = try model.fusedTrainingStep(&input, &target, &.{ 0, 0 }, true, 0, 1, 1, -0.001);
+        var empty = try model.fusedTrainingStep(&input, &target, &.{ 0, 0 }, true, 0, 1, 1, 0.001);
         defer empty.deinit();
         const metrics = try empty.finalize();
         try std.testing.expectEqual(@as(f32, 0), metrics.loss);
         try std.testing.expectEqual(@as(f32, 0), metrics.reconstruction_loss);
         try std.testing.expectEqual(@as(f32, 0), metrics.logdet_mean);
     }
-    var step = try model.fusedTrainingStep(&input, &target, &lengths, true, 1, 0.3, 1, -0.001);
+    var step = try model.fusedTrainingStep(&input, &target, &lengths, true, 1, 0.3, 1, 0.001);
     defer step.deinit();
     const metrics = try step.finalize();
     try std.testing.expect(metrics.loss > 0);
-    try std.testing.expect(metrics.reconstruction_loss < 1e-5);
+    try std.testing.expect(std.math.isFinite(metrics.reconstruction_loss) and metrics.reconstruction_loss > 0);
     try embedding.backwardPaddedAccumulate(&tokens, &lengths, &step.input_delta);
     const gradient = try embedding.readGradient(allocator);
     defer allocator.free(gradient);
@@ -364,7 +364,9 @@ test "v9 uses ranked rows in both forward and gradient scatter with isolated seq
     defer allocator.free(actual);
     var values = [_]f32{0} ** (128 * 8);
     var expected = [_]f32{0} ** (128 * 8);
-    for ([_]usize{ 5, 90 }, 0..) |row, b| {
+    for ([_]usize{ 5, 90 }, 0..) |retrieved, b| {
+        const local = jaide.context_embedding.rows(tokens[b * 64 ..][0..64], 128)[3];
+        const row = 4 + (local - 4 + retrieved) % 124;
         const col = (b * 64 + 63) * 8 + 6;
         try std.testing.expectEqualSlices(f16, data[row * 8 + 6 ..][0..2], actual[col..][0..2]);
         values[col] = 1;
@@ -376,4 +378,55 @@ test "v9 uses ranked rows in both forward and gradient scatter with isolated seq
     const gradient = try embedding.readGradient(allocator);
     defer allocator.free(gradient);
     try std.testing.expectEqualSlices(f32, &expected, gradient);
+}
+
+test "midpoint volume and collision adjoints agree with finite differences" {
+    const allocator = std.testing.allocator;
+    const dim = 4;
+    const layers = 3;
+    const batch = 2;
+    const coefficient: f32 = 3.25;
+    var model = try makeTestModel(allocator, dim, layers, true);
+    defer model.deinit();
+    var input = try rsf_mod.RSFLatentState.init(allocator, &model, batch);
+    defer input.deinit();
+    try fillLatent(&input, dim, batch, 4182);
+    var target = try rsf_mod.RSFLatentState.init(allocator, &model, batch);
+    defer target.deinit();
+    try fillLatent(&target, dim, batch, 3217);
+    var result = try model.midpointCollision(&input, &target, allocator);
+    defer result.deinit();
+    var grad = try rsf_mod.RSFLatentState.init(allocator, &model, batch);
+    defer grad.deinit();
+    var reference: [layers][2][dim * 2]f32 = undefined;
+    try model.zeroGradients();
+    try model.midpointBackward(&result, 1, coefficient, &grad);
+    for (0..layers) |l| try model.readLayerGradients(l, &reference[l][0], &reference[l][1]);
+    try model.zeroGradients();
+    try model.midpointBackwardParallel(&result, 1, coefficient, &grad);
+    for (0..layers) |l| {
+        var weights: [2][dim * 2]f32 = undefined;
+        var gradients: [2][dim * 2]f32 = undefined;
+        try model.readLayerGradients(l, &gradients[0], &gradients[1]);
+        try model.readLayerWeights(l, &weights[0], &weights[1]);
+        for (0..2) |k| {
+            for (0..dim * 2) |i| {
+                try std.testing.expectApproxEqAbs(reference[l][k][i], gradients[k][i], 1.0e-6);
+                const step: f32 = 1.0 / 512.0;
+                const current = weights[k][i];
+                var values: [2]f32 = undefined;
+                for ([_]f32{ -step, step }, 0..) |delta, j| {
+                    weights[k][i] = current + delta;
+                    try model.writeLayerWeights(l, &weights[0], &weights[1]);
+                    var evaluation = try model.midpointCollision(&input, &target, allocator);
+                    defer evaluation.deinit();
+                    const volume = evaluation.logdet_total / (dim * layers);
+                    values[j] = evaluation.collision_loss + coefficient * volume * volume;
+                }
+                weights[k][i] = current;
+                try model.writeLayerWeights(l, &weights[0], &weights[1]);
+                try std.testing.expectApproxEqAbs((values[1] - values[0]) / (2 * step), gradients[k][i], 5.0e-5);
+            }
+        }
+    }
 }

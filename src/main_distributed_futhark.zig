@@ -77,34 +77,43 @@ fn parseOptionalEnvironmentBool(allocator: std.mem.Allocator, name: []const u8) 
     return error.InvalidEnvironmentValue;
 }
 
-fn loadDatasetHashes(
+fn importCorpusRelations(
     allocator: std.mem.Allocator,
+    trainer: *DistributedTrainerFuthark,
     dataset_path: []const u8,
-    max_line_size: usize,
-) ![]u64 {
+    chunk_size: usize,
+) !void {
+    const relational = @import("core_relational/mod.zig");
     const maximum = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_MAX_SAMPLES")) orelse 0;
     const file = try openDatasetFile(dataset_path);
     defer file.close();
     var buffered_reader = std.io.bufferedReader(file.reader());
     var stream = buffered_reader.reader();
-    var hashes = std.ArrayList(u64).init(allocator);
-    errdefer hashes.deinit();
-    var seen = std.AutoHashMap(u64, void).init(allocator);
-    defer seen.deinit();
+    var kernel = relational.ChaosCoreKernel.init(allocator);
+    defer kernel.deinit();
+    var pipeline = try relational.CREVPipeline.init(allocator, &kernel);
+    defer pipeline.deinit();
+    try pipeline.attachGraph(trainer.knowledge_nsir_graph);
     var valid_count: usize = 0;
+    var extracted: usize = 0;
+    var integrated: usize = 0;
     while (maximum == 0 or valid_count < maximum) {
-        var arena = core_memory.ArenaAllocator.init(allocator, 64 * 1024);
-        defer arena.deinit();
-        const line = try stream.readUntilDelimiterOrEofAlloc(arena.allocator(), '\n', max_line_size) orelse break;
-        const text = try extractDatasetText(&arena, line) orelse continue;
+        var record = core_memory.ArenaAllocator.init(allocator, 64 * 1024);
+        defer record.deinit();
+        const line = try stream.readUntilDelimiterOrEofAlloc(record.allocator(), '\n', trainer.config.max_line_size) orelse break;
+        const text = try extractDatasetText(&record, line) orelse continue;
         valid_count = try std.math.add(usize, valid_count, 1);
-        const hash = dtf.knowledgeRecordHash(text);
-        if (seen.contains(hash)) continue;
-        try seen.put(hash, {});
-        try hashes.append(hash);
+        const result = try pipeline.processTextStream(text);
+        if (!result.success) return error.RelationExtractionFailed;
+        extracted += result.triplets_extracted;
+        integrated += result.triplets_integrated;
+        if (trainer.coordinator.isRoot() and valid_count % chunk_size == 0)
+            std.debug.print("[Rank 0] graph_records={d} extracted={d} integrated={d}\n", .{ valid_count, extracted, integrated });
     }
-    if (hashes.items.len == 0) return error.EmptyDataset;
-    return hashes.toOwnedSlice();
+    if (valid_count == 0) return error.EmptyDataset;
+    try trainer.finishKnowledgeGraph();
+    if (trainer.coordinator.isRoot())
+        std.debug.print("[Rank 0] graph_records={d} extracted={d} integrated={d} edges={d}\n", .{ valid_count, extracted, integrated, trainer.knowledge_nsir_graph.edges.count() });
 }
 
 const StageMarkerState = enum {
@@ -170,9 +179,11 @@ const EpochArtifactWorker = struct {
         const write_started = std.time.nanoTimestamp();
         DistributedTrainerFuthark.writeCheckpointSnapshotFile(snapshot, self.checkpoint_path) catch |err| {
             self.mutex.lock();
+            self.trainer.artifact_failed.store(true, .release);
             self.write_failure = err;
             self.mutex.unlock();
         };
+        if (self.write_failure == null) _ = self.trainer.durable_step.fetchMax(snapshot.global_step, .release);
         const write_elapsed = std.time.nanoTimestamp() - write_started;
         snapshot.deinit();
         self.allocator.destroy(snapshot);
@@ -414,7 +425,7 @@ fn synchronizeStageStatus(
 }
 
 pub fn main() !void {
-    var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{}){};
+    var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{ .stack_trace_frames = 3 }){};
     defer _ = general_purpose_allocator.deinit();
     const allocator = general_purpose_allocator.allocator();
 
@@ -491,7 +502,7 @@ pub fn main() !void {
         .{},
     );
     std.debug.print(
-        "JAIDE v40 Distributed Training (Futhark GPU Acceleration)\n",
+        "JAIDE v40 Training (Futhark)\n",
         .{},
     );
     std.debug.print(
@@ -532,7 +543,7 @@ pub fn main() !void {
 
     var nccl_id: nccl.ncclUniqueId = std.mem.zeroes(nccl.ncclUniqueId);
 
-    if (world_size > 1) {
+    if (@import("build_options").gpu_acceleration and world_size > 1) {
         if (rank == 0) {
             std.fs.deleteFileAbsolute(nccl_ready_path) catch |err| switch (err) {
                 error.FileNotFound => {},
@@ -623,7 +634,7 @@ pub fn main() !void {
     errdefer coordinator.abort();
 
     std.debug.print(
-        "[Rank {d}] GPU coordinator initialized\n",
+        "[Rank {d}] Training coordinator initialized\n",
         .{rank},
     );
 
@@ -907,11 +918,11 @@ pub fn main() !void {
     const weight_floor = (try parseOptionalEnvironmentF32(allocator, "JAIDE_SFD_WEIGHT_FLOOR")) orelse 1e-3;
     const gradient_clip_norm = (try parseOptionalEnvironmentF32(allocator, "JAIDE_GRADIENT_CLIP_NORM")) orelse 1.0;
     const logdet_weight = (try parseOptionalEnvironmentF32(allocator, "JAIDE_LOGDET_WEIGHT")) orelse dtf.fused_logdet_weight_default;
-    const checkpoint_version = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_CHECKPOINT_VERSION")) orelse dtf.CHECKPOINT_VERSION;
+    const checkpoint_version = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_CHECKPOINT_VERSION")) orelse dtf.CAUSAL_VERSION;
     const seed_offset = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_SEED_OFFSET")) orelse 0;
     const embedding_seed = std.math.add(u64, 42, std.math.cast(u64, seed_offset) orelse return error.InvalidConfig) catch return error.InvalidConfig;
-    if (checkpoint_version != dtf.CHECKPOINT_VERSION and checkpoint_version != dtf.CONTEXT_VERSION and checkpoint_version != dtf.STREAM_VERSION) return error.InvalidConfig;
-    if ((checkpoint_version == dtf.CONTEXT_VERSION or checkpoint_version == dtf.STREAM_VERSION) and (!target_source_frozen or model_dim % 4 != 0)) return error.InvalidConfig;
+    if (checkpoint_version != dtf.CHECKPOINT_VERSION and checkpoint_version != dtf.CONTEXT_VERSION and checkpoint_version != dtf.STREAM_VERSION and checkpoint_version != dtf.CAUSAL_VERSION) return error.InvalidConfig;
+    if ((checkpoint_version == dtf.CONTEXT_VERSION or checkpoint_version == dtf.STREAM_VERSION or checkpoint_version == dtf.CAUSAL_VERSION) and (!target_source_frozen or model_dim % 4 != 0)) return error.InvalidConfig;
     if (spectral_target_norm <= 0.0 or spectral_interval == 0 or trust_ratio <= 0.0 or trust_ratio > 1.0 or weight_floor <= 0.0 or gradient_clip_norm <= 0.0) return error.InvalidConfig;
 
     const dataset_path_owned: ?[]u8 = std.process.getEnvVarOwned(
@@ -995,6 +1006,15 @@ pub fn main() !void {
     );
     var trainer = trainer_initialization: {
         var trainer_config: TrainerConfig = .{};
+        trainer_config.checkpoint_dir = checkpoint_output_dir;
+        trainer_config.checkpoint_interval_steps = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_CHECKPOINT_INTERVAL_STEPS")) orelse 100;
+        trainer_config.rsf_spectral_enabled = (try parseOptionalEnvironmentBool(allocator, "JAIDE_RSF_SPECTRAL_ENABLED")) orelse true;
+        trainer_config.embedding_lr_scale = (try parseOptionalEnvironmentF32(allocator, "JAIDE_EMBEDDING_LR_SCALE")) orelse 1;
+        trainer_config.fisher_epsilon = (try parseOptionalEnvironmentF32(allocator, "JAIDE_SFD_DAMPING")) orelse dtf.sfd_fisher_epsilon_default;
+        trainer_config.embedding_damping = (try parseOptionalEnvironmentF32(allocator, "JAIDE_EMBEDDING_DAMPING")) orelse trainer_config.fisher_epsilon;
+        trainer_config.embedding_trust_ratio = (try parseOptionalEnvironmentF32(allocator, "JAIDE_EMBEDDING_TRUST_RATIO")) orelse trust_ratio;
+        trainer_config.embedding_spectral_interval = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_EMBEDDING_SPECTRAL_INTERVAL")) orelse 0;
+        trainer_config.embedding_spectral_target = (try parseOptionalEnvironmentF32(allocator, "JAIDE_EMBEDDING_SPECTRAL_TARGET")) orelse 1;
         trainer_config.checkpoint_version = @intCast(checkpoint_version);
         trainer_config.learning_rate = learning_rate;
         trainer_config.embedding_seed = embedding_seed;
@@ -1068,26 +1088,41 @@ pub fn main() !void {
         return err;
     };
     const resumed_from_checkpoint = resume_checkpoint_owned != null;
+    const batches = try trainer.epochBatchCount(token_dataset);
+    const total_steps = try std.math.mul(u64, batches, num_epochs);
+    if (batches == 0 or trainer.cursor.epoch > num_epochs or (trainer.cursor.epoch == num_epochs and trainer.cursor.next_batch != 0)) return error.InvalidTrainingPlan;
+    if (resumed_from_checkpoint and (trainer.cursor.batches != batches or !std.mem.eql(u8, &trainer.cursor.dataset, &token_dataset.digest))) return error.TrainingPlanMismatch;
+    if (trainer.config.checkpoint_version == dtf.STREAM_VERSION or trainer.config.checkpoint_version == dtf.CAUSAL_VERSION) {
+        trainer.config.phase_a_steps = 0;
+        trainer.config.phase_b_steps = 0;
+        trainer.config.reconstruction_alpha = 0;
+    } else if (!resumed_from_checkpoint and phase_a_steps + phase_b_steps >= total_steps) {
+        const span = phase_a_steps + phase_b_steps;
+        const scheduled = total_steps -| 1;
+        trainer.config.phase_a_steps = @intCast(@as(u128, scheduled) * phase_a_steps / @max(1, span));
+        trainer.config.phase_b_steps = scheduled - trainer.config.phase_a_steps;
+    }
+    const effective = trainer.config;
 
     std.debug.print(
         "[Rank {d}] learning_rate={d}\n",
-        .{ rank, learning_rate },
+        .{ rank, effective.learning_rate },
     );
     std.debug.print(
         "[Rank {d}] reconstruction_alpha={d} phase_a_steps={d} phase_b_steps={d}\n",
-        .{ rank, reconstruction_alpha, phase_a_steps, phase_b_steps },
+        .{ rank, effective.reconstruction_alpha, effective.phase_a_steps, effective.phase_b_steps },
     );
     std.debug.print(
         "[Rank {d}] target_source_frozen={} shuffle_target_control={} spectral_depth_compensation={}\n",
-        .{ rank, target_source_frozen, shuffle_target_control, spectral_depth_compensation },
+        .{ rank, effective.target_source_frozen, effective.shuffle_target_control, effective.spectral_depth_compensation },
     );
     std.debug.print(
         "[Rank {d}] grad_mean={} normalized_gradient_flow={} gradient_clip={d} trust_ratio={d} weight_floor={d} logdet_weight={d} spectral_target={d} spectral_iterations={d} spectral_interval={d}\n",
-        .{ rank, grad_mean, use_normalized_gradient_flow, gradient_clip_norm, trust_ratio, weight_floor, logdet_weight, spectral_target_norm, spectral_iterations, spectral_interval },
+        .{ rank, effective.grad_mean, effective.use_normalized_gradient_flow, effective.gradient_clip_norm, effective.trust_ratio, effective.weight_floor, effective.logdet_weight, effective.spectral_target_norm, effective.spectral_iterations, effective.spectral_interval },
     );
     std.debug.print(
-        "[Rank {d}] init_spectral_iterations={d} skip_knowledge_graph default=1\n",
-        .{ rank, init_spectral_iterations },
+        "[Rank {d}] architecture={d} init_rsf_spectral={} rsf_spectral={} rsf_damping={d} embedding_lr_scale={d} embedding_trust_ratio={d} embedding_damping={d} embedding_spectral_interval={d} embedding_spectral_target={d}\n",
+        .{ rank, effective.checkpoint_version, effective.init_spectral_iterations > 0 and effective.rsf_spectral_enabled, effective.rsf_spectral_enabled, effective.fisher_epsilon, effective.embedding_lr_scale, effective.embedding_trust_ratio, effective.embedding_damping, effective.embedding_spectral_interval, effective.embedding_spectral_target },
     );
     std.debug.print(
         "[Rank {d}] Futhark trainer initialized with model_dim={d}, layers={d}\n",
@@ -1152,12 +1187,7 @@ pub fn main() !void {
             break :graph_construction;
         };
         defer allocator.free(corpus_path);
-        const hashes = loadDatasetHashes(allocator, corpus_path, 10 * 1024 * 1024) catch |err| {
-            graph_stage_error = err;
-            break :graph_construction;
-        };
-        defer allocator.free(hashes);
-        trainer.importKnowledgeGraphHashes(hashes, graph_chunk_size) catch |err| {
+        importCorpusRelations(allocator, &trainer, corpus_path, graph_chunk_size) catch |err| {
             graph_stage_error = err;
         };
     }
@@ -1192,7 +1222,10 @@ pub fn main() !void {
 
     var checkpoint_failures: usize = 0;
     var metrics_failures: usize = 0;
-    var epoch: usize = 0;
+    const action = std.posix.Sigaction{ .handler = .{ .handler = dtf.requestStop }, .mask = std.posix.empty_sigset, .flags = std.posix.SA.RESTART };
+    std.posix.sigaction(std.posix.SIG.INT, &action, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &action, null);
+    var epoch: usize = @intCast(trainer.cursor.epoch);
     var artifact_worker: ?*EpochArtifactWorker = null;
     var pending_artifact_error: ?anyerror = null;
     defer if (artifact_worker) |worker| {
@@ -1220,7 +1253,8 @@ pub fn main() !void {
             );
         }
 
-        const average_loss = trainer.trainEpochTokens(token_dataset, @intCast(epoch)) catch |err| {
+        const average_loss = trainer.trainEpochTokensFrom(token_dataset, @intCast(epoch), trainer.cursor.next_batch) catch |err| {
+            if (err == error.TrainingInterrupted) return;
             std.debug.print(
                 "[Rank {d}] trainEpoch ERROR at epoch {d}: {}\n",
                 .{

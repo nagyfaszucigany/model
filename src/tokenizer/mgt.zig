@@ -104,11 +104,11 @@ pub const MGT = struct {
         return (@as(u64, first) << 32) | @as(u64, second);
     }
 
-    const SPECIAL_TOKENS = struct {
+    pub const SPECIAL_TOKENS = struct {
         const PAD: u32 = 0;
         const UNK: u32 = 1;
-        const BOS: u32 = 2;
-        const EOS: u32 = 3;
+        pub const BOS: u32 = 2;
+        pub const EOS: u32 = 3;
     };
 
     pub fn init(allocator: Allocator, vocab: []const []const u8, anchors: []const []const u8, max_vocab_size: ?u32, language: Language) !MGT {
@@ -439,6 +439,15 @@ pub const MGT = struct {
         }
     }
 
+    fn segmentEnd(self: *const MGT, text: []const u8, start: usize) usize {
+        if (self.getKnownSpecialTokenLen(text, start)) |size| return start + size;
+        var end = start;
+        if (text[start] == ' ' and start + 1 < text.len and !isWhitespace(text[start + 1]) and !isPunctuation(text[start + 1]) and !self.isKnownSpecialTokenStart(text, start + 1)) end += 1;
+        if (isWhitespace(text[end]) or isPunctuation(text[end])) return end + 1;
+        while (end < text.len and !isWhitespace(text[end]) and !isPunctuation(text[end]) and !self.isKnownSpecialTokenStart(text, end)) end += 1;
+        return end;
+    }
+
     fn encodeInternal(
         self: *MGT,
         text: []const u8,
@@ -449,67 +458,22 @@ pub const MGT = struct {
         var i: usize = 0;
 
         while (i < text.len and out_tokens.items.len < token_limit) {
-            if (self.getKnownSpecialTokenLen(text, i)) |special_len| {
-                const special_token = text[i .. i + special_len];
-                const tid = self.token_to_id.get(special_token) orelse return error.InvalidData;
-                try self.emitToken(tid, i, out_tokens, out_anchors);
-                i += special_len;
-                continue;
-            }
-
-            if (isWhitespace(text[i])) {
-                const whitespace = text[i .. i + 1];
-
-                if (self.token_to_id.get(whitespace)) |tid| {
-                    try self.emitToken(tid, i, out_tokens, out_anchors);
-                } else {
-                    try self.appendBPEOrUnknown(whitespace, i, out_tokens, out_anchors, token_limit);
+            const word_end = self.segmentEnd(text, i);
+            const segment = text[i..word_end];
+            const leading = segment.len > 1 and segment[0] == ' ';
+            const start = i + @as(usize, @intFromBool(leading));
+            const word = text[start..word_end];
+            const split = self.splitAffixes(word);
+            const morphological = if (split) |parts| self.roots.contains(word[parts.root_start..parts.root_end]) else false;
+            if (morphological or self.anchors.contains(word) or self.roots.contains(word) or self.bpe_pairs.count() == 0 or self.isKnownSpecialTokenStart(text, i)) {
+                if (leading) try self.appendBPEOrUnknown(segment[0..1], i, out_tokens, out_anchors, token_limit);
+                if (out_tokens.items.len >= token_limit) break;
+                if (!try self.morphDecompose(word, start, out_tokens, out_anchors)) {
+                    if (self.getSurfaceToken(word)) |tid| {
+                        try self.emitToken(tid, start, out_tokens, out_anchors);
+                    } else try self.appendBPEOrUnknown(word, start, out_tokens, out_anchors, token_limit);
                 }
-
-                i += 1;
-                continue;
-            }
-
-            if (isPunctuation(text[i])) {
-                const punctuation = text[i .. i + 1];
-
-                if (self.token_to_id.get(punctuation)) |tid| {
-                    try self.emitToken(tid, i, out_tokens, out_anchors);
-                } else {
-                    try self.appendBPEOrUnknown(punctuation, i, out_tokens, out_anchors, token_limit);
-                }
-
-                i += 1;
-                continue;
-            }
-
-            var word_end = i;
-            while (word_end < text.len) {
-                if (self.isKnownSpecialTokenStart(text, word_end)) break;
-
-                const c = text[word_end];
-                if (isWhitespace(c) or isPunctuation(c)) break;
-
-                const char_len = safeUtf8SequenceLenAt(text, word_end);
-                if (char_len == 0) break;
-                word_end += char_len;
-            }
-
-            if (word_end == i) {
-                const char_len = safeUtf8SequenceLenAt(text, i);
-                if (char_len == 0 or char_len > text.len - i) return error.InvalidData;
-                try self.appendBPEOrUnknown(text[i .. i + char_len], i, out_tokens, out_anchors, token_limit);
-                i += char_len;
-                continue;
-            }
-
-            const word = text[i..word_end];
-
-            if (self.getSurfaceToken(word)) |tid| {
-                try self.emitToken(tid, i, out_tokens, out_anchors);
-            } else if (!try self.morphDecompose(word, i, out_tokens, out_anchors)) {
-                try self.subwordSplitInto(word, i, out_tokens, out_anchors, token_limit);
-            }
+            } else try self.appendBPEOrUnknown(segment, i, out_tokens, out_anchors, token_limit);
 
             i = word_end;
         }
@@ -591,7 +555,7 @@ pub const MGT = struct {
         const split = self.splitAffixes(word) orelse return false;
 
         const root = word[split.root_start..split.root_end];
-        const root_tid = self.getSurfaceToken(root) orelse return false;
+        const root_tid = self.roots.get(root) orelse return false;
 
         var prefix_tid: ?u32 = null;
         if (split.prefix_len > 0) {
@@ -1036,14 +1000,20 @@ pub const MGT = struct {
         for (corpus) |text| {
             if (text.len == 0) continue;
 
-            const sequence_start = nodes.items.len;
-            for (text, 0..) |byte, index| {
-                const token = self.byte_token_ids[byte] orelse return error.InvalidData;
-                nodes.appendAssumeCapacity(.{
-                    .token = token,
-                    .prev = if (index == 0) no_node else @intCast(sequence_start + index - 1),
-                    .next = if (index + 1 == text.len) no_node else @intCast(sequence_start + index + 1),
-                });
+            var start: usize = 0;
+            while (start < text.len) {
+                const end = self.segmentEnd(text, start);
+                defer start = end;
+                if (self.isKnownSpecialTokenStart(text, start)) continue;
+                const sequence_start = nodes.items.len;
+                for (text[start..end], 0..) |byte, index| {
+                    const token = self.byte_token_ids[byte] orelse return error.InvalidData;
+                    nodes.appendAssumeCapacity(.{
+                        .token = token,
+                        .prev = if (index == 0) no_node else @intCast(sequence_start + index - 1),
+                        .next = if (start + index + 1 == end) no_node else @intCast(sequence_start + index + 1),
+                    });
+                }
             }
         }
 
@@ -1801,6 +1771,7 @@ pub const MGT = struct {
         token_limit: usize,
     ) !void {
         if (word.len == 0) return;
+        if (self.bpe_pairs.count() > 0) return self.appendBPEOrUnknown(word, word_start, out_tokens, out_anchors, token_limit);
 
         var i: usize = 0;
         while (i < word.len and out_tokens.items.len < token_limit) {

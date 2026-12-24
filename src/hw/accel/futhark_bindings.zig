@@ -140,6 +140,9 @@ pub extern "c" fn futhark_entry_zeros_matrix_f32(
     cols: i64,
 ) c_int;
 
+pub extern "c" fn futhark_entry_gradient_factor(ctx: ?*struct_futhark_context, out: *f32, s: ?*const struct_futhark_f32_3d, t: ?*const struct_futhark_f32_3d, e: ?*const struct_futhark_f32_2d, limit: f32) c_int;
+pub extern "c" fn futhark_entry_scale_stack_f32(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_3d, s: ?*const struct_futhark_f32_3d, factor: f32) c_int;
+
 pub extern "c" fn futhark_entry_scale_matrix_f32(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f32_2d,
@@ -153,6 +156,17 @@ pub extern "c" fn futhark_entry_clip_matrix_global_norm_f32(
     values: ?*const struct_futhark_f32_2d,
     clip_norm: f32,
 ) c_int;
+
+pub const GeometryTuple = opaque {};
+pub extern "c" fn futhark_entry_embedding_geometry(ctx: ?*struct_futhark_context, out: *?*GeometryTuple, source: ?*const struct_futhark_f16_2d) c_int;
+pub extern "c" fn futhark_free_opaque_tup7_f32_f32_f32_f32_f32_f32_f32(ctx: ?*struct_futhark_context, obj: *GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_0(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_1(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_2(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_3(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_4(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_5(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_6(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
 
 pub extern "c" fn futhark_entry_embedding_sum_squares(
     ctx: ?*struct_futhark_context,
@@ -241,6 +255,47 @@ pub extern "c" fn futhark_entry_rsf_stack_backward_gradients_fused(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
     in0_final_outputs: ?*const struct_futhark_f16_3d,
+    in1_targets: ?*const struct_futhark_f16_3d,
+    in2_originals: ?*const struct_futhark_f16_3d,
+    in3_lengths: ?*const struct_futhark_i64_1d,
+    in4_weights_s: ?*const struct_futhark_f16_3d,
+    in5_weights_t: ?*const struct_futhark_f16_3d,
+    in6_grad_mean: bool,
+    in7_gradient_scale: f32,
+    in8_clip_min: f32,
+    in9_clip_max: f32,
+    in10_reconstruction_alpha: f32,
+    in11_forward_scale: f32,
+    in12_logdet_weight: f32,
+    diffusion: bool,
+    radix: i64,
+    block: i64,
+    stages: i64,
+) c_int;
+
+pub extern "c" fn futhark_entry_rsf_train_prediction(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    in1_targets: ?*const struct_futhark_f16_3d,
+    in2_originals: ?*const struct_futhark_f16_3d,
+    in3_lengths: ?*const struct_futhark_i64_1d,
+    in4_weights_s: ?*const struct_futhark_f16_3d,
+    in5_weights_t: ?*const struct_futhark_f16_3d,
+    in6_grad_mean: bool,
+    in7_gradient_scale: f32,
+    in8_clip_min: f32,
+    in9_clip_max: f32,
+    in10_reconstruction_alpha: f32,
+    in11_forward_scale: f32,
+    in12_logdet_weight: f32,
+    diffusion: bool,
+    radix: i64,
+    block: i64,
+    stages: i64,
+) c_int;
+pub extern "c" fn futhark_entry_rsf_train_causal(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
     in1_targets: ?*const struct_futhark_f16_3d,
     in2_originals: ?*const struct_futhark_f16_3d,
     in3_lengths: ?*const struct_futhark_i64_1d,

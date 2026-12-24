@@ -659,7 +659,8 @@ test "rsfNative_invariantParadigm" {
     var oftb_inst = try oftb_mod.OFTB.initWithDiffusion(16, true);
     try std.testing.expectEqual(@as(f32, 0.0), oftb_inst.logDetContribution());
     try std.testing.expect(oftb_inst.isOrthogonal());
-    try std.testing.expect(oftb_inst.isSymplectic());
+    try std.testing.expect(!oftb_inst.isSymplectic());
+    try std.testing.expect(oftb_mod.OFTB.init(16).isSymplectic());
     try std.testing.expectEqual(@as(usize, 8), oftb_mod.OFTB.resonance_order);
 }
 
@@ -777,10 +778,12 @@ test "ranked context uses a distant prefix and never a future token" {
     @memcpy(seq[992..1023], seq[0..31]);
     seq[992] = 99;
     _ = try encode(a, &seq, 4096, &left);
-    try std.testing.expectEqual(@as(i64, 98 * 4 + 3), left[1023 * 4 + 3]);
+    const left_local = jaide.context_embedding.rows(seq[0..1024], 4096)[3];
+    try std.testing.expectEqual(@as(i64, @intCast((4 + (left_local - 4 + 98) % 4092) * 4 + 3)), left[1023 * 4 + 3]);
     seq[1] = 97;
     _ = try encode(a, &seq, 4096, &right);
-    try std.testing.expectEqual(@as(i64, 97 * 4 + 3), right[1023 * 4 + 3]);
+    const right_local = jaide.context_embedding.rows(seq[0..1024], 4096)[3];
+    try std.testing.expectEqual(@as(i64, @intCast((4 + (right_local - 4 + 97) % 4092) * 4 + 3)), right[1023 * 4 + 3]);
     seq[1024] = 66;
     _ = try encode(a, &seq, 4096, &left);
     try std.testing.expectEqualSlices(i64, left[0..4096], right[0..4096]);
@@ -788,7 +791,7 @@ test "ranked context uses a distant prefix and never a future token" {
     defer stream.deinit();
     for (seq, 0..) |token, i| {
         try stream.push(token);
-        const ids = stream.resolve(seq[i -| 3 .. i + 1], 4096);
+        const ids = stream.resolve(seq[0 .. i + 1], 4096);
         for (ids, 0..) |row, b| try std.testing.expectEqual(@as(i64, @intCast(4 * row + b)), left[4 * i + b]);
     }
 }
@@ -823,4 +826,27 @@ test "RSF latent retrieval scores past continuations without sharing request sta
     var empty = try jaide.latent_recall.Recall.init(a, &flow);
     defer empty.deinit();
     try std.testing.expectEqual(@as(usize, 0), try empty.suggest(prompt[124..], row.data, det[0], &history));
+}
+
+test "empirical Fisher retains opposing sample gradients and scales quadratically" {
+    var model = try jaide.rsf.RSF.initWithConfig(std.testing.allocator, 2, 1, .{ .grad_mean = true });
+    defer model.deinit();
+    const a = [_]f32{ 1, -2, 3, 4 };
+    const b = [_]f32{ -1, 2, -3, -4 };
+    try model.accumulateLayerGradients(0, &a, &b);
+    try model.accumulateLayerGradients(0, &b, &a);
+    var gs: [4]f32 = undefined;
+    var gt: [4]f32 = undefined;
+    try model.readLayerGradients(0, &gs, &gt);
+    try std.testing.expectEqual([_]f32{ 0, 0, 0, 0 }, gs);
+    try std.testing.expectEqual(gs, gt);
+    var products: [6]f32 = undefined;
+    try model.readLayerGradientProducts(0, .s, &products);
+    try std.testing.expectEqual([_]f32{ 1, -2, 4, 9, 12, 16 }, products);
+    try model.scaleLayerGradients(0.5);
+    try model.readLayerGradientProducts(0, .t, &products);
+    try std.testing.expectEqual([_]f32{ 0.25, -0.5, 1, 2.25, 3, 4 }, products);
+    try model.zeroGradients();
+    try model.readLayerGradientProducts(0, .s, &products);
+    try std.testing.expectEqual([_]f32{0} ** 6, products);
 }

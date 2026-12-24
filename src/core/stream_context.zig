@@ -6,6 +6,7 @@ const segment = 32;
 const k = 6;
 
 pub const Stream = struct {
+    legacy: bool = false,
     index: SSI,
     ranker: Ranker,
     scratch: std.heap.ArenaAllocator,
@@ -77,8 +78,10 @@ pub const Stream = struct {
     }
 
     pub fn resolve(self: *const Stream, prefix: []const u32, vocab: usize) context.Rows {
-        var ids = context.rows(prefix, vocab);
-        if (self.selected) |id| ids[3] = id;
+        var ids = context.addresses(prefix, vocab, self.legacy);
+        if (self.selected) |id| {
+            if (self.legacy or vocab <= 4) ids[3] = id else ids[3] = 4 + (ids[3] - 4 + id) % (vocab - 4);
+        }
         return ids;
     }
 };

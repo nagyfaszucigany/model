@@ -1,16 +1,78 @@
 const std = @import("std");
 
 pub const MAGIC = [8]u8{ 'J', 'A', 'I', 'D', 'E', 'C', 'K', 'P' };
+pub const FORMAT_VERSION: u32 = 10;
+pub const MAX_BYTES: u64 = 1 << 40;
+
+pub const TrainingCursor = struct {
+    epoch: u64 = 0,
+    next_batch: u64 = 0,
+    selected_windows: u64 = 0,
+    world_size: u64 = 0,
+    batches: u64 = 0,
+    weighted_loss: f64 = 0,
+    weight: f64 = 0,
+    dataset: [32]u8 = @splat(0),
+    tokenizer: [32]u8 = @splat(0),
+    embedding_interval: u64 = 0,
+    embedding_target: f32 = 1,
+    embedding_lr_scale: f32 = 1,
+    embedding_damping: f32 = 1e-8,
+    embedding_trust_ratio: f32 = 0.1,
+    rsf_enabled: bool = true,
+    baseline_rms: f32 = 0,
+    collapse_steps: u64 = 0,
+
+    pub fn write(self: TrainingCursor, writer: anytype) !void {
+        try writer.writeInt(u32, 2, .little);
+        for ([_]u64{ self.epoch, self.next_batch, self.selected_windows, self.world_size, self.batches, @bitCast(self.weighted_loss), @bitCast(self.weight) }) |v| try writer.writeInt(u64, v, .little);
+        try writer.writeAll(&self.dataset);
+        try writer.writeAll(&self.tokenizer);
+        try writer.writeInt(u64, self.embedding_interval, .little);
+        try writeF32(writer, self.embedding_target);
+        try writer.writeByte(@intFromBool(self.rsf_enabled));
+        try writeF32(writer, self.baseline_rms);
+        try writer.writeInt(u64, self.collapse_steps, .little);
+        try writeF32(writer, self.embedding_lr_scale);
+        try writeF32(writer, self.embedding_damping);
+        try writeF32(writer, self.embedding_trust_ratio);
+    }
+    pub fn read(reader: anytype) !TrainingCursor {
+        const schema = try reader.readInt(u32, .little);
+        if (schema != 1 and schema != 2) return error.InvalidTrainingCursor;
+        var c = TrainingCursor{};
+        for ([_]*u64{ &c.epoch, &c.next_batch, &c.selected_windows, &c.world_size, &c.batches }) |v| v.* = try reader.readInt(u64, .little);
+        c.weighted_loss = @bitCast(try reader.readInt(u64, .little));
+        c.weight = @bitCast(try reader.readInt(u64, .little));
+        try reader.readNoEof(&c.dataset);
+        try reader.readNoEof(&c.tokenizer);
+        c.embedding_interval = try reader.readInt(u64, .little);
+        c.embedding_target = try readF32(reader);
+        c.rsf_enabled = try readBool(reader);
+        c.baseline_rms = try readF32(reader);
+        c.collapse_steps = try reader.readInt(u64, .little);
+        if (schema == 2) {
+            c.embedding_lr_scale = try readF32(reader);
+            c.embedding_damping = try readF32(reader);
+            c.embedding_trust_ratio = try readF32(reader);
+            if (c.embedding_lr_scale <= 0 or c.embedding_damping < 1e-12 or c.embedding_trust_ratio <= 0 or c.embedding_trust_ratio > 1) return error.InvalidTrainingCursor;
+        }
+        if (c.embedding_target <= 0 or c.baseline_rms < 0 or !std.math.isFinite(c.weighted_loss) or !std.math.isFinite(c.weight) or c.weight < 0 or (c.next_batch > 0 and c.next_batch >= c.batches)) return error.InvalidTrainingCursor;
+        return c;
+    }
+};
+
 pub const VERSION: u32 = 7;
 pub const CONTEXT_VERSION: u32 = 8;
 pub const STREAM_VERSION: u32 = 9;
+pub const CAUSAL_VERSION: u32 = 11;
 
 pub fn supportedVersion(version: u32) bool {
-    return version == VERSION or (version == CONTEXT_VERSION or version == STREAM_VERSION);
+    return version == VERSION or (version == CONTEXT_VERSION or version == STREAM_VERSION or version == CAUSAL_VERSION);
 }
 
 pub fn validContext(version: u32, dim: u64, frozen: bool) bool {
-    return version == VERSION or ((version == CONTEXT_VERSION or version == STREAM_VERSION) and dim % @import("../core/context_embedding.zig").order == 0 and frozen);
+    return version == VERSION or ((version == CONTEXT_VERSION or version == STREAM_VERSION or version == CAUSAL_VERSION) and dim % @import("../core/context_embedding.zig").order == 0 and frozen);
 }
 
 pub const ENDIAN_MARKER: u32 = 0x01020304;
@@ -52,6 +114,7 @@ pub fn readRsFFisher(reader: anytype, rows: usize, destination: ?[]f32) !void {
         for (block, 0..) |value, index| {
             if (!validRsFFisherComponent(index, value)) return error.InvalidFisherValue;
         }
+        if (!@import("../core/tensor.zig").validCovarianceBlocks(&block)) return error.InvalidFisherValue;
         if (destination) |values| @memcpy(values[row * RSF_FISHER_WIDTH ..][0..RSF_FISHER_WIDTH], &block);
     }
 }
@@ -74,7 +137,9 @@ pub fn validate(data: []const u8, expected_magic: [8]u8, expected_version: u32) 
     if (!std.mem.eql(u8, payload[0..expected_magic.len], expected_magic[0..])) return Error.MagicMismatch;
     const version_offset = expected_magic.len;
     if (std.mem.readInt(u32, payload[version_offset..][0..4], .little) != expected_version) return Error.VersionMismatch;
-    if (std.mem.readInt(u32, payload[version_offset + 4 ..][0..4], .little) != ENDIAN_MARKER) return Error.EndiannessMismatch;
+    const endian_offset: usize = if (expected_version == FORMAT_VERSION) version_offset + 8 else version_offset + 4;
+    if (payload.len < endian_offset + 4) return Error.Truncated;
+    if (std.mem.readInt(u32, payload[endian_offset..][0..4], .little) != ENDIAN_MARKER) return Error.EndiannessMismatch;
     return payload;
 }
 

@@ -137,8 +137,8 @@ pub fn estimate(config: EstimateConfig) MemoryError!Estimate {
     try out.add("rsf_fp32_master_s_t", two_f32, true);
     try out.add("rsf_fp32_momentum_s_t", two_f32, true);
     try out.add("rsf_fp32_fisher_s_t", two_fisher, true);
-    try out.add("rsf_fp32_step_gradients_s_t", two_f32, false);
-    try out.add("rsf_fp32_optimizer_replacement", two_f32, false);
+    try out.add("rsf_fp32_step_gradients_s_t", try addU64(two_f32, two_fisher), false);
+    try out.add("rsf_optimizer_replacement", try addU64(try mulU64(two_f32, 2), try addU64(two_f16, two_fisher)), false);
     out.rsf_param_bytes = try addU64(try addU64(two_f16, two_f32), try addU64(two_f32, two_fisher));
 
     if (!config.stack_only) {
@@ -163,6 +163,7 @@ pub fn estimate(config: EstimateConfig) MemoryError!Estimate {
     try out.add("embedding_spectral_u", try bytesOf(vocab, 4), true);
     try out.add("embedding_spectral_v", try bytesOf(dim, 4), true);
     out.embedding_param_bytes = try addU64(emb_f16, try mulU64(emb_f32, 4));
+    try out.add("embedding_optimizer_replacement", out.embedding_param_bytes, false);
 
     if (config.frozen_target_f16_only) {
         try out.add("frozen_target_fp16", emb_f16, true);
@@ -181,12 +182,12 @@ pub fn estimate(config: EstimateConfig) MemoryError!Estimate {
     try out.add("batch_input_delta_f32", try mulU64(act, 2), false);
     try out.add("batch_tokens_i64", try bytesOf(rows, 8), false);
     try out.add("batch_lengths_i64", try bytesOf(@intCast(config.batch_size), 8), false);
-    const replay_bytes = try mulU64(act, 8);
-    try out.add("rsf_four_layer_replay_f32", replay_bytes, false);
-    out.activation_bytes = try addU64(try mulU64(act, 5), replay_bytes);
+    const adjoint_bytes = try mulU64(act, 8);
+    try out.add("rsf_adjoint_workspace_f32", adjoint_bytes, false);
+    out.activation_bytes = try addU64(try mulU64(act, 5), adjoint_bytes);
 
     if (config.world_size > 1) {
-        try out.add("nccl_rsf_grad_buffers", two_f32, false);
+        try out.add("nccl_rsf_grad_buffers", try addU64(two_f32, two_fisher), false);
         try out.add("nccl_embedding_grad_buffer", emb_f32, false);
     }
 
@@ -210,8 +211,39 @@ pub const DeviceMemory = struct {
     total_bytes: u64,
 };
 
+fn readLimit(path: []const u8) !?u64 {
+    var bytes: [128]u8 = undefined;
+    const value = std.mem.trim(u8, try std.fs.cwd().readFile(path, &bytes), " \r\n\t");
+    if (std.mem.eql(u8, value, "max")) return null;
+    return try std.fmt.parseInt(u64, value, 10);
+}
+
+fn hostMemory() !DeviceMemory {
+    var bytes: [16384]u8 = undefined;
+    const data = try std.fs.cwd().readFile("/proc/meminfo", &bytes);
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    var total: u64 = 0;
+    var available: u64 = 0;
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t:");
+        const name = fields.next() orelse continue;
+        const output = if (std.mem.eql(u8, name, "MemTotal")) &total else if (std.mem.eql(u8, name, "MemAvailable")) &available else continue;
+        output.* = try mulU64(try std.fmt.parseInt(u64, fields.next() orelse return MemoryError.DeviceQueryFailed, 10), 1024);
+    }
+    const limit = readLimit("/sys/fs/cgroup/memory.max") catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (limit) |maximum| {
+        const used = try readLimit("/sys/fs/cgroup/memory.current") orelse return MemoryError.DeviceQueryFailed;
+        total = @min(total, maximum);
+        available = @min(available, maximum -| used);
+    }
+    return .{ .free_bytes = available, .total_bytes = total };
+}
+
 pub fn queryDeviceMemory() MemoryError!DeviceMemory {
-    if (comptime !gpu_enabled) return MemoryError.DeviceQueryFailed;
+    if (comptime !gpu_enabled) return hostMemory() catch MemoryError.DeviceQueryFailed;
     var free_b: usize = 0;
     var total_b: usize = 0;
     const rc = cuda.cudaMemGetInfo(&free_b, &total_b);

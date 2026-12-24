@@ -186,6 +186,12 @@ CHECK_ABI(futhark_entry_zeros_matrix_f32, int,
     struct futhark_f32_2d **,
     int64_t,
     int64_t);
+CHECK_ABI(futhark_entry_gradient_factor, int,
+    struct futhark_context *, float *, const struct futhark_f32_3d *,
+    const struct futhark_f32_3d *, const struct futhark_f32_2d *, float);
+CHECK_ABI(futhark_entry_scale_stack_f32, int,
+    struct futhark_context *, struct futhark_f32_3d **,
+    const struct futhark_f32_3d *, float);
 CHECK_ABI(futhark_entry_scale_matrix_f32, int,
     struct futhark_context *,
     struct futhark_f32_2d **,
@@ -196,6 +202,18 @@ CHECK_ABI(futhark_entry_clip_matrix_global_norm_f32, int,
     struct futhark_f32_2d **,
     const struct futhark_f32_2d *,
     float);
+CHECK_ABI(futhark_free_opaque_tup7_f32_f32_f32_f32_f32_f32_f32, int, struct futhark_context *, struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_0, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_1, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_2, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_3, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_4, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_5, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_6, int, struct futhark_context *, float *, const struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 *);
+CHECK_ABI(futhark_entry_embedding_geometry, int,
+    struct futhark_context *,
+    struct futhark_opaque_tup7_f32_f32_f32_f32_f32_f32_f32 **,
+    const struct futhark_f16_2d *);
 CHECK_ABI(futhark_entry_embedding_sum_squares, int,
     struct futhark_context *,
     float *,
@@ -265,6 +283,44 @@ CHECK_ABI(futhark_entry_rsf_stack_backward_gradients_fused, int,
     struct futhark_context *,
     struct futhark_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32 **,
     const struct futhark_f16_3d *,
+    const struct futhark_f16_3d *,
+    const struct futhark_f16_3d *,
+    const struct futhark_i64_1d *,
+    const struct futhark_f16_3d *,
+    const struct futhark_f16_3d *,
+    bool,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    bool,
+    int64_t,
+    int64_t,
+    int64_t);
+CHECK_ABI(futhark_entry_rsf_train_prediction, int,
+    struct futhark_context *,
+    struct futhark_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32 **,
+    const struct futhark_f16_3d *,
+    const struct futhark_f16_3d *,
+    const struct futhark_i64_1d *,
+    const struct futhark_f16_3d *,
+    const struct futhark_f16_3d *,
+    bool,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    bool,
+    int64_t,
+    int64_t,
+    int64_t);
+CHECK_ABI(futhark_entry_rsf_train_causal, int,
+    struct futhark_context *,
+    struct futhark_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32 **,
     const struct futhark_f16_3d *,
     const struct futhark_f16_3d *,
     const struct futhark_i64_1d *,

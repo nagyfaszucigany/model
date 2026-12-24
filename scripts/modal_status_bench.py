@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 import os
 import selectors
 import shutil
@@ -132,10 +133,10 @@ GRADIENT_CLIP_NORM = _setting("JAIDE_BENCH_GRADIENT_CLIP_NORM", "1.0")
 SFD_TRUST_RATIO = _setting("JAIDE_BENCH_SFD_TRUST_RATIO", "0.1")
 SFD_WEIGHT_FLOOR = _setting("JAIDE_BENCH_SFD_WEIGHT_FLOOR", "0.001")
 SPECTRAL_INTERVAL = int(_setting("JAIDE_BENCH_SPECTRAL_INTERVAL", "100"))
-LOGDET_WEIGHT = _setting("JAIDE_BENCH_LOGDET_WEIGHT", "-0.001")
+LOGDET_WEIGHT = _setting("JAIDE_BENCH_LOGDET_WEIGHT", "0")
 CLIP_MIN = _setting("JAIDE_BENCH_CLIP_MIN", "-5.0")
 CLIP_MAX = _setting("JAIDE_BENCH_CLIP_MAX", "5.0")
-CHECKPOINT_VERSION = int(_setting("JAIDE_BENCH_CHECKPOINT_VERSION", "7"))
+CHECKPOINT_VERSION = int(_setting("JAIDE_BENCH_CHECKPOINT_VERSION", "11"))
 CHECKPOINT_INTERVAL_EPOCHS = int(_setting("JAIDE_BENCH_CHECKPOINT_INTERVAL_EPOCHS", "5"))
 RESUME_CHECKPOINT = _setting("JAIDE_BENCH_RESUME_CHECKPOINT", "")
 NCU_ENABLE = _setting("JAIDE_BENCH_NCU", "0") == "1"
@@ -1821,6 +1822,7 @@ def run_gpu_train_and_infer(
         except (json.JSONDecodeError, OSError):
             pass
 
+    schedule = re.search(r"reconstruction_alpha=([^ ]+) phase_a_steps=(\d+) phase_b_steps=(\d+)", out_c)
     result["phases"]["C_training_convergence"] = {
         "returncode": rc_c,
         "duration_s": round(phase_c_duration, 2),
@@ -1840,9 +1842,9 @@ def run_gpu_train_and_infer(
             and source_rms_curve[-1][1] < source_rms_curve[0][1] * 0.5
         ) if source_rms_curve else False,
         "num_gpus": NUM_GPUS,
-        "reconstruction_alpha": RECONSTRUCTION_ALPHA,
-        "phase_a_steps": PHASE_A_STEPS,
-        "phase_b_steps": PHASE_B_STEPS,
+        "reconstruction_alpha": float(schedule[1]) if schedule else None,
+        "phase_a_steps": int(schedule[2]) if schedule else None,
+        "phase_b_steps": int(schedule[3]) if schedule else None,
         "shuffle_target_control": SHUFFLE_TARGET_CONTROL,
         "effective_batch_size": BATCH_SIZE * NUM_GPUS,
         "epoch_metrics": epoch_metrics,
@@ -2136,14 +2138,18 @@ def _validate_settings() -> None:
         raise ValueError("A JAIDE_BENCH_RECONSTRUCTION_ALPHA értékének 0.0 és 1.0 közötti lebegőpontos számnak kell lennie") from exc
     if not 0.0 <= reconstruction_alpha_value <= 1.0:
         raise ValueError("A JAIDE_BENCH_RECONSTRUCTION_ALPHA értékének 0.0 és 1.0 közötti lebegőpontos számnak kell lennie")
+    if CHECKPOINT_VERSION not in (7, 8, 9, 11):
+        raise ValueError("A JAIDE_BENCH_CHECKPOINT_VERSION értéke csak 7, 8, 9 vagy 11 lehet")
+    if CHECKPOINT_VERSION != 7 and MODEL_DIM % 4:
+        raise ValueError("A kontextusos modell dimenziójának néggyel oszthatónak kell lennie")
     if PHASE_A_STEPS < 0:
         raise ValueError("A JAIDE_BENCH_PHASE_A_STEPS nem lehet negatív")
     if PHASE_B_STEPS < 0:
         raise ValueError("A JAIDE_BENCH_PHASE_B_STEPS nem lehet negatív")
     if SHUFFLE_TARGET_CONTROL not in ("0", "1", "true", "false"):
         raise ValueError("A JAIDE_BENCH_SHUFFLE_TARGET_CONTROL értéke csak 0, 1, true vagy false lehet")
-    if TARGET_SOURCE_FROZEN not in ("0", "1", "true", "false"):
-        raise ValueError("A JAIDE_BENCH_TARGET_SOURCE_FROZEN értéke csak 0, 1, true vagy false lehet")
+    if TARGET_SOURCE_FROZEN not in ("1", "true"):
+        raise ValueError("A JAIDE_BENCH_TARGET_SOURCE_FROZEN értéke csak 1 vagy true lehet")
     if SPECTRAL_DEPTH_COMPENSATION not in ("0", "1", "true", "false"):
         raise ValueError("A JAIDE_BENCH_SPECTRAL_DEPTH_COMPENSATION értéke csak 0, 1, true vagy false lehet")
     if GRAD_MEAN not in ("0", "1", "true", "false"):
@@ -2171,8 +2177,8 @@ def _validate_settings() -> None:
         if not math.isfinite(value) or value <= lower or (upper is not None and value > upper):
             raise ValueError(f"A(z) {name} értéke a megengedett tartományon kívül esik")
     logdet_weight_value = float(LOGDET_WEIGHT)
-    if not math.isfinite(logdet_weight_value):
-        raise ValueError("A JAIDE_BENCH_LOGDET_WEIGHT értékének véges számnak kell lennie")
+    if not math.isfinite(logdet_weight_value) or logdet_weight_value < 0:
+        raise ValueError("A JAIDE_BENCH_LOGDET_WEIGHT értékének véges, nemnegatív számnak kell lennie")
     learning_rate_value = float(LEARNING_RATE)
     if not math.isfinite(learning_rate_value) or learning_rate_value <= 0.0:
         raise ValueError("A JAIDE_BENCH_LR értékének véges és pozitív számnak kell lennie")

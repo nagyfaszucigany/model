@@ -148,8 +148,18 @@ pub fn build(b: *std.Build) void {
     const inference_server_step = b.step("inference-server", "Build the inference server");
     inference_server_step.dependOn(&inference_install.step);
 
+    const evaluation = b.addExecutable(.{
+        .name = "jaide-evaluate",
+        .root_source_file = b.path("src/evaluate.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    applyAccel(evaluation, accel, false);
+    const evaluation_install = b.addInstallArtifact(evaluation, .{});
+    b.step("evaluate", "Build the checkpoint validation tool").dependOn(&evaluation_install.step);
+
     const distributed_futhark_step = b.step("distributed-futhark", "Build the Futhark-accelerated distributed trainer");
-    if (gpu_enabled) {
+    {
         const distributed_futhark_exe = b.addExecutable(.{
             .name = "jaide-distributed-futhark",
             .root_source_file = b.path("src/main_distributed_futhark.zig"),
@@ -160,9 +170,6 @@ pub fn build(b: *std.Build) void {
         const distributed_install = b.addInstallArtifact(distributed_futhark_exe, .{});
         b.getInstallStep().dependOn(&distributed_install.step);
         distributed_futhark_step.dependOn(&distributed_install.step);
-    } else {
-        const distributed_futhark_unavailable = b.addFail("jaide-distributed-futhark requires CUDA and NCCL; configure with -Dgpu=true");
-        distributed_futhark_step.dependOn(&distributed_futhark_unavailable.step);
     }
 
     const pretokenize_exe = b.addExecutable(.{
@@ -192,6 +199,14 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&vocab_train_install.step);
     const vocab_train_step = b.step("vocab-train", "Build the offline vocabulary trainer");
     vocab_train_step.dependOn(&vocab_train_install.step);
+
+    const integration = b.addSystemCommand(&.{ "python3", "src/tests/training_integration.py", b.getInstallPath(.bin, "") });
+    integration.step.dependOn(inference_server_step);
+    integration.step.dependOn(distributed_futhark_step);
+    integration.step.dependOn(&evaluation_install.step);
+    integration.step.dependOn(pretokenize_step);
+    integration.step.dependOn(vocab_train_step);
+    b.step("test-training", "Run checkpoint, training, validation and HTTP integration tests").dependOn(&integration.step);
 
     const c_api_lib = b.addStaticLibrary(.{
         .name = "jaide",

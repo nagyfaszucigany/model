@@ -129,14 +129,14 @@ fn dupeHost(comptime T: type, allocator: std.mem.Allocator, source: []const T) A
     return copy;
 }
 
-fn allFiniteF32(values: []const f32) bool {
+fn allFiniteF32(values: []align(1) const f32) bool {
     for (values) |value| {
         if (!std.math.isFinite(value)) return false;
     }
     return true;
 }
 
-fn allFiniteNonNegativeF32(values: []const f32) bool {
+fn allFiniteNonNegativeF32(values: []align(1) const f32) bool {
     for (values) |value| {
         if (!std.math.isFinite(value) or value < 0.0) return false;
     }
@@ -144,14 +144,7 @@ fn allFiniteNonNegativeF32(values: []const f32) bool {
 }
 
 fn allFiniteFisherBlocks(values: []const f32) bool {
-    if (values.len % 3 != 0) return false;
-    var index: usize = 0;
-    while (index < values.len) : (index += 3) {
-        if (!std.math.isFinite(values[index]) or values[index] < 0.0) return false;
-        if (!std.math.isFinite(values[index + 1])) return false;
-        if (!std.math.isFinite(values[index + 2]) or values[index + 2] < 0.0) return false;
-    }
-    return true;
+    return core_tensor.validCovarianceBlocks(values);
 }
 
 fn allFiniteF16(values: []const f16) bool {
@@ -1434,6 +1427,14 @@ pub const FutharkArray2DF32 = struct {
         return Self{ .arr = handle, .rows = rows, .cols = cols, .owner = owner, .owned = true };
     }
 
+    pub fn uploadMapped(ctx: *FutharkContext, allocator: std.mem.Allocator, data: []align(1) const f32, rows: usize, cols: usize) AccelError!Self {
+        if (@intFromPtr(data.ptr) % @alignOf(f32) == 0) return newFromFlat(ctx, @alignCast(data), rows, cols);
+        const aligned = try allocHost(f32, allocator, data.len);
+        defer allocator.free(aligned);
+        @memcpy(std.mem.sliceAsBytes(aligned), std.mem.sliceAsBytes(data));
+        return newFromFlat(ctx, aligned, rows, cols);
+    }
+
     pub fn newFromFlat(ctx: *FutharkContext, data: []const f32, rows: usize, cols: usize) AccelError!Self {
         const owner = try ctx.requireOwner();
         owner.lock();
@@ -2166,7 +2167,7 @@ pub const FusedStepResult = struct {
             };
             self.scalars = .{
                 .loss = loss,
-                .reconstruction_loss = loss,
+                .reconstruction_loss = 0,
                 .logdet_mean = reconstruction + logdet,
             };
         } else {
@@ -2202,6 +2203,32 @@ pub const FusedStepResult = struct {
         }
         self.reset();
         owner.release();
+    }
+
+    pub fn clipGlobal(self: *Self, embedding: *EmbeddingAccelerator, limit: f32) AccelError!void {
+        const owner = self.owner orelse return AccelError.InvalidResourceState;
+        if (embedding.owner != owner) return AccelError.ContextMismatch;
+        var factor: f32 = 1;
+        {
+            owner.lock();
+            defer owner.unlock();
+            const handle = try owner.requireHandleUnlocked();
+            if (futhark.futhark_entry_gradient_factor(handle, &factor, self.stack_gradient_s.arr, self.stack_gradient_t.arr, embedding.grad_weight.arr, limit) != 0) return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
+            try owner.syncContextUnlocked();
+            if (!std.math.isFinite(factor) or factor < 0 or factor > 1) return AccelError.InvalidHyperparameter;
+            if (factor == 1) return;
+            for ([_]*FutharkArray3DF32{ &self.stack_gradient_s, &self.stack_gradient_t }) |g| {
+                var out: ?*futhark.struct_futhark_f32_3d = null;
+                if (futhark.futhark_entry_scale_stack_f32(handle, &out, g.arr, factor) != 0 or out == null) {
+                    if (out) |arr| _ = futhark.futhark_free_f32_3d(handle, arr);
+                    return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
+                }
+                var old = g.*;
+                g.* = FutharkArray3DF32.adoptUnlocked(owner, out.?, g.dim0, g.dim1, g.dim2);
+                old.deinitUnlocked();
+            }
+        }
+        try embedding.scaleGradient(factor);
     }
 
     pub fn gradientDeviceBuffers(self: *Self) AccelError![2]DeviceBufferF32 {
@@ -2265,6 +2292,7 @@ fn checkStackArray3D(array: anytype, d0: usize, d1: usize, d2: usize, context_id
 }
 
 pub const RSFAccelerator = struct {
+    causal_training: bool = false,
     ctx: FutharkContext,
     owner: ?*ContextOwner,
     allocator: std.mem.Allocator,
@@ -2782,31 +2810,11 @@ pub const RSFAccelerator = struct {
         const clip_min_f32: f32 = self.clip_min;
         const clip_max_f32: f32 = self.clip_max;
 
-        var final_outputs: ?*futhark.struct_futhark_f16_3d = null;
-        const forward_rc = futhark.futhark_entry_rsf_stack_forward(
-            handle,
-            &final_outputs,
-            inputs.arr,
-            weights_s.arr,
-            weights_t.arr,
-            self.clip_min,
-            self.clip_max,
-            self.diffusion_enabled,
-            self.diffusion_radix,
-            self.diffusion_block,
-            self.diffusion_stages,
-        );
-        if (forward_rc != 0 or final_outputs == null) {
-            if (final_outputs) |produced| _ = futhark.futhark_free_f16_3d(handle, produced);
-            return owner.recordFailureUnlocked(AccelError.FutharkForwardFailed);
-        }
-        defer _ = futhark.futhark_free_f16_3d(handle, final_outputs.?);
-
         var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
-        const backward_rc = futhark.futhark_entry_rsf_stack_backward_gradients_fused(
+        const kernel = if (self.causal_training) &futhark.futhark_entry_rsf_train_causal else &futhark.futhark_entry_rsf_train_prediction;
+        const backward_rc = kernel(
             handle,
             &tuple,
-            final_outputs.?,
             targets.arr,
             inputs.arr,
             lengths_array.arr,
@@ -2844,7 +2852,7 @@ pub const RSFAccelerator = struct {
             return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
         }
         const half = self.model_dim / 2;
-        const columns = rsf_coupling_width;
+        const columns: usize = if (self.causal_training) 5 else rsf_coupling_width;
         const shapes_valid = blk: {
             validateShapeF32_3DUnlocked(owner, gradient_s.?, self.num_layers, half, columns) catch break :blk false;
             validateShapeF32_3DUnlocked(owner, gradient_t.?, self.num_layers, half, columns) catch break :blk false;
@@ -2873,8 +2881,47 @@ pub const RSFAccelerator = struct {
         );
     }
 
+    pub const Previous = struct {
+        stack_weights_s: @FieldType(RSFAccelerator, "stack_weights_s"),
+        stack_weights_t: @FieldType(RSFAccelerator, "stack_weights_t"),
+        stack_master_weights_s: @FieldType(RSFAccelerator, "stack_master_weights_s"),
+        stack_master_weights_t: @FieldType(RSFAccelerator, "stack_master_weights_t"),
+        stack_momentum_s: @FieldType(RSFAccelerator, "stack_momentum_s"),
+        stack_momentum_t: @FieldType(RSFAccelerator, "stack_momentum_t"),
+        stack_fisher_s: @FieldType(RSFAccelerator, "stack_fisher_s"),
+        stack_fisher_t: @FieldType(RSFAccelerator, "stack_fisher_t"),
+        optimizer_step: u64,
+        pub fn finish(previous: *?Previous, model: *Self, commit: bool) void {
+            if (previous.*) |*old| {
+                inline for (std.meta.fields(Previous)) |field| {
+                    if (!commit) std.mem.swap(field.type, &@field(old, field.name), &@field(model, field.name));
+                    if (comptime field.type != u64) {
+                        if (comptime @typeInfo(field.type) == .optional) @field(old, field.name).?.deinit() else @field(old, field.name).deinit();
+                    }
+                }
+                previous.* = null;
+            }
+        }
+    };
     pub fn applyStackGradientsSFD(
         self: *Self,
+        gradient_s: *FutharkArray3DF32,
+        gradient_t: *FutharkArray3DF32,
+        learning_rate: f32,
+        momentum_beta: f32,
+        fisher_gamma: f32,
+        epsilon: f32,
+        trust_ratio: f32,
+        weight_floor: f32,
+    ) AccelError!void {
+        var previous: ?Previous = null;
+        errdefer Previous.finish(&previous, self, false);
+        try self.stageUpdate(&previous, gradient_s, gradient_t, learning_rate, momentum_beta, fisher_gamma, epsilon, trust_ratio, weight_floor);
+        Previous.finish(&previous, self, true);
+    }
+    pub fn stageUpdate(
+        self: *Self,
+        previous: *?Previous,
         gradient_s: *FutharkArray3DF32,
         gradient_t: *FutharkArray3DF32,
         learning_rate: f32,
@@ -2897,8 +2944,9 @@ pub const RSFAccelerator = struct {
         try gradient_t.requireLiveUnlocked();
         const half = self.model_dim / 2;
         const columns = rsf_coupling_width;
-        if (gradient_s.dim0 != self.num_layers or gradient_s.dim1 != half or gradient_s.dim2 != columns) return AccelError.InvalidDimensions;
-        if (gradient_t.dim0 != self.num_layers or gradient_t.dim1 != half or gradient_t.dim2 != columns) return AccelError.InvalidDimensions;
+        const gradient_width: usize = if (self.causal_training) 5 else columns;
+        if (gradient_s.dim0 != self.num_layers or gradient_s.dim1 != half or gradient_s.dim2 != gradient_width) return AccelError.InvalidDimensions;
+        if (gradient_t.dim0 != self.num_layers or gradient_t.dim1 != half or gradient_t.dim2 != gradient_width) return AccelError.InvalidDimensions;
         if (self.optimizer_step >= @as(u64, @intCast(std.math.maxInt(i64)))) return AccelError.OptimizerStepOverflow;
         const next_step: i64 = try checkedSigned(self.optimizer_step + 1);
 
@@ -3018,15 +3066,17 @@ pub const RSFAccelerator = struct {
         var committed_shadow_t = false;
         defer if (!committed_shadow_t) shadow_t.deinitUnlocked();
 
-        var old_weights_s = self.stack_weights_s orelse return AccelError.InvalidResourceState;
-        var old_weights_t = self.stack_weights_t orelse return AccelError.InvalidResourceState;
-        var old_master_s = self.stack_master_weights_s orelse return AccelError.InvalidResourceState;
-        var old_master_t = self.stack_master_weights_t orelse return AccelError.InvalidResourceState;
-        var old_momentum_s = self.stack_momentum_s orelse return AccelError.InvalidResourceState;
-        var old_momentum_t = self.stack_momentum_t orelse return AccelError.InvalidResourceState;
-        var old_fisher_s = self.stack_fisher_s orelse return AccelError.InvalidResourceState;
-        var old_fisher_t = self.stack_fisher_t orelse return AccelError.InvalidResourceState;
-
+        previous.* = .{
+            .stack_weights_s = self.stack_weights_s,
+            .stack_weights_t = self.stack_weights_t,
+            .stack_master_weights_s = self.stack_master_weights_s,
+            .stack_master_weights_t = self.stack_master_weights_t,
+            .stack_momentum_s = self.stack_momentum_s,
+            .stack_momentum_t = self.stack_momentum_t,
+            .stack_fisher_s = self.stack_fisher_s,
+            .stack_fisher_t = self.stack_fisher_t,
+            .optimizer_step = self.optimizer_step,
+        };
         self.stack_weights_s = shadow_s;
         self.stack_weights_t = shadow_t;
         self.stack_master_weights_s = FutharkArray3DF32.adoptUnlocked(owner, new_master_s.?, self.num_layers, half, columns);
@@ -3045,14 +3095,6 @@ pub const RSFAccelerator = struct {
         new_momentum_t = null;
         new_fisher_t = null;
 
-        old_weights_s.deinitUnlocked();
-        old_weights_t.deinitUnlocked();
-        old_master_s.deinitUnlocked();
-        old_master_t.deinitUnlocked();
-        old_momentum_s.deinitUnlocked();
-        old_momentum_t.deinitUnlocked();
-        old_fisher_s.deinitUnlocked();
-        old_fisher_t.deinitUnlocked();
         self.optimizer_step += 1;
         try self.checkInvariantsUnlocked();
     }
@@ -3583,14 +3625,14 @@ pub const RSFAccelerator = struct {
         for (input.data, f16_data) |value, *target| {
             target.* = @floatCast(value);
         }
-        var device_input = try FutharkArray2DF16.newFromFlat(&self.ctx, f16_data, rows, cols);
+        var device_input = try FutharkArray3DF16.newFromFlat(&self.ctx, f16_data, rows, 1, cols);
         defer device_input.deinit();
-        var output = try self.forward(&device_input);
+        var output = try self.stackForward(&device_input);
         defer output.deinit();
         const values = try output.valuesFlat(allocator);
         defer allocator.free(values);
         if (values.len != expected) return AccelError.InvalidDataLength;
-        const shape = [_]usize{ output.rows, output.cols };
+        const shape = [_]usize{ rows, cols };
         var result = core_tensor.Tensor.init(allocator, &shape) catch return AccelError.AllocationFailed;
         errdefer result.deinit();
         if (result.data.len != values.len) return AccelError.InvalidDataLength;
@@ -3795,6 +3837,25 @@ pub const EmbeddingAccelerator = struct {
         dim: usize,
         master_values: []const f32,
     ) AccelError!Self {
+        return initFromState(ctx, allocator, vocab_size, dim, master_values, null, null, 0);
+    }
+
+    pub fn initFromState(
+        ctx: *FutharkContext,
+        allocator: std.mem.Allocator,
+        vocab_size: usize,
+        dim: usize,
+        master_values: []align(1) const f32,
+        momentum: ?[]align(1) const f32,
+        fisher: ?[]align(1) const f32,
+        step: u64,
+    ) AccelError!Self {
+        if (vocab_size == 0 or dim == 0) return AccelError.InvalidDimensions;
+        if ((momentum == null) != (fisher == null) or (momentum == null and step != 0)) return AccelError.InvalidDataLength;
+        if (momentum) |values| {
+            if (values.len != master_values.len or fisher.?.len != master_values.len) return AccelError.InvalidDataLength;
+            if (!allFiniteF32(values) or !allFiniteNonNegativeF32(fisher.?)) return AccelError.InvalidHyperparameter;
+        }
         const total = try checkedElementCount2(vocab_size, dim);
         if (master_values.len != total) return AccelError.InvalidDataLength;
         if (!allFiniteF32(master_values)) return AccelError.InvalidHyperparameter;
@@ -3804,15 +3865,15 @@ pub const EmbeddingAccelerator = struct {
         const owner = try ctx.retainOwner();
         errdefer owner.release();
 
-        var master_weight = try FutharkArray2DF32.newFromFlat(ctx, master_values, vocab_size, dim);
+        var master_weight = try FutharkArray2DF32.uploadMapped(ctx, allocator, master_values, vocab_size, dim);
         errdefer master_weight.deinit();
         var weight = try convertMasterToF16_2D(ctx, &master_weight);
         errdefer weight.deinit();
         var grad_weight = try FutharkArray2DF32.newZeros(ctx, vocab_size, dim, allocator);
         errdefer grad_weight.deinit();
-        var momentum_state = try FutharkArray2DF32.newZeros(ctx, vocab_size, dim, allocator);
+        var momentum_state = if (momentum) |values| try FutharkArray2DF32.uploadMapped(ctx, allocator, values, vocab_size, dim) else try FutharkArray2DF32.newZeros(ctx, vocab_size, dim, allocator);
         errdefer momentum_state.deinit();
-        var fisher_state = try FutharkArray2DF32.newZeros(ctx, vocab_size, dim, allocator);
+        var fisher_state = if (fisher) |values| try FutharkArray2DF32.uploadMapped(ctx, allocator, values, vocab_size, dim) else try FutharkArray2DF32.newZeros(ctx, vocab_size, dim, allocator);
         errdefer fisher_state.deinit();
 
         var embedding = Self{
@@ -3826,7 +3887,7 @@ pub const EmbeddingAccelerator = struct {
             .vocab_size = vocab_size,
             .dim = dim,
             .initialized = true,
-            .optimizer_step = 0,
+            .optimizer_step = step,
             .scratch_token_buf = &.{},
             .scratch_token_cap = 0,
             .scratch_lengths_buf = &.{},
@@ -4208,8 +4269,42 @@ pub const EmbeddingAccelerator = struct {
         try self.checkInvariantsWithOwnerUnlocked(owner);
     }
 
+    pub const Previous = struct {
+        weight: @FieldType(EmbeddingAccelerator, "weight"),
+        master_weight: @FieldType(EmbeddingAccelerator, "master_weight"),
+        momentum_state: @FieldType(EmbeddingAccelerator, "momentum_state"),
+        fisher_state: @FieldType(EmbeddingAccelerator, "fisher_state"),
+        grad_weight: @FieldType(EmbeddingAccelerator, "grad_weight"),
+        optimizer_step: u64,
+        pub fn finish(previous: *?Previous, model: *Self, commit: bool) void {
+            if (previous.*) |*old| {
+                inline for (std.meta.fields(Previous)) |field| {
+                    if (!commit) std.mem.swap(field.type, &@field(old, field.name), &@field(model, field.name));
+                    if (comptime field.type != u64) {
+                        if (comptime @typeInfo(field.type) == .optional) @field(old, field.name).?.deinit() else @field(old, field.name).deinit();
+                    }
+                }
+                previous.* = null;
+            }
+        }
+    };
     pub fn applyGradientsSFD(
         self: *Self,
+        learning_rate: f32,
+        momentum_beta: f32,
+        fisher_gamma: f32,
+        epsilon: f32,
+        trust_ratio: f32,
+        weight_floor: f32,
+    ) AccelError!void {
+        var previous: ?Previous = null;
+        errdefer Previous.finish(&previous, self, false);
+        try self.stageUpdate(&previous, learning_rate, momentum_beta, fisher_gamma, epsilon, trust_ratio, weight_floor);
+        Previous.finish(&previous, self, true);
+    }
+    pub fn stageUpdate(
+        self: *Self,
+        previous: *?Previous,
         learning_rate: f32,
         momentum_beta: f32,
         fisher_gamma: f32,
@@ -4273,12 +4368,14 @@ pub const EmbeddingAccelerator = struct {
         var committed_grad = false;
         defer if (!committed_grad) new_grad.deinitUnlocked();
 
-        var old_weight = self.weight;
-        var old_master = self.master_weight;
-        var old_momentum = self.momentum_state;
-        var old_fisher = self.fisher_state;
-        var old_grad = self.grad_weight;
-
+        previous.* = .{
+            .weight = self.weight,
+            .master_weight = self.master_weight,
+            .momentum_state = self.momentum_state,
+            .fisher_state = self.fisher_state,
+            .grad_weight = self.grad_weight,
+            .optimizer_step = self.optimizer_step,
+        };
         self.weight = new_shadow;
         self.master_weight = FutharkArray2DF32.adoptUnlocked(owner, new_master.?, self.vocab_size, self.dim);
         self.momentum_state = FutharkArray2DF32.adoptUnlocked(owner, new_momentum.?, self.vocab_size, self.dim);
@@ -4287,11 +4384,6 @@ pub const EmbeddingAccelerator = struct {
         committed_shadow = true;
         committed_grad = true;
 
-        old_weight.deinitUnlocked();
-        old_master.deinitUnlocked();
-        old_momentum.deinitUnlocked();
-        old_fisher.deinitUnlocked();
-        old_grad.deinitUnlocked();
         self.optimizer_step += 1;
         try self.checkInvariantsWithOwnerUnlocked(owner);
     }
@@ -4366,6 +4458,40 @@ pub const EmbeddingAccelerator = struct {
         old_momentum.deinitUnlocked();
         old_fisher.deinitUnlocked();
         try self.checkInvariantsWithOwnerUnlocked(owner);
+    }
+
+    pub const Geometry = struct {
+        minimum: f32,
+        mean: f32,
+        maximum: f32,
+        cosine: f32,
+        rank: f32,
+        variance: f32,
+        centroid_norm: f32,
+    };
+
+    pub fn sourceGeometry(self: *Self) AccelError!Geometry {
+        const owner = try self.requireOwnerLive();
+        owner.lock();
+        defer owner.unlock();
+        try self.checkInvariantsWithOwnerUnlocked(owner);
+        const handle = try owner.requireHandleUnlocked();
+        var result: ?*futhark.GeometryTuple = null;
+        const rc = futhark.futhark_entry_embedding_geometry(handle, &result, self.weight.arr);
+        defer if (result) |tuple| {
+            _ = futhark.futhark_free_opaque_tup7_f32_f32_f32_f32_f32_f32_f32(handle, tuple);
+        };
+        if (rc != 0 or result == null) return owner.recordFailureUnlocked(AccelError.FutharkComputeLossFailed);
+        var g: Geometry = undefined;
+        inline for (std.meta.fields(Geometry), 0..) |field, i| {
+            const project = @field(futhark, std.fmt.comptimePrint("futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_{d}", .{i}));
+            if (project(handle, &@field(g, field.name), result.?) != 0) return owner.recordFailureUnlocked(AccelError.FutharkComputeLossFailed);
+        }
+        try owner.syncContextUnlocked();
+        inline for (std.meta.fields(Geometry)) |field| {
+            if (!std.math.isFinite(@field(g, field.name))) return owner.recordFailureUnlocked(AccelError.FutharkComputeLossFailed);
+        }
+        return g;
     }
 
     pub fn sourceSumSquares(self: *Self) AccelError!f32 {
@@ -4662,7 +4788,7 @@ pub const FrozenEmbedding = struct {
         allocator: std.mem.Allocator,
         vocab_size: usize,
         dim: usize,
-        master_values: []const f32,
+        master_values: []align(1) const f32,
     ) AccelError!Self {
         _ = try ctx.requireOwner();
         if (vocab_size == 0 or dim == 0) return AccelError.InvalidDimensions;
@@ -4671,7 +4797,7 @@ pub const FrozenEmbedding = struct {
         if (!allFiniteF32(master_values)) return AccelError.InvalidHyperparameter;
         const owner = try ctx.retainOwner();
         errdefer owner.release();
-        var master = try FutharkArray2DF32.newFromFlat(ctx, master_values, vocab_size, dim);
+        var master = try FutharkArray2DF32.uploadMapped(ctx, allocator, master_values, vocab_size, dim);
         defer master.deinit();
         var weight = try convertMasterToF16_2D(ctx, &master);
         errdefer weight.deinit();

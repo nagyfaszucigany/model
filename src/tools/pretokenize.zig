@@ -228,7 +228,9 @@ pub fn main() !void {
         const text = try text_tools.extractText(arena.allocator(), record.items);
 
         tokens.clearRetainingCapacity();
+        try tokens.append(MGT.SPECIAL_TOKENS.BOS);
         try tokenizer.encodeBounded(text, truncation_limit, &tokens);
+        if (tokens.items.len < window_length) try tokens.append(MGT.SPECIAL_TOKENS.EOS);
         if (std.mem.indexOfScalar(u32, tokens.items, pad_token_id) != null) return CliError.InvalidInput;
 
         if (tokens.items.len > window_length) {
