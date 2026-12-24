@@ -869,3 +869,6 @@ entry rsf_train_causal [b][n][h][layers]
   let scale = map (map (map (\x -> finite32 (f64.f32 factor*x))))
   in (scale gs,scale gt,copy delta,
       finite32 loss,finite32 drift,finite32 (total/divisor))
+
+entry zeros_tensor_f32 (rows:i64) (cols:i64) (width:i64) : *[rows][cols][width]f32 =
+  replicate rows (replicate cols (replicate width 0f32))

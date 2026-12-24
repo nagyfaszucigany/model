@@ -2811,7 +2811,16 @@ pub const RSFAccelerator = struct {
         const clip_max_f32: f32 = self.clip_max;
 
         var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
-        const kernel = if (self.causal_training) &futhark.futhark_entry_rsf_train_causal else &futhark.futhark_entry_rsf_train_prediction;
+        const fast = gpu_enabled and self.causal_training and self.model_dim == 32768 and inputs.dim1 == 512 and
+            inputs.dim0 <= 64 and self.num_layers <= 1024 and self.diffusion_enabled and self.diffusion_radix == 1 and
+            self.diffusion_stages == 15 and self.diffusion_block == self.model_dim and logdet_weight == 0 and
+            reconstruction_alpha == 0 and grad_mean and std.mem.allEqual(usize, sequence_lengths, inputs.dim1);
+        const kernel = if (fast)
+            @extern(@TypeOf(&futhark.futhark_entry_rsf_train_causal), .{ .name = "jaide_train_causal_wide" })
+        else if (self.causal_training)
+            &futhark.futhark_entry_rsf_train_causal
+        else
+            &futhark.futhark_entry_rsf_train_prediction;
         const backward_rc = kernel(
             handle,
             &tuple,

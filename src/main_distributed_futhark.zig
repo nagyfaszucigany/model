@@ -425,7 +425,7 @@ fn synchronizeStageStatus(
 }
 
 pub fn main() !void {
-    var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{ .stack_trace_frames = 3 }){};
+    var general_purpose_allocator = std.heap.GeneralPurposeAllocator(.{ .stack_trace_frames = 0 }){};
     defer _ = general_purpose_allocator.deinit();
     const allocator = general_purpose_allocator.allocator();
 

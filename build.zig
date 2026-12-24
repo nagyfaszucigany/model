@@ -53,7 +53,15 @@ fn applyAccel(artifact: *std.Build.Step.Compile, cfg: AccelConfig, with_nccl: bo
     artifact.addIncludePath(cfg.include);
     artifact.addCSourceFile(.{ .file = cfg.kernels_c, .flags = cfg.cflags });
     artifact.addCSourceFile(.{ .file = cfg.abi_check_c, .flags = cfg.cflags });
-    if (cfg.gpu) linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
+    if (cfg.gpu) {
+        linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
+        const b = artifact.step.owner;
+        const compile = b.addSystemCommand(&.{ b.pathJoin(&.{ cfg.cuda_prefix, "bin", "nvcc" }), "-std=c++17", "-O3", "-arch=compute_80", "-code=compute_80", "-Xcompiler=-fPIC", "-Xcompiler=-fno-exceptions", "-c" });
+        compile.addPrefixedDirectoryArg("-I", cfg.include);
+        compile.addFileArg(b.path("src/hw/accel/causal_wide.cu"));
+        compile.addArg("-o");
+        artifact.addObjectFile(compile.addOutputFileArg("causal_wide.o"));
+    }
     artifact.root_module.addOptions("build_options", cfg.options);
     artifact.root_module.addImport("jaide", cfg.jaide);
 }
