@@ -910,8 +910,8 @@ pub fn main() !void {
     const checkpoint_version = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_CHECKPOINT_VERSION")) orelse dtf.CHECKPOINT_VERSION;
     const seed_offset = (try parseOptionalEnvironmentUsize(allocator, "JAIDE_SEED_OFFSET")) orelse 0;
     const embedding_seed = std.math.add(u64, 42, std.math.cast(u64, seed_offset) orelse return error.InvalidConfig) catch return error.InvalidConfig;
-    if (checkpoint_version != dtf.CHECKPOINT_VERSION and checkpoint_version != dtf.CONTEXT_VERSION) return error.InvalidConfig;
-    if (checkpoint_version == dtf.CONTEXT_VERSION and (!target_source_frozen or model_dim % 4 != 0)) return error.InvalidConfig;
+    if (checkpoint_version != dtf.CHECKPOINT_VERSION and checkpoint_version != dtf.CONTEXT_VERSION and checkpoint_version != dtf.STREAM_VERSION) return error.InvalidConfig;
+    if ((checkpoint_version == dtf.CONTEXT_VERSION or checkpoint_version == dtf.STREAM_VERSION) and (!target_source_frozen or model_dim % 4 != 0)) return error.InvalidConfig;
     if (spectral_target_norm <= 0.0 or spectral_interval == 0 or trust_ratio <= 0.0 or trust_ratio > 1.0 or weight_floor <= 0.0 or gradient_clip_norm <= 0.0) return error.InvalidConfig;
 
     const dataset_path_owned: ?[]u8 = std.process.getEnvVarOwned(

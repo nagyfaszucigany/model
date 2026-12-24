@@ -763,3 +763,64 @@ test "SSI round trip preserves position bits and rejects malformed serialized tr
     stream.reset();
     try std.testing.expectError(error.InvalidData, jaide.ssi.SSI.deserialize(allocator, stream.reader()));
 }
+
+test "ranked context uses a distant prefix and never a future token" {
+    const a = std.testing.allocator;
+    var seq: [1025]u32 = undefined;
+    for (&seq, 0..) |*x, i| x.* = @intCast(1000 + i);
+    seq[0] = 77;
+    seq[1] = 98;
+    seq[1023] = 77;
+    var left: [seq.len * 4]i64 = undefined;
+    var right: [seq.len * 4]i64 = undefined;
+    const encode = jaide.stream_context.encode;
+    @memcpy(seq[992..1023], seq[0..31]);
+    seq[992] = 99;
+    _ = try encode(a, &seq, 4096, &left);
+    try std.testing.expectEqual(@as(i64, 98 * 4 + 3), left[1023 * 4 + 3]);
+    seq[1] = 97;
+    _ = try encode(a, &seq, 4096, &right);
+    try std.testing.expectEqual(@as(i64, 97 * 4 + 3), right[1023 * 4 + 3]);
+    seq[1024] = 66;
+    _ = try encode(a, &seq, 4096, &left);
+    try std.testing.expectEqualSlices(i64, left[0..4096], right[0..4096]);
+    var stream = try jaide.stream_context.Stream.init(a);
+    defer stream.deinit();
+    for (seq, 0..) |token, i| {
+        try stream.push(token);
+        const ids = stream.resolve(seq[i -| 3 .. i + 1], 4096);
+        for (ids, 0..) |row, b| try std.testing.expectEqual(@as(i64, @intCast(4 * row + b)), left[4 * i + b]);
+    }
+}
+
+test "RSF latent retrieval scores past continuations without sharing request state" {
+    const a = std.testing.allocator;
+    var flow = try jaide.rsf.RSF.init(a, 16, 4);
+    defer flow.deinit();
+    var embedding = try jaide.learned_embedding.LearnedEmbedding.init(a, 128, 32, 42);
+    defer embedding.deinit();
+    var stream = try jaide.stream_context.Stream.init(a);
+    defer stream.deinit();
+    var recall = try jaide.latent_recall.Recall.init(a, &flow);
+    defer recall.deinit();
+    var row = try tensor.Tensor.init(a, &.{ 1, 32 });
+    defer row.deinit();
+    var prompt: [128]u32 = undefined;
+    for (&prompt, 0..) |*x, i| x.* = @intCast(i % 32 + 10);
+    prompt[64] = 77;
+    try recall.ingest(&stream, &prompt, &embedding, &row);
+    try std.testing.expectEqual(@as(usize, 3), recall.memory.size);
+    try jaide.latent_recall.Recall.gather(&stream, &prompt, &embedding, row.data);
+    var det: [1]f32 = undefined;
+    try flow.forwardWithLogDet(&row, &det);
+    var history: [jaide.latent_recall.capacity]jaide.latent_recall.Suggestion = undefined;
+    const n = try recall.suggest(prompt[124..], row.data, det[0], &history);
+    try std.testing.expect(n > 0);
+    for (history[0..n]) |entry| {
+        try std.testing.expect(entry.token == 10 or entry.token == 77);
+        try std.testing.expect(std.math.isFinite(entry.bonus) and entry.bonus > 0);
+    }
+    var empty = try jaide.latent_recall.Recall.init(a, &flow);
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try empty.suggest(prompt[124..], row.data, det[0], &history));
+}

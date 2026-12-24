@@ -1,3 +1,5 @@
+pub const latent_recall = @import("core/latent_recall.zig");
+pub const stream_context = @import("core/stream_context.zig");
 pub const context_embedding = @import("core/context_embedding.zig");
 pub const types = @import("core/types.zig");
 pub const tensor = @import("core/tensor.zig");

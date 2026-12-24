@@ -17,6 +17,7 @@ const sfd = @import("../optimizer/sfd.zig");
 const mmap_dataset = @import("mmap_token_dataset.zig");
 pub const CHECKPOINT_MAGIC = checkpoint_envelope.MAGIC;
 pub const CHECKPOINT_VERSION = checkpoint_envelope.VERSION;
+pub const STREAM_VERSION = checkpoint_envelope.STREAM_VERSION;
 pub const CONTEXT_VERSION = checkpoint_envelope.CONTEXT_VERSION;
 pub const CHECKPOINT_TRAILER = checkpoint_envelope.TRAILER;
 pub const sfd_fisher_gamma_default: f32 = 0.99;
@@ -813,7 +814,8 @@ pub const DistributedTrainerFuthark = struct {
             actual_model_dim,
             config.embedding_seed,
         );
-        gpu_embedding.contextual = config.checkpoint_version == CONTEXT_VERSION;
+        gpu_embedding.streaming = config.checkpoint_version == STREAM_VERSION;
+        gpu_embedding.contextual = gpu_embedding.streaming or config.checkpoint_version == CONTEXT_VERSION;
         var gpu_embedding_committed = false;
         errdefer if (!gpu_embedding_committed) gpu_embedding.deinit();
         var target_source: ?accel.FrozenEmbedding = null;
@@ -1477,6 +1479,11 @@ pub const DistributedTrainerFuthark = struct {
             var no_next: ?PreparedBatch = null;
             const result = try self.trainPreparedStepFuthark(&prepared, null, &no_next);
             if (no_next) |*next| next.deinit();
+            if (self.coordinator.isRoot() and (result.step <= 50 or result.step % 10 == 0)) {
+                std.debug.print("[Step {d}] Loss: {d:.10} | LogDet: {d:.6} | SourceRMS: {d:.9}\n", .{
+                    result.step, result.loss, result.logdet_mean, result.source_rms,
+                });
+            }
             if (result.sample_weight > 0.0) {
                 weighted_loss += @as(f64, result.loss) * result.sample_weight;
                 weight += result.sample_weight;
@@ -1845,7 +1852,17 @@ pub const DistributedTrainerFuthark = struct {
         defer if (fused_result) |*value| value.deinit();
         if (local_failure == null) {
             if (tensors) |*held| {
-                fused_result = captureFailure(&local_failure, self.accelerator.fusedTrainingStep(
+                if (self.config.checkpoint_version == STREAM_VERSION) {
+                    if (completed_step == 1 and self.coordinator.isRoot()) std.debug.print("[Training] checkpoint=v9 objective=midpoint context=SSI+Ranker\n", .{});
+                    fused_result = captureFailure(&local_failure, self.accelerator.fusedMidpointTrainingStep(
+                        &held.inputs,
+                        &held.targets,
+                        prepared.real_sequence_lengths,
+                        self.config.grad_mean,
+                        if (self.config.grad_mean) local_fraction else 1.0,
+                        self.config.logdet_weight,
+                    ));
+                } else fused_result = captureFailure(&local_failure, self.accelerator.fusedTrainingStep(
                     &held.inputs,
                     &held.targets,
                     prepared.real_sequence_lengths,
@@ -2622,7 +2639,8 @@ pub const DistributedTrainerFuthark = struct {
                 pending_emb_dim,
                 master,
             );
-            loaded_gpu_embedding.?.contextual = version == CONTEXT_VERSION;
+            loaded_gpu_embedding.?.streaming = version == STREAM_VERSION;
+            loaded_gpu_embedding.?.contextual = loaded_gpu_embedding.?.streaming or version == CONTEXT_VERSION;
             try loaded_gpu_embedding.?.setOptimizerState(
                 master,
                 pending_emb_momentum orelse return TrainerError.CheckpointCorrupted,

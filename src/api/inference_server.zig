@@ -195,7 +195,7 @@ fn checkpointSkipGraph(reader: anytype) !void {
     }
 }
 
-fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_target: *?[]f32, contextual: *bool) !ModelFormat {
+fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_target: *?[]f32, contextual: *bool, streaming: *bool) !ModelFormat {
     const file = try checkpointOpenReadFile(path);
     defer file.close();
 
@@ -321,7 +321,8 @@ fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8, frozen_targ
     _ = reader.inner.readByte() catch |err| {
         if (err != error.EndOfStream) return err;
         model.setMGT(tokenizer_ptr);
-        contextual.* = version == checkpoint_schema.CONTEXT_VERSION;
+        streaming.* = version == checkpoint_schema.STREAM_VERSION;
+        contextual.* = streaming.* or version == checkpoint_schema.CONTEXT_VERSION;
         frozen_target.* = target_weights;
         return model;
     };
@@ -524,8 +525,9 @@ const ConnectionContext = struct {
     client_addr: net.Address,
 };
 
+const latent_recall = @import("../core/latent_recall.zig");
 const TokenSupport = struct {
-    entries: [MAX_KNOWLEDGE_CUES]struct { token: u32, bonus: f64 } = undefined,
+    entries: [MAX_KNOWLEDGE_CUES + latent_recall.capacity]latent_recall.Suggestion = undefined,
     count: usize = 0,
 
     fn get(self: *const TokenSupport, token: u32) f64 {
@@ -574,6 +576,7 @@ const LoadedInferenceState = struct {
     ssi: ?SSI = null,
     frozen_target: ?[]f32 = null,
     contextual: bool = false,
+    streaming: bool = false,
     embedding: ?LearnedEmbedding = null,
     nsir_graph: ?SelfSimilarRelationalGraph = null,
     chaos_kernel: ?ChaosCoreKernel = null,
@@ -722,7 +725,7 @@ pub const InferenceServer = struct {
         errdefer staged.deinit();
 
         staged.model = if (try isDistributedCheckpoint(path))
-            try loadDistributedCheckpoint(self.allocator, path, &staged.frozen_target, &staged.contextual)
+            try loadDistributedCheckpoint(self.allocator, path, &staged.frozen_target, &staged.contextual, &staged.streaming)
         else
             try importModel(path, self.allocator);
 
@@ -1500,6 +1503,12 @@ pub const InferenceServer = struct {
         var generated = std.ArrayList(u32).init(allocator);
         errdefer generated.deinit();
         if (prompt_tokens.len == 0) return error.InvalidInferenceToken;
+        const Stream = @import("../core/stream_context.zig").Stream;
+        var stream: ?Stream = if (state.streaming) try Stream.init(allocator) else null;
+        defer if (stream) |*s| s.deinit();
+        var recall: ?latent_recall.Recall = if (state.streaming) try latent_recall.Recall.init(allocator, state.model.?.rsf.?) else null;
+        defer if (recall) |*memory| memory.deinit();
+        if (stream) |*s| try recall.?.ingest(s, prompt_tokens, embedding, &tensor);
         var prefix: [context_embedding.order]u32 = undefined;
         var count = @min(prefix.len, prompt_tokens.len);
         @memcpy(prefix[0..count], prompt_tokens[prompt_tokens.len - count ..]);
@@ -1509,7 +1518,9 @@ pub const InferenceServer = struct {
         const original = try allocator.alloc(f32, embedding.dim);
         defer allocator.free(original);
         for (0..max_count) |_| {
-            if (state.contextual) {
+            if (stream) |*s| {
+                try latent_recall.Recall.gather(s, prefix[0..count], embedding, original);
+            } else if (state.contextual) {
                 try context_embedding.gather(original, embedding.weight.data, prefix[0..count]);
             } else {
                 const last_token = prefix[count - 1];
@@ -1517,12 +1528,21 @@ pub const InferenceServer = struct {
                 @memcpy(original, embedding.weight.data[@as(usize, last_token) * embedding.dim ..][0..embedding.dim]);
             }
             @memcpy(tensor.data, original);
-            try state.model.?.rsf.?.forward(&tensor);
+            var logdet: [1]f32 = undefined;
+            if (state.streaming) {
+                try state.model.?.rsf.?.forwardWithLogDet(&tensor, &logdet);
+            } else try state.model.?.rsf.?.forward(&tensor);
             if (!self.symplecticInversionDriftPasses(allocator, original, original.len, original.len, tensor.data)) {
                 return error.InferenceInversionDrift;
             }
 
-            const support = guidance.nextTokenSupport(generated.items);
+            var support = guidance.nextTokenSupport(generated.items);
+            if (recall) |*memory| {
+                var history: [latent_recall.capacity]latent_recall.Suggestion = undefined;
+                const found = try memory.suggest(prefix[0..count], tensor.data, logdet[0], &history);
+                @memcpy(support.entries[support.count..][0..found], history[0..found]);
+                support.count += found;
+            }
             if (filter_active) ngram_filter.mark(blocked, generated.items, no_repeat_ngram_size);
             const next_token = try self.selectTokenFromFlowState(tensor.data, &support, blocked);
             if (next_token == 0) {
@@ -1535,6 +1555,7 @@ pub const InferenceServer = struct {
                 std.mem.copyForwards(u32, prefix[0 .. count - 1], prefix[1..]);
                 count -= 1;
             }
+            if (stream) |*s| try s.push(next_token);
             prefix[count] = next_token;
             count += 1;
         }

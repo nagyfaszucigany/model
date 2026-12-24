@@ -129,6 +129,7 @@ pub const Ranker = struct {
 
     fn createHead(allocator: Allocator, seed: u64) !RSF {
         var head = try RSF.initWithConfig(allocator, RankerConfig.HEAD_DIM, RankerConfig.HEAD_LAYERS, .{
+            .allow_gpu = false,
             .global_diffusion = false,
             .clip_min = -5.0,
             .clip_max = 5.0,
@@ -146,7 +147,19 @@ pub const Ranker = struct {
         const model_dim = try model.dim();
         if (model_dim == 0) return error.InvalidParameter;
         const model_gd = try model.globalDiffusionEnabled();
+        var result = try initTokenIndex(allocator, num_ngrams, num_hash_funcs, seed);
+        result.model_id = model.id;
+        result.model_dim = model_dim;
+        result.model_global_diffusion = model_gd;
+        return result;
+    }
 
+    pub fn scoreRetrieved(self: *const Ranker, tokens: []const u32, query: []const u32, position: u64, retrieved: []const types.RankedSegment, allocator: Allocator) !f32 {
+        return self.combinedScore(tokens, query, position, position, retrieved, null, allocator);
+    }
+
+    pub fn initTokenIndex(allocator: Allocator, num_ngrams: usize, num_hash_funcs: usize, seed: u64) !Ranker {
+        if (num_ngrams == 0 or num_ngrams > RankerConfig.MAX_NGRAM_ORDER or num_hash_funcs == 0) return error.InvalidParameter;
         const weights = try allocator.alloc(f32, num_ngrams);
         errdefer allocator.free(weights);
 
@@ -181,9 +194,9 @@ pub const Ranker = struct {
             .allocator = allocator,
             .head = head,
             .head_sfd = head_sfd,
-            .model_id = model.id,
-            .model_dim = model_dim,
-            .model_global_diffusion = model_gd,
+            .model_id = 0,
+            .model_dim = 0,
+            .model_global_diffusion = false,
         };
     }
 
@@ -335,12 +348,12 @@ pub const Ranker = struct {
         return self.headForwardAlloc(z, self.allocator);
     }
 
-    fn fusedFromZ(self: *Ranker, z: [4]f32, allocator: Allocator) !f32 {
+    pub fn fusedFromZ(self: *Ranker, z: [4]f32, allocator: Allocator) !f32 {
         const raw = try self.headForwardAlloc(z, allocator);
         return sigmoidScale(raw * (RankerConfig.MAX_RAW_SCORE / RankerConfig.RAW_FUSE_DIVISOR));
     }
 
-    fn criteriaVector(
+    pub fn criteriaVector(
         self: *Ranker,
         model: *RSF,
         query_state: *const RSFLatentState,
@@ -1359,12 +1372,15 @@ pub const Ranker = struct {
             }
         }
 
+        try self.fitCriteria(zs, labels, epochs);
+    }
+
+    pub fn fitCriteria(self: *Ranker, zs: []const [4]f32, labels: []const f32, epochs: usize) !void {
+        const n = zs.len;
+        if (n == 0 or labels.len != n) return error.InvalidParameter;
         const order = try self.allocator.alloc(usize, n);
         defer self.allocator.free(order);
-        i = 0;
-        while (i < n) : (i += 1) {
-            order[i] = i;
-        }
+        for (order, 0..) |*entry, idx| entry.* = idx;
         const SortCtx = struct {
             labels: []const f32,
             pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {

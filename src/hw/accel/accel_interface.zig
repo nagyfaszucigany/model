@@ -57,6 +57,7 @@ pub const AccelError = error{
     OptimizerStepOverflow,
     InvalidAlignment,
     InvalidCausalMask,
+    RetrievalFailed,
 };
 
 pub const BackendDiagnostics = struct {
@@ -3707,6 +3708,8 @@ pub const embedding_scratch_initial_positions: usize = 1024;
 
 pub const EmbeddingAccelerator = struct {
     contextual: bool = false,
+    streaming: bool = false,
+    reported_stream: bool = false,
     owner: ?*ContextOwner,
     allocator: std.mem.Allocator,
     weight: FutharkArray2DF16,
@@ -3972,6 +3975,22 @@ pub const EmbeddingAccelerator = struct {
             const order = context_embedding.order;
             if (self.dim % order != 0 or sequence_length == 0) return AccelError.InvalidDimensions;
             const target = try self.ensureScratchTokensUnlocked(try checkedElementCount2(tokens.len, order));
+            if (self.streaming) {
+                if (tokens.len % sequence_length != 0) return error.InvalidDimensions;
+                var hits: usize = 0;
+                var start: usize = 0;
+                while (start < tokens.len) : (start += sequence_length) {
+                    hits += @import("../../core/stream_context.zig").encode(std.heap.c_allocator, tokens[start..][0..sequence_length], self.vocab_size, target[start * order ..][0 .. sequence_length * order]) catch |err| {
+                        std.log.err("SSI ranker failed: {s}", .{@errorName(err)});
+                        return error.RetrievalFailed;
+                    };
+                }
+                if (!self.reported_stream) {
+                    std.debug.print("[SSI] ranked history matched {d}/{d} input positions, segment=32, k=6\n", .{ hits, tokens.len });
+                    self.reported_stream = true;
+                }
+                return target;
+            }
             for (tokens, 0..) |token, i| {
                 if (token >= self.vocab_size) return AccelError.InvalidToken;
                 const prefix = tokens[i - i % sequence_length .. i + 1];

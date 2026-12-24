@@ -341,3 +341,39 @@ test "contextual embedding agrees with inference and scatters exact gradients wi
     try std.testing.expectError(error.InvalidContextToken, jaide.context_embedding.gather(&row, &source, &.{23}));
     try std.testing.expectError(error.InvalidContextDimensions, jaide.context_embedding.gather(&row, &source, &.{}));
 }
+
+test "v9 uses ranked rows in both forward and gradient scatter with isolated sequences" {
+    const allocator = std.testing.allocator;
+    var model = try jaide.accel.RSFAccelerator.initMultiLayerWithSeed(8, 2, allocator, true, 431);
+    defer model.deinit();
+    var embedding = try jaide.accel.EmbeddingAccelerator.init(allocator, &model.ctx, 128, 8, 17);
+    defer embedding.deinit();
+    embedding.contextual = true;
+    embedding.streaming = true;
+    var tokens: [2 * 64]u32 = undefined;
+    for (&tokens, 0..) |*x, i| x.* = @intCast(i % 64 + 4);
+    tokens[63] = tokens[0];
+    tokens[127] = tokens[64];
+    tokens[65] = 90;
+    const lengths = [_]usize{ 64, 64 };
+    const data = try embedding.weight.valuesFlat(allocator);
+    defer allocator.free(data);
+    var input = try embedding.forwardPadded(&tokens, &lengths, 64);
+    defer input.deinit();
+    const actual = try input.valuesFlat(allocator);
+    defer allocator.free(actual);
+    var values = [_]f32{0} ** (128 * 8);
+    var expected = [_]f32{0} ** (128 * 8);
+    for ([_]usize{ 5, 90 }, 0..) |row, b| {
+        const col = (b * 64 + 63) * 8 + 6;
+        try std.testing.expectEqualSlices(f16, data[row * 8 + 6 ..][0..2], actual[col..][0..2]);
+        values[col] = 1;
+        expected[row * 8 + 6] = 1;
+    }
+    var delta = try jaide.accel.FutharkArray3DF32.newFromFlat(&model.ctx, &values, 2, 64, 8);
+    defer delta.deinit();
+    try embedding.backwardPaddedAccumulate(&tokens, &lengths, &delta);
+    const gradient = try embedding.readGradient(allocator);
+    defer allocator.free(gradient);
+    try std.testing.expectEqualSlices(f32, &expected, gradient);
+}

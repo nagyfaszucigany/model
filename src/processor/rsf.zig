@@ -83,6 +83,7 @@ pub const RSFLayerConfig = struct {
     grad_mean: bool = true,
 };
 pub const RSFConfig = struct {
+    allow_gpu: bool = true,
     clip_min: f32 = -5.0,
     clip_max: f32 = 5.0,
     grad_mean: bool = true,
@@ -1880,6 +1881,7 @@ fn layerGPUCompatible(layer: *const LayerCore, cfg: *const RSFConfig, dim: usize
     return std.math.isFinite(layer.clip_min) and std.math.isFinite(layer.clip_max) and layer.clip_min < layer.clip_max;
 }
 fn modelGPUCompatible(core: *const RSFCore) bool {
+    if (!core.cfg.allow_gpu) return false;
     if (comptime !accel.gpu_enabled) return false;
     if (core.layers.len == 0) return false;
     if (core.num_layers != core.layers.len) return false;

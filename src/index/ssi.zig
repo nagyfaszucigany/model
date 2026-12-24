@@ -420,6 +420,11 @@ pub const SSI = struct {
         return true;
     }
 
+    pub fn addTokens(self: *SSI, tokens: []const u32, position: u64, anchor: bool) !void {
+        if (tokens.len == 0) return error.EmptyInput;
+        try self.addSequenceWithMetadata(tokens, position, 0, if (anchor) computeAnchorHash(tokens, position) else 0, &.{}, 0, 0);
+    }
+
     fn addSequenceWithMetadata(
         self: *SSI,
         tokens: []const u32,

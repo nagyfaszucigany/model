@@ -274,8 +274,11 @@ entry embedding_spectral_normalize [vocab_size][dim]
   let restart = best < f64.sqrt largest
   let final_v = if restart then axis else right
   let final_u = if restart then fallback else left
-  let normalized = rescale w (spectral_bound w) target
   let before = f64.max best (f64.sqrt largest)
+  let bound = if power_iters == 0 || dim <= 2 || vocab_size <= 2
+              then spectral_bound w
+              else before
+  let normalized = rescale w bound target
   let after = norm64 (matvec normalized final_v)
   in (normalized, map f32.f64 final_u, map f32.f64 final_v, finite32 before, finite32 after)
 

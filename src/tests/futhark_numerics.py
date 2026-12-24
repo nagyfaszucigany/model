@@ -81,6 +81,14 @@ class AcceleratedNumerics(unittest.TestCase):
         self.close(zero, [[[0, 0]]])
         self.close(after, 0)
 
+    def test_embedding_power_iteration_uses_spectral_scale(self):
+        matrix = [[0.75, 0, 0], [0, 0.75, 0], [0, 0, 0.75]]
+        result, _, _, before, after = self.invoke(
+            "embedding_spectral_normalize", matrix, [1, 0, 0], [1, 0, 0], 8, 0.9)
+        self.close(result, matrix)
+        self.close(before, 0.75)
+        self.close(after, 0.75)
+
     def test_spectral_null_space(self):
         for steps in [0, 1, 4]:
             result, u, v, before, after = self.invoke(
