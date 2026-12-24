@@ -2779,7 +2779,7 @@ pub fn couplingInverseHalves(params: RSFCouplingParams, y1: []f32, y2: []f32, sc
         scale[d] = factor;
         y1[d] /= factor;
     }
-    return logdet;
+    return -logdet;
 }
 
 pub fn couplingForwardRows(params: RSFCouplingParams, rows: []f32, batch: usize, scale: []f32, trans: []f32) Error!f64 {
@@ -3660,6 +3660,72 @@ pub fn causalKeyAccumulate(mask: types.RSFSequenceMask, x2_in: []const f32, t: u
     }
 }
 
+pub fn causalKeyAdvance(mask: types.RSFSequenceMask, x2_in: []const f32, t: usize, key_out: []f32) void {
+    const dim = key_out.len;
+    if (dim == 0) return;
+    if (mask.full_causal) {
+        if (t == 0) {
+            @memset(key_out, 0.0);
+            return;
+        }
+        const src = (t - 1) * dim;
+        if (src + dim > x2_in.len) return;
+        for (0..dim) |d| key_out[d] += x2_in[src + d];
+        return;
+    }
+    causalKeyAccumulate(mask, x2_in, t, key_out);
+}
+
+pub threadlocal var last_causal_key_stats: CausalKeyStats = CausalKeyStats{};
+
+pub const CausalKeyStats = struct {
+    key_rms: f64 = 0.0,
+    key_max_abs: f64 = 0.0,
+    saturated_fraction: f64 = 0.0,
+    channel_count: usize = 0,
+    sample_count: usize = 0,
+};
+
+pub fn causalKeyStats(
+    mask: types.RSFSequenceMask,
+    x2_in: []const f32,
+    params: RSFCouplingParams,
+    out: *CausalKeyStats,
+) Error!void {
+    const dim = params.dim;
+    const seq_len = mask.seq_len;
+    if (dim == 0 or seq_len == 0) return Error.InvalidShape;
+    const required = std.math.mul(usize, seq_len, dim) catch return Error.Overflow;
+    if (x2_in.len < required) return Error.DataLengthMismatch;
+    const scratch = std.heap.page_allocator.alloc(f32, dim) catch return Error.OutOfMemory;
+    defer std.heap.page_allocator.free(scratch);
+    const k = scratch[0..dim];
+    @memset(k, 0.0);
+    var sum_sq: f64 = 0.0;
+    var max_abs: f64 = 0.0;
+    var saturated: usize = 0;
+    var t: usize = 0;
+    while (t < seq_len) : (t += 1) {
+        causalKeyAdvance(mask, x2_in, t, k);
+        for (0..dim) |d| {
+            const value = k[d];
+            const magnitude = @abs(@as(f64, value));
+            sum_sq += value * value;
+            if (magnitude > max_abs) max_abs = magnitude;
+            const raw = params.scaleWeight(d) * value + params.scaleBias(d);
+            if (raw < params.clip_min or raw > params.clip_max) saturated += 1;
+        }
+    }
+    const elements = @as(f64, @floatFromInt(std.math.mul(usize, seq_len, dim) catch return Error.Overflow));
+    out.* = .{
+        .key_rms = @sqrt(sum_sq / elements),
+        .key_max_abs = max_abs,
+        .saturated_fraction = @as(f64, @floatFromInt(saturated)) / elements,
+        .channel_count = dim,
+        .sample_count = seq_len,
+    };
+}
+
 pub fn causalCouplingKeyCount(mask: types.RSFSequenceMask, t: usize) usize {
     return mask.rowNnz(t);
 }
@@ -3681,22 +3747,26 @@ pub fn causalCouplingForward(
     if (key.len < dim or scale.len < dim or trans.len < dim) return Error.InvalidShape;
     const required = std.math.mul(usize, seq_len, dim) catch return Error.Overflow;
     if (x1.len < required or x2.len < required or y1.len < required or y2.len < required) return Error.InvalidShape;
-    if (!mask.full_causal) {
-        if (slicesOverlap(x2, y2) or slicesOverlap(x1, y1)) return Error.InvalidArgument;
-    }
+    if (slicesOverlap(x2, y2) or slicesOverlap(x1, y1)) return Error.InvalidArgument;
     const k = key[0..dim];
     @memset(k, 0.0);
     var logdet: f64 = 0.0;
     var t: usize = 0;
-    @memset(k, 0.0);
+    var sum_sq: f64 = 0.0;
+    var max_abs: f64 = 0.0;
+    var saturated_count: usize = 0;
     while (t < seq_len) : (t += 1) {
         const base = t * dim;
-        causalKeyAccumulate(mask, x2, t, k);
+        causalKeyAdvance(mask, x2, t, k);
         var d: usize = 0;
         while (d < dim) : (d += 1) {
             const raw = params.scaleWeight(d) * k[d] + params.scaleBias(d);
             const clipped = clipCoupling(raw, params.clip_min, params.clip_max);
             logdet += clipped;
+            const magnitude = @abs(@as(f64, k[d]));
+            sum_sq += k[d] * k[d];
+            if (magnitude > max_abs) max_abs = magnitude;
+            if (raw < params.clip_min or raw > params.clip_max) saturated_count += 1;
             const factor = @exp(clipped);
             scale[d] = factor;
             y1[base + d] = x1[base + d] * factor;
@@ -3708,6 +3778,14 @@ pub fn causalCouplingForward(
             y2[base + d] = x2[base + d] + shift;
         }
     }
+    const key_elements = @as(f64, @floatFromInt(std.math.mul(usize, seq_len, dim) catch return Error.Overflow));
+    last_causal_key_stats = .{
+        .key_rms = @sqrt(sum_sq / key_elements),
+        .key_max_abs = max_abs,
+        .saturated_fraction = @as(f64, @floatFromInt(saturated_count)) / key_elements,
+        .channel_count = dim,
+        .sample_count = seq_len,
+    };
     return logdet;
 }
 
@@ -3728,6 +3806,7 @@ pub fn causalCouplingInverse(
     if (key.len < dim or scale.len < dim or trans.len < dim) return Error.InvalidShape;
     const required = std.math.mul(usize, seq_len, dim) catch return Error.Overflow;
     if (y1.len < required or y2.len < required or x1.len < required or x2.len < required) return Error.InvalidShape;
+    if (slicesOverlap(y2, x2) or slicesOverlap(y1, x1)) return Error.InvalidArgument;
     var t: usize = 0;
     while (t < seq_len) : (t += 1) {
         const base = t * dim;
@@ -3743,7 +3822,7 @@ pub fn causalCouplingInverse(
     t = 0;
     while (t < seq_len) : (t += 1) {
         const base = t * dim;
-        causalKeyAccumulate(mask, x2, t, k);
+        causalKeyAdvance(mask, x2, t, k);
         for (0..dim) |d| {
             const raw = params.scaleWeight(d) * k[d] + params.scaleBias(d);
             const clipped = clipCoupling(raw, params.clip_min, params.clip_max);
@@ -3786,7 +3865,7 @@ pub fn causalCouplingBackward(
     var logdet: f64 = 0.0;
     for (0..seq_len) |t| {
         const base = t * dim;
-        causalKeyAccumulate(mask, x2_in, t, k);
+        causalKeyAdvance(mask, x2_in, t, k);
         for (0..dim) |d| {
             const w_s = params.scaleWeight(d);
             const w_t = params.translationWeight(d);
@@ -3806,7 +3885,7 @@ pub fn causalCouplingBackward(
             dt_weight[d * coupling_width + coupling_weight_column] += g2 * y1_value;
             dt_weight[d * coupling_width + coupling_bias_column] += g2;
             dx1[base + d] = @exp(clipped) * mixed;
-            dx2[base + d] = g2 + w_s * ds;
+            dx2[base + d] = g2;
         }
     }
     if (mask.full_causal) {
@@ -3822,12 +3901,39 @@ pub fn causalCouplingBackward(
             }
         }
     } else {
+        const allocator = std.heap.page_allocator;
+        const counts = allocator.alloc(usize, seq_len) catch return Error.OutOfMemory;
+        defer allocator.free(counts);
+        @memset(counts, 0);
+        for (0..seq_len) |t| {
+            for (0..seq_len) |src| {
+                if (mask.get(t, src)) counts[src] += 1;
+            }
+        }
+        const offsets = allocator.alloc(usize, seq_len + 1) catch return Error.OutOfMemory;
+        defer allocator.free(offsets);
+        offsets[0] = 0;
+        for (counts, 0..) |c, idx| offsets[idx + 1] = offsets[idx] + c;
+        const edge_total = offsets[seq_len];
+        const consumers = allocator.alloc(usize, edge_total) catch return Error.OutOfMemory;
+        defer allocator.free(consumers);
+        const fill = allocator.alloc(usize, seq_len) catch return Error.OutOfMemory;
+        defer allocator.free(fill);
+        @memcpy(fill[0..seq_len], offsets[0..seq_len]);
+        for (0..seq_len) |t| {
+            for (0..seq_len) |src| {
+                if (mask.get(t, src)) {
+                    consumers[fill[src]] = t;
+                    fill[src] += 1;
+                }
+            }
+        }
         const incoming = key[0..dim];
-        for (0..seq_len) |i| {
-            const base = i * dim;
+        for (0..seq_len) |src| {
+            const base = src * dim;
             @memset(incoming, 0.0);
-            for (i + 1..seq_len) |t| {
-                if (!mask.get(t, i)) continue;
+            for (offsets[src]..offsets[src + 1]) |slot| {
+                const t = consumers[slot];
                 const source = t * dim;
                 for (0..dim) |d| incoming[d] += ds_scratch[source + d];
             }

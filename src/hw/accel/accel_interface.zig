@@ -2031,12 +2031,15 @@ pub const FusedStepScalars = struct {
     loss: f32,
     reconstruction_loss: f32,
     logdet_mean: f32,
+    roundtrip_loss: f32 = 0.0,
+    total_objective: f32 = 0.0,
 };
 
 pub const MidpointStepScalars = struct {
     collision_loss: f32,
     logdet_forward_mean: f32,
     logdet_backward_mean: f32,
+    total_objective: f32 = 0.0,
 };
 
 pub const FusedStepState = enum {
@@ -2046,9 +2049,15 @@ pub const FusedStepState = enum {
     deinitialized,
 };
 
-fn freeFusedTupleUnlocked(owner: *ContextOwner, tuple: *futhark.struct_futhark_opaque_tup6_fused_stack_gradients) void {
+fn freeFusedTupleUnlocked(owner: *ContextOwner, tuple: *futhark.struct_futhark_opaque_tup8_fused_stack_gradients) void {
     if (owner.requireHandleUnlocked()) |handle| {
-        _ = futhark.futhark_free_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(handle, tuple);
+        _ = futhark.futhark_free_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32(handle, tuple);
+    } else |_| {}
+}
+
+fn freeMidpointTupleUnlocked(owner: *ContextOwner, tuple: *futhark.struct_futhark_opaque_tup7_fused_stack_gradients) void {
+    if (owner.requireHandleUnlocked()) |handle| {
+        _ = futhark.futhark_free_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(handle, tuple);
     } else |_| {}
 }
 
@@ -2069,7 +2078,8 @@ pub const FusedStepResult = struct {
     stack_gradient_s: FutharkArray3DF32,
     stack_gradient_t: FutharkArray3DF32,
     input_delta: FutharkArray3DF32,
-    pending: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients,
+    pending_fused: ?*futhark.struct_futhark_opaque_tup8_fused_stack_gradients,
+    pending_midpoint: ?*futhark.struct_futhark_opaque_tup7_fused_stack_gradients,
     state: FusedStepState,
     scalars: FusedStepScalars,
     midpoint: ?MidpointStepScalars,
@@ -2083,7 +2093,7 @@ pub const FusedStepResult = struct {
         gradient_s: *futhark.struct_futhark_f32_3d,
         gradient_t: *futhark.struct_futhark_f32_3d,
         delta: *futhark.struct_futhark_f32_3d,
-        tuple: *futhark.struct_futhark_opaque_tup6_fused_stack_gradients,
+        tuple: *futhark.struct_futhark_opaque_tup8_fused_stack_gradients,
         layers: usize,
         half: usize,
         columns: usize,
@@ -2097,13 +2107,54 @@ pub const FusedStepResult = struct {
             .stack_gradient_s = FutharkArray3DF32.adoptUnlocked(owner, gradient_s, layers, half, columns),
             .stack_gradient_t = FutharkArray3DF32.adoptUnlocked(owner, gradient_t, layers, half, columns),
             .input_delta = FutharkArray3DF32.adoptUnlocked(owner, delta, batch, time, features),
-            .pending = tuple,
+            .pending_fused = tuple,
+            .pending_midpoint = null,
             .state = .pending,
             .scalars = .{ .loss = 0.0, .reconstruction_loss = 0.0, .logdet_mean = 0.0 },
             .midpoint = null,
             .map_midpoint = false,
             .failure = null,
         };
+    }
+
+    fn initOwnedMidpoint(
+        owner: *ContextOwner,
+        gradient_s: *futhark.struct_futhark_f32_3d,
+        gradient_t: *futhark.struct_futhark_f32_3d,
+        delta: *futhark.struct_futhark_f32_3d,
+        tuple: *futhark.struct_futhark_opaque_tup7_fused_stack_gradients,
+        layers: usize,
+        half: usize,
+        columns: usize,
+        batch: usize,
+        time: usize,
+        features: usize,
+    ) Self {
+        owner.retain();
+        return Self{
+            .owner = owner,
+            .stack_gradient_s = FutharkArray3DF32.adoptUnlocked(owner, gradient_s, layers, half, columns),
+            .stack_gradient_t = FutharkArray3DF32.adoptUnlocked(owner, gradient_t, layers, half, columns),
+            .input_delta = FutharkArray3DF32.adoptUnlocked(owner, delta, batch, time, features),
+            .pending_fused = null,
+            .pending_midpoint = tuple,
+            .state = .pending,
+            .scalars = .{ .loss = 0.0, .reconstruction_loss = 0.0, .logdet_mean = 0.0 },
+            .midpoint = null,
+            .map_midpoint = true,
+            .failure = null,
+        };
+    }
+
+    pub fn gradStackSumSquares(self: *const Self) AccelError!f64 {
+        const owner = self.owner orelse return AccelError.InvalidResourceState;
+        owner.lock();
+        defer owner.unlock();
+        const handle = try owner.requireHandleUnlocked();
+        var out: f64 = 0.0;
+        const rc = futhark.futhark_entry_grad_stack_sum_squares(handle, &out, self.stack_gradient_s.arr, self.stack_gradient_t.arr);
+        if (rc != 0) return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
+        return out;
     }
 
     pub fn finalize(self: *Self) AccelError!FusedStepScalars {
@@ -2133,17 +2184,36 @@ pub const FusedStepResult = struct {
         }
         const owner = self.owner orelse return AccelError.InvalidResourceState;
         const handle = try owner.requireHandleUnlocked();
-        const tuple = self.pending orelse return AccelError.InvalidResourceState;
         var loss: f32 = 0.0;
         var reconstruction: f32 = 0.0;
         var logdet: f32 = 0.0;
-        const p3 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_3(handle, &loss, tuple);
-        const p4 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_4(handle, &reconstruction, tuple);
-        const p5 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_5(handle, &logdet, tuple);
+        var roundtrip: f32 = 0.0;
+        var total: f32 = 0.0;
+        var projection_failed = false;
+        if (self.pending_fused) |tuple| {
+            const p3 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_3(handle, &loss, tuple);
+            const p4 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_4(handle, &reconstruction, tuple);
+            const p5 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_5(handle, &roundtrip, tuple);
+            const p6 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_6(handle, &logdet, tuple);
+            const p7 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_7(handle, &total, tuple);
+            projection_failed = p3 != 0 or p4 != 0 or p5 != 0 or p6 != 0 or p7 != 0;
+            freeFusedTupleUnlocked(owner, tuple);
+            self.pending_fused = null;
+        } else if (self.pending_midpoint) |tuple| {
+            const p3 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_3(handle, &loss, tuple);
+            const p4 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_4(handle, &reconstruction, tuple);
+            const p5 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_5(handle, &logdet, tuple);
+            const p6 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_6(handle, &total, tuple);
+            projection_failed = p3 != 0 or p4 != 0 or p5 != 0 or p6 != 0;
+            freeMidpointTupleUnlocked(owner, tuple);
+            self.pending_midpoint = null;
+        } else {
+            self.state = .failed;
+            self.failure = AccelError.InvalidResourceState;
+            return self.failure.?;
+        }
         const sync_status = owner.syncContextUnlocked();
-        freeFusedTupleUnlocked(owner, tuple);
-        self.pending = null;
-        if (p3 != 0 or p4 != 0 or p5 != 0) {
+        if (projection_failed) {
             self.state = .failed;
             self.failure = AccelError.FutharkTrainingStepFailed;
             return self.failure.?;
@@ -2153,7 +2223,9 @@ pub const FusedStepResult = struct {
             self.failure = sync_error;
             return sync_error;
         }
-        if (!std.math.isFinite(loss) or !std.math.isFinite(reconstruction) or !std.math.isFinite(logdet)) {
+        if (!std.math.isFinite(loss) or !std.math.isFinite(reconstruction) or !std.math.isFinite(logdet) or
+            !std.math.isFinite(roundtrip) or !std.math.isFinite(total))
+        {
             self.state = .failed;
             self.failure = AccelError.FutharkTrainingStepFailed;
             return self.failure.?;
@@ -2163,14 +2235,23 @@ pub const FusedStepResult = struct {
                 .collision_loss = loss,
                 .logdet_forward_mean = reconstruction,
                 .logdet_backward_mean = logdet,
+                .total_objective = total,
             };
             self.scalars = .{
                 .loss = loss,
                 .reconstruction_loss = loss,
                 .logdet_mean = reconstruction + logdet,
+                .roundtrip_loss = 0.0,
+                .total_objective = total,
             };
         } else {
-            self.scalars = .{ .loss = loss, .reconstruction_loss = reconstruction, .logdet_mean = logdet };
+            self.scalars = .{
+                .loss = loss,
+                .reconstruction_loss = reconstruction,
+                .logdet_mean = logdet,
+                .roundtrip_loss = roundtrip,
+                .total_objective = total,
+            };
         }
         self.state = .finalized;
         return self.scalars;
@@ -2195,9 +2276,13 @@ pub const FusedStepResult = struct {
             self.stack_gradient_t.deinitUnlocked();
             self.stack_gradient_s.deinitUnlocked();
             self.input_delta.deinitUnlocked();
-            if (self.pending) |tuple| {
+            if (self.pending_fused) |tuple| {
                 freeFusedTupleUnlocked(owner, tuple);
-                self.pending = null;
+                self.pending_fused = null;
+            }
+            if (self.pending_midpoint) |tuple| {
+                freeMidpointTupleUnlocked(owner, tuple);
+                self.pending_midpoint = null;
             }
         }
         self.reset();
@@ -2241,7 +2326,8 @@ pub const FusedStepResult = struct {
     }
 
     fn reset(self: *Self) void {
-        self.pending = null;
+        self.pending_fused = null;
+        self.pending_midpoint = null;
         self.state = .deinitialized;
         self.owner = null;
         self.map_midpoint = false;
@@ -2744,6 +2830,10 @@ pub const RSFAccelerator = struct {
         reconstruction_alpha: f32,
         forward_scale: f32,
         logdet_weight: f32,
+        reconstruction_noise: f32,
+        angular_weight: f32,
+        angular_margin: f32,
+        norm_stability_weight: f32,
     ) AccelError!FusedStepResult {
         const owner = try self.requireOwnerLive();
         try inputs.requireSameContext(&self.ctx);
@@ -2752,6 +2842,10 @@ pub const RSFAccelerator = struct {
         if (!std.math.isFinite(reconstruction_alpha) or reconstruction_alpha < 0.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(forward_scale) or forward_scale < 0.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(logdet_weight)) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(reconstruction_noise) or reconstruction_noise < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(angular_weight) or angular_weight < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(angular_margin) or angular_margin < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(norm_stability_weight) or norm_stability_weight < 0.0) return AccelError.InvalidHyperparameter;
         if (inputs.dim0 == 0 or inputs.dim1 == 0 or inputs.dim2 == 0) return AccelError.InvalidDimensions;
         if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
@@ -2802,7 +2896,7 @@ pub const RSFAccelerator = struct {
         }
         defer _ = futhark.futhark_free_f16_3d(handle, final_outputs.?);
 
-        var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
+        var tuple: ?*futhark.struct_futhark_opaque_tup8_fused_stack_gradients = null;
         const backward_rc = futhark.futhark_entry_rsf_stack_backward_gradients_fused(
             handle,
             &tuple,
@@ -2819,6 +2913,10 @@ pub const RSFAccelerator = struct {
             reconstruction_alpha,
             forward_scale,
             logdet_weight,
+            reconstruction_noise,
+            angular_weight,
+            angular_margin,
+            norm_stability_weight,
             self.diffusion_enabled,
             self.diffusion_radix,
             self.diffusion_block,
@@ -2833,9 +2931,9 @@ pub const RSFAccelerator = struct {
         var gradient_s: ?*futhark.struct_futhark_f32_3d = null;
         var gradient_t: ?*futhark.struct_futhark_f32_3d = null;
         var delta: ?*futhark.struct_futhark_f32_3d = null;
-        const p0 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
-        const p1 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
-        const p2 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_2(handle, &delta, pending_tuple);
+        const p0 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
+        const p1 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
+        const p2 = futhark.futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_2(handle, &delta, pending_tuple);
         if (p0 != 0 or p1 != 0 or p2 != 0 or gradient_s == null or gradient_t == null or delta == null) {
             if (gradient_s) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             if (gradient_t) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
@@ -3343,12 +3441,18 @@ pub const RSFAccelerator = struct {
         grad_mean: bool,
         gradient_scale: f32,
         logdet_weight: f32,
+        angular_weight: f32,
+        angular_margin: f32,
+        norm_stability_weight: f32,
     ) AccelError!FusedStepResult {
         const owner = try self.requireOwnerLive();
         try inputs.requireSameContext(&self.ctx);
         try targets.requireSameContext(&self.ctx);
         if (!std.math.isFinite(gradient_scale) or gradient_scale < 0.0 or gradient_scale > 1.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(logdet_weight)) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(angular_weight) or angular_weight < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(angular_margin) or angular_margin < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(norm_stability_weight) or norm_stability_weight < 0.0) return AccelError.InvalidHyperparameter;
         if (inputs.dim0 == 0 or inputs.dim1 == 0 or inputs.dim2 == 0) return AccelError.InvalidDimensions;
         if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
@@ -3376,7 +3480,7 @@ pub const RSFAccelerator = struct {
         const clip_min_f32: f32 = self.clip_min;
         const clip_max_f32: f32 = self.clip_max;
 
-        var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
+        var tuple: ?*futhark.struct_futhark_opaque_tup7_fused_stack_gradients = null;
         const rc = futhark.futhark_entry_rsf_stack_midpoint_fused(
             handle,
             &tuple,
@@ -3391,12 +3495,15 @@ pub const RSFAccelerator = struct {
             self.diffusion_enabled,
             grad_mean,
             gradient_scale,
+            angular_weight,
+            angular_margin,
+            norm_stability_weight,
             self.diffusion_radix,
             self.diffusion_block,
             self.diffusion_stages,
         );
         if (rc != 0 or tuple == null) {
-            if (tuple) |produced| freeFusedTupleUnlocked(owner, produced);
+            if (tuple) |produced| freeMidpointTupleUnlocked(owner, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
         }
         const pending_tuple = tuple.?;
@@ -3404,14 +3511,14 @@ pub const RSFAccelerator = struct {
         var gradient_s: ?*futhark.struct_futhark_f32_3d = null;
         var gradient_t: ?*futhark.struct_futhark_f32_3d = null;
         var delta: ?*futhark.struct_futhark_f32_3d = null;
-        const p0 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
-        const p1 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
-        const p2 = futhark.futhark_project_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_2(handle, &delta, pending_tuple);
+        const p0 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_0(handle, &gradient_s, pending_tuple);
+        const p1 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_1(handle, &gradient_t, pending_tuple);
+        const p2 = futhark.futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_2(handle, &delta, pending_tuple);
         if (p0 != 0 or p1 != 0 or p2 != 0 or gradient_s == null or gradient_t == null or delta == null) {
             if (gradient_s) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             if (gradient_t) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
             if (delta) |produced| _ = futhark.futhark_free_f32_3d(handle, produced);
-            freeFusedTupleUnlocked(owner, pending_tuple);
+            freeMidpointTupleUnlocked(owner, pending_tuple);
             return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
         }
         const half = self.model_dim / 2;
@@ -3426,10 +3533,10 @@ pub const RSFAccelerator = struct {
             _ = futhark.futhark_free_f32_3d(handle, gradient_s.?);
             _ = futhark.futhark_free_f32_3d(handle, gradient_t.?);
             _ = futhark.futhark_free_f32_3d(handle, delta.?);
-            freeFusedTupleUnlocked(owner, pending_tuple);
+            freeMidpointTupleUnlocked(owner, pending_tuple);
             return AccelError.FutharkShapeFailed;
         }
-        var result = FusedStepResult.initOwned(
+        return FusedStepResult.initOwnedMidpoint(
             owner,
             gradient_s.?,
             gradient_t.?,
@@ -3442,8 +3549,6 @@ pub const RSFAccelerator = struct {
             inputs.dim1,
             inputs.dim2,
         );
-        result.map_midpoint = true;
-        return result;
     }
 
     fn validateMaskBytes(bytes: []const u8, seq_len: usize) AccelError!void {
@@ -4186,6 +4291,100 @@ pub const EmbeddingAccelerator = struct {
         self.grad_weight = FutharkArray2DF32.adoptUnlocked(owner, clipped.?, self.vocab_size, self.dim);
         old_gradient.deinitUnlocked();
         try self.checkInvariantsWithOwnerUnlocked(owner);
+    }
+
+    pub fn clipGradientWithReference(self: *Self, clip_norm: f32, reference_sq: f64) AccelError!void {
+        const owner = try self.requireOwnerLive();
+        if (!std.math.isFinite(clip_norm) or clip_norm < 0.0) return AccelError.InvalidHyperparameter;
+        if (!std.math.isFinite(reference_sq) or reference_sq < 0.0) return AccelError.InvalidHyperparameter;
+        owner.lock();
+        defer owner.unlock();
+        try self.checkInvariantsWithOwnerUnlocked(owner);
+        const handle = try owner.requireHandleUnlocked();
+        var clipped: ?*futhark.struct_futhark_f32_2d = null;
+        const rc = futhark.futhark_entry_embedding_clip_with_reference_f32(handle, &clipped, self.grad_weight.arr, clip_norm, reference_sq);
+        if (rc != 0 or clipped == null) {
+            if (clipped) |produced| _ = futhark.futhark_free_f32_2d(handle, produced);
+            return owner.recordFailureUnlocked(AccelError.FutharkScaleWeightsFailed);
+        }
+        try validateShapeF32_2DUnlocked(owner, clipped.?, self.vocab_size, self.dim);
+        var old_gradient = self.grad_weight;
+        self.grad_weight = FutharkArray2DF32.adoptUnlocked(owner, clipped.?, self.vocab_size, self.dim);
+        old_gradient.deinitUnlocked();
+        try self.checkInvariantsWithOwnerUnlocked(owner);
+    }
+
+    pub fn clipRowRms(self: *Self, lo: f32, hi: f32) AccelError!void {
+        const owner = try self.requireOwnerLive();
+        if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or lo <= 0.0 or hi < lo) return AccelError.InvalidHyperparameter;
+        owner.lock();
+        defer owner.unlock();
+        try self.checkInvariantsWithOwnerUnlocked(owner);
+        const handle = try owner.requireHandleUnlocked();
+        var clipped: ?*futhark.struct_futhark_f32_2d = null;
+        const rc = futhark.futhark_entry_embedding_clip_row_rms(handle, &clipped, self.master_weight.arr, lo, hi);
+        if (rc != 0 or clipped == null) {
+            if (clipped) |produced| _ = futhark.futhark_free_f32_2d(handle, produced);
+            return owner.recordFailureUnlocked(AccelError.FutharkNormalizationFailed);
+        }
+        try validateShapeF32_2DUnlocked(owner, clipped.?, self.vocab_size, self.dim);
+        var new_shadow = try convertMasterHandleToF16_2DUnlocked(owner, clipped.?, self.vocab_size, self.dim);
+        var committed = false;
+        defer if (!committed) new_shadow.deinitUnlocked();
+        var old_master = self.master_weight;
+        var old_weight = self.weight;
+        self.master_weight = FutharkArray2DF32.adoptUnlocked(owner, clipped.?, self.vocab_size, self.dim);
+        self.weight = new_shadow;
+        committed = true;
+        old_master.deinitUnlocked();
+        old_weight.deinitUnlocked();
+        try self.checkInvariantsWithOwnerUnlocked(owner);
+    }
+
+    pub const EmbeddingDiagnostics = struct {
+        row_rms_min: f64,
+        row_rms_max: f64,
+        row_rms_mean: f64,
+        mean_pairwise_cosine: f64,
+        channel_variance_mean: f64,
+        centroid_norm: f64,
+    };
+
+    pub fn diagnostics(self: *Self) AccelError!EmbeddingDiagnostics {
+        const owner = try self.requireOwnerLive();
+        owner.lock();
+        defer owner.unlock();
+        try self.checkInvariantsWithOwnerUnlocked(owner);
+        const handle = try owner.requireHandleUnlocked();
+        var rms_min: f64 = 0.0;
+        var rms_max: f64 = 0.0;
+        var rms_mean: f64 = 0.0;
+        var mean_cos: f64 = 0.0;
+        var channel_var: f64 = 0.0;
+        var centroid_norm: f64 = 0.0;
+        const rc = futhark.futhark_entry_embedding_diagnostics(
+            handle,
+            &rms_min,
+            &rms_max,
+            &rms_mean,
+            &mean_cos,
+            &channel_var,
+            &centroid_norm,
+            self.master_weight.arr,
+        );
+        if (rc != 0) return owner.recordFailureUnlocked(AccelError.FutharkComputeLossFailed);
+        try owner.syncContextUnlocked();
+        if (!std.math.isFinite(rms_min) or !std.math.isFinite(rms_max) or !std.math.isFinite(rms_mean) or
+            !std.math.isFinite(mean_cos) or !std.math.isFinite(channel_var) or !std.math.isFinite(centroid_norm))
+            return owner.recordFailureUnlocked(AccelError.FutharkComputeLossFailed);
+        return .{
+            .row_rms_min = rms_min,
+            .row_rms_max = rms_max,
+            .row_rms_mean = rms_mean,
+            .mean_pairwise_cosine = mean_cos,
+            .channel_variance_mean = channel_var,
+            .centroid_norm = centroid_norm,
+        };
     }
 
     pub fn scaleGradient(self: *Self, scale_factor: f32) AccelError!void {
@@ -5003,7 +5202,7 @@ pub fn batchEncodeGraph(
     acc_im_a.ensureTotalCapacity(hashes.len) catch return AccelError.AllocationFailed;
     acc_re_b.ensureTotalCapacity(hashes.len) catch return AccelError.AllocationFailed;
     acc_im_b.ensureTotalCapacity(hashes.len) catch return AccelError.AllocationFailed;
-    const edge_capacity = std.math.mul(usize, hashes.len, 3) catch return AccelError.Overflow;
+    const edge_capacity = std.math.mul(usize, hashes.len, 4) catch return AccelError.Overflow;
     acc_edge_srcs.ensureTotalCapacity(edge_capacity) catch return AccelError.AllocationFailed;
     acc_edge_tgts.ensureTotalCapacity(edge_capacity) catch return AccelError.AllocationFailed;
 
@@ -5015,7 +5214,7 @@ pub fn batchEncodeGraph(
         const chunk_end = offset + take;
         const chunk = hashes[offset..chunk_end];
         const chunk_n = chunk.len;
-        const chunk_ne = std.math.mul(usize, chunk_n, 3) catch return AccelError.Overflow;
+        const chunk_ne = std.math.mul(usize, chunk_n, 4) catch return AccelError.Overflow;
 
         var in_chunk = try FutharkArray1DU64.newFromSliceUnlocked(owner, chunk);
         defer in_chunk.deinitUnlocked();
@@ -5118,6 +5317,12 @@ pub fn batchEncodeGraph(
         }
         for (edge_tgt_buf) |value| {
             acc_edge_tgts.append(if (value >= 0) value + index_offset else value) catch return AccelError.AllocationFailed;
+        }
+        if (offset > 0) {
+            const boundary_src: i64 = try checkedSigned(offset - 1);
+            const boundary_tgt: i64 = try checkedSigned(offset);
+            acc_edge_srcs.append(boundary_src) catch return AccelError.AllocationFailed;
+            acc_edge_tgts.append(boundary_tgt) catch return AccelError.AllocationFailed;
         }
 
         offset = chunk_end;

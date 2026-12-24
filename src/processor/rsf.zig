@@ -415,7 +415,7 @@ const LayerCore = struct {
         @memset(k, 0.0);
         var t: usize = 0;
         while (t < seq_len) : (t += 1) {
-            tensor.causalKeyAccumulate(mask.*, x2_in[0..required], t, k);
+            tensor.causalKeyAdvance(mask.*, x2_in[0..required], t, k);
             var d: usize = 0;
             while (d < dim) : (d += 1) {
                 const raw = params.scaleWeight(d) * k[d] + params.scaleBias(d);
@@ -665,6 +665,19 @@ pub const RSFLayer = struct {
         const id = try handleId(self.id);
         const core = try acquireLayerCore(id);
         defer releaseLayerCore(id);
+        const model_id = core.model_id;
+        var model_locked = false;
+        if (model_id != 0) {
+            const model = try acquireModelCore(model_id);
+            defer releaseModelCore(model_id);
+            model.rwlock.lock();
+            model_locked = true;
+            defer if (model_locked) model.rwlock.unlock();
+            core.rwlock.lock();
+            defer core.rwlock.unlock();
+            try core.ensureGradients();
+            return;
+        }
         core.rwlock.lock();
         defer core.rwlock.unlock();
         try core.ensureGradients();
@@ -767,6 +780,9 @@ const RSFCore = struct {
     oftb: OFTB,
     layer_applications: std.atomic.Value(usize),
     frontier_depth: std.atomic.Value(usize),
+    spectral_counter: u64 = 0,
+    spectral_interval: u64 = 0,
+    spectral_target: f32 = LAYER_TARGET_SPECTRAL_NORM,
 };
 const ModelRegistryEntry = struct {
     core: *RSFCore,
@@ -968,7 +984,7 @@ fn collisionLossBlocked(z: *const Tensor, w: *const Tensor, dim: usize) !f32 {
     const batch = z.shape.dims[0];
     const dim2 = try checkedMul(dim, 2);
     if (z.shape.dims[1] != dim2) return error.ShapeMismatch;
-    const tokens_dim = try checkedMul(batch, dim);
+    const tokens_dim = try checkedMul(batch, dim * 2);
     if (tokens_dim == 0) return error.InvalidBatchSize;
     const n = try checkedMul(batch, dim2);
     if (z.data.len < n or w.data.len < n) return error.DataLengthMismatch;
@@ -1051,16 +1067,17 @@ fn blockedMeanLogDetAndApplyInverse(core: *const RSFCore, blocked: *Tensor, star
     if (!std.math.isFinite(mean)) return error.NonFinite;
     return mean;
 }
-fn addLayerParamGrads(layer: *LayerCore, ds: []const f32, dt: []const f32) !void {
+fn addLayerParamGrads(layer: *LayerCore, ds: []const f32, dt: []const f32, grad_scale: f32) !void {
     try layer.ensureGradients();
     const expected = try checkedMul(layer.dim, coupling_width);
     if (ds.len < expected or dt.len < expected) return error.DataLengthMismatch;
+    if (!std.math.isFinite(grad_scale)) return error.NonFinite;
     const s_grad = if (layer.s_weight_grad) |*g| g else return error.NoGradients;
     const t_grad = if (layer.t_weight_grad) |*g| g else return error.NoGradients;
     var k: usize = 0;
     while (k < expected) : (k += 1) {
-        const ns = s_grad.data[k] + ds[k];
-        const nt = t_grad.data[k] + dt[k];
+        const ns = s_grad.data[k] + grad_scale * ds[k];
+        const nt = t_grad.data[k] + grad_scale * dt[k];
         if (!std.math.isFinite(ns) or !std.math.isFinite(nt)) return error.NonFinite;
         s_grad.data[k] = ns;
         t_grad.data[k] = nt;
@@ -1074,6 +1091,7 @@ fn midpointForwardAdjointOnCore(
     start: usize,
     end: usize,
     logdet_adjoint: f32,
+    grad_scale: f32,
 ) !void {
     try validateTensor2D(z_blocked);
     try validateTensor2D(grad_input_blocked);
@@ -1136,7 +1154,7 @@ fn midpointForwardAdjointOnCore(
             );
             @memcpy(grow, dx);
         }
-        try addLayerParamGrads(layer, ds_buf, dt_buf);
+        try addLayerParamGrads(layer, ds_buf, dt_buf, grad_scale);
         noteLayerApplication(core);
     }
     @memcpy(grad_input_blocked.data[0..n], grad[0..n]);
@@ -1148,6 +1166,7 @@ fn midpointBackwardAdjointOnCore(
     start: usize,
     end: usize,
     ld_shift: f32,
+    grad_scale: f32,
 ) !void {
     try validateTensor2D(w_blocked);
     const dim = core.dim;
@@ -1211,7 +1230,7 @@ fn midpointBackwardAdjointOnCore(
             try core.oftb.forwardSliceInPlace(grow);
             @memcpy(row, o);
         }
-        try addLayerParamGrads(layer, ds_buf, dt_buf);
+        try addLayerParamGrads(layer, ds_buf, dt_buf, grad_scale);
         noteLayerApplication(core);
     }
 }
@@ -1223,7 +1242,7 @@ fn seedCollisionGrads(z: *const Tensor, w: *const Tensor, gz: []f32, gw: []f32, 
     const n = try checkedMul(batch, dim2);
     if (gz.len < n or gw.len < n) return error.DataLengthMismatch;
     if (!std.math.isFinite(grad_scale)) return error.NonFinite;
-    const tokens_dim = try checkedMul(batch, dim);
+    const tokens_dim = try checkedMul(batch, dim * 2);
     const inv_td = grad_scale / @as(f32, @floatFromInt(tokens_dim));
     if (!std.math.isFinite(inv_td)) return error.NonFinite;
     var i: usize = 0;
@@ -1316,6 +1335,8 @@ fn midpointBackwardOnCore(
     layer_count: usize,
     grad_scale: f32,
     logdet_weight: f32,
+    logdet_forward_mean: f32,
+    logdet_backward_mean: f32,
     parallel: bool,
 ) !void {
     try validateTensor2D(z_blocked);
@@ -1335,9 +1356,22 @@ fn midpointBackwardOnCore(
     defer allocator.free(gw);
     try seedCollisionGrads(z_blocked, w_blocked, gz, gw, dim, grad_scale);
     const tokens: f32 = @floatFromInt(batch);
-    const ld_shift = logdet_weight / tokens;
-    if (!std.math.isFinite(ld_shift)) return error.NonFinite;
-    const logdet_adjoint = -ld_shift;
+    if (!std.math.isFinite(logdet_forward_mean) or !std.math.isFinite(logdet_backward_mean)) return error.NonFinite;
+    const half_width: f32 = @floatFromInt(dim / 2);
+    const count_scale: f32 = if (core.cfg.grad_mean) 1.0 else 1.0 / tokens;
+    const forward_layers_f: f32 = @floatFromInt(end - start);
+    const backward_layers_f: f32 = @floatFromInt(layer_count - end);
+    const forward_width_sq = forward_layers_f * half_width * half_width;
+    const backward_width_sq = backward_layers_f * half_width * half_width;
+    const logdet_adjoint: f32 = if (forward_width_sq > 0.0)
+        2.0 * logdet_weight * logdet_forward_mean * count_scale / forward_width_sq
+    else
+        0.0;
+    const ld_shift: f32 = if (backward_width_sq > 0.0)
+        2.0 * logdet_weight * logdet_backward_mean * count_scale / backward_width_sq
+    else
+        0.0;
+    if (!std.math.isFinite(ld_shift) or !std.math.isFinite(logdet_adjoint)) return error.NonFinite;
     var li: usize = 0;
     while (li < layer_count) : (li += 1) try core.layers[li].ensureGradients();
     if (parallel) {
@@ -1350,9 +1384,10 @@ fn midpointBackwardOnCore(
                 s: usize,
                 e: usize,
                 adj: f32,
+                gscale: f32,
                 err_slot: *?anyerror,
             ) void {
-                midpointForwardAdjointOnCore(c, z, g, gin, s, e, adj) catch |err| {
+                midpointForwardAdjointOnCore(c, z, g, gin, s, e, adj, gscale) catch |err| {
                     err_slot.* = err;
                 };
             }
@@ -1363,17 +1398,18 @@ fn midpointBackwardOnCore(
                 s: usize,
                 e: usize,
                 shift: f32,
+                gscale: f32,
                 err_slot: *?anyerror,
             ) void {
-                midpointBackwardAdjointOnCore(c, w, g, s, e, shift) catch |err| {
+                midpointBackwardAdjointOnCore(c, w, g, s, e, shift, gscale) catch |err| {
                     err_slot.* = err;
                 };
             }
         };
         var fwd_err: ?anyerror = null;
         var bwd_err: ?anyerror = null;
-        const fwd_thread = try Thread.spawn(.{}, Job.fwd, .{ core, z_blocked, gz, grad_input_blocked, start, end, logdet_adjoint, &fwd_err });
-        const bwd_thread = Thread.spawn(.{}, Job.bwd, .{ core, w_blocked, gw, end, layer_count, ld_shift, &bwd_err }) catch |spawn_err| {
+        const fwd_thread = try Thread.spawn(.{}, Job.fwd, .{ core, z_blocked, gz, grad_input_blocked, start, end, logdet_adjoint, grad_scale, &fwd_err });
+        const bwd_thread = Thread.spawn(.{}, Job.bwd, .{ core, w_blocked, gw, end, layer_count, ld_shift, grad_scale, &bwd_err }) catch |spawn_err| {
             fwd_thread.join();
             return spawn_err;
         };
@@ -1382,8 +1418,8 @@ fn midpointBackwardOnCore(
         if (fwd_err) |e| return e;
         if (bwd_err) |e| return e;
     } else {
-        try midpointForwardAdjointOnCore(core, z_blocked, gz, grad_input_blocked, start, end, logdet_adjoint);
-        try midpointBackwardAdjointOnCore(core, w_blocked, gw, end, layer_count, ld_shift);
+        try midpointForwardAdjointOnCore(core, z_blocked, gz, grad_input_blocked, start, end, logdet_adjoint, grad_scale);
+        try midpointBackwardAdjointOnCore(core, w_blocked, gw, end, layer_count, ld_shift, grad_scale);
     }
     const depth = if (end - start > layer_count - end) end - start else layer_count - end;
     noteFrontierDepth(core, depth);
@@ -2486,7 +2522,34 @@ pub const RSF = struct {
         while (i < layer_count) : (i += 1) {
             try core.layers[i].applyGradientStep(learning_rate);
         }
+        if (core.spectral_interval > 0) {
+            core.spectral_counter +%= 1;
+            if (core.spectral_counter % core.spectral_interval == 0) {
+                var li: usize = 0;
+                while (li < layer_count) : (li += 1) {
+                    const layer = &core.layers[li];
+                    layer.rwlock.lock();
+                    defer layer.rwlock.unlock();
+                    try constrainSpectralNorm(&layer.s_weight, layer.dim, coupling_width, core.spectral_target);
+                    try constrainSpectralNorm(&layer.t_weight, layer.dim, coupling_width, core.spectral_target);
+                }
+                core.cpu_weight_version +%= 1;
+                core.gpu_weight_version = 0;
+            }
+        }
         try validateModelMetadata(core);
+    }
+
+    pub fn setSpectralIntervention(self: *RSF, interval: u64, target: f32) !void {
+        if (!std.math.isFinite(target) or !(target > 0.0)) return error.InvalidConfig;
+        const id = try handleId(self.id);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lock();
+        defer core.rwlock.unlock();
+        core.spectral_interval = interval;
+        core.spectral_target = target;
+        core.spectral_counter = 0;
     }
     pub fn forwardCPU(self: *RSF, x: *Tensor) !void {
         const id = try handleId(self.id);
@@ -3096,7 +3159,7 @@ pub const RSF = struct {
         defer gin.deinit();
         try latentToBlockedTensor(&result.z, &z_blocked);
         try latentToBlockedTensor(&result.w, &w_blocked);
-        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, false);
+        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, result.logdet_forward, result.logdet_backward, false);
         try blockedTensorToLatent(&gin, grad_input_out);
     }
 
@@ -3120,7 +3183,7 @@ pub const RSF = struct {
         defer gin.deinit();
         try latentToBlockedTensor(&result.z, &z_blocked);
         try latentToBlockedTensor(&result.w, &w_blocked);
-        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, true);
+        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, result.logdet_forward, result.logdet_backward, true);
         try blockedTensorToLatent(&gin, grad_input_out);
     }
 

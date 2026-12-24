@@ -22,6 +22,8 @@ pub const struct_futhark_opaque_tup3_stack_spectral = opaque {};
 pub const struct_futhark_opaque_tup7_graph_encode = opaque {};
 pub const struct_futhark_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32 = opaque {};
 pub const struct_futhark_opaque_tup6_fused_stack_gradients = opaque {};
+pub const struct_futhark_opaque_tup7_fused_stack_gradients = opaque {};
+pub const struct_futhark_opaque_tup8_fused_stack_gradients = opaque {};
 pub const struct_futhark_opaque_tup3_stack_sfd = opaque {};
 
 pub const GpuConfigurationError = error{ GpuAccelerationDisabled, DeviceQueryFailed };
@@ -154,6 +156,40 @@ pub extern "c" fn futhark_entry_clip_matrix_global_norm_f32(
     clip_norm: f32,
 ) c_int;
 
+pub extern "c" fn futhark_entry_embedding_clip_row_rms(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_2d,
+    values: ?*const struct_futhark_f32_2d,
+    lo: f32,
+    hi: f32,
+) c_int;
+
+pub extern "c" fn futhark_entry_embedding_diagnostics(
+    ctx: ?*struct_futhark_context,
+    out_rms_min: ?*f64,
+    out_rms_max: ?*f64,
+    out_rms_mean: ?*f64,
+    out_mean_cos: ?*f64,
+    out_channel_var: ?*f64,
+    out_centroid_norm: ?*f64,
+    source: ?*const struct_futhark_f32_2d,
+) c_int;
+
+pub extern "c" fn futhark_entry_grad_stack_sum_squares(
+    ctx: ?*struct_futhark_context,
+    out: ?*f64,
+    gs: ?*const struct_futhark_f32_3d,
+    gt: ?*const struct_futhark_f32_3d,
+) c_int;
+
+pub extern "c" fn futhark_entry_embedding_clip_with_reference_f32(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_2d,
+    values: ?*const struct_futhark_f32_2d,
+    clip_norm: f32,
+    reference_sq: f64,
+) c_int;
+
 pub extern "c" fn futhark_entry_embedding_sum_squares(
     ctx: ?*struct_futhark_context,
     out: ?*f32,
@@ -239,7 +275,7 @@ pub extern "c" fn futhark_entry_rsf_stack_inverse(
 
 pub extern "c" fn futhark_entry_rsf_stack_backward_gradients_fused(
     ctx: ?*struct_futhark_context,
-    out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    out: ?*?*struct_futhark_opaque_tup8_fused_stack_gradients,
     in0_final_outputs: ?*const struct_futhark_f16_3d,
     in1_targets: ?*const struct_futhark_f16_3d,
     in2_originals: ?*const struct_futhark_f16_3d,
@@ -253,10 +289,67 @@ pub extern "c" fn futhark_entry_rsf_stack_backward_gradients_fused(
     in10_reconstruction_alpha: f32,
     in11_forward_scale: f32,
     in12_logdet_weight: f32,
+    in13_reconstruction_noise: f32,
+    in14_angular_weight: f32,
+    in15_angular_margin: f32,
+    in16_norm_stability_weight: f32,
     diffusion: bool,
     radix: i64,
     block: i64,
     stages: i64,
+) c_int;
+
+pub extern "c" fn futhark_free_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32(
+    ctx: ?*struct_futhark_context,
+    obj: ?*struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_0(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_3d,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_1(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_3d,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_2(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_3d,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_3(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_4(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_5(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_6(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup8_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_f32_f32_7(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup8_fused_stack_gradients,
 ) c_int;
 
 pub extern "c" fn futhark_free_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(
@@ -508,7 +601,7 @@ pub extern "c" fn futhark_project_opaque_tup7_arr1d_u64_arr1d_f32_arr1d_f32_arr1
 
 pub extern "c" fn futhark_entry_rsf_stack_midpoint_fused(
     ctx: ?*struct_futhark_context,
-    out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    out: ?*?*struct_futhark_opaque_tup7_fused_stack_gradients,
     inputs: ?*const struct_futhark_f16_3d,
     targets: ?*const struct_futhark_f16_3d,
     lengths: ?*const struct_futhark_i64_1d,
@@ -520,9 +613,59 @@ pub extern "c" fn futhark_entry_rsf_stack_midpoint_fused(
     diffusion: bool,
     grad_mean: bool,
     gradient_scale: f32,
+    angular_weight: f32,
+    angular_margin: f32,
+    norm_stability_weight: f32,
     radix: i64,
     block: i64,
     stages: i64,
+) c_int;
+
+pub extern "c" fn futhark_free_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(
+    ctx: ?*struct_futhark_context,
+    obj: ?*struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_0(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_3d,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_1(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_3d,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_2(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_3d,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_3(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_4(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_5(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup7_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32_6(
+    ctx: ?*struct_futhark_context,
+    out: ?*f32,
+    obj: ?*const struct_futhark_opaque_tup7_fused_stack_gradients,
 ) c_int;
 
 pub extern "c" fn futhark_entry_rsf_causal_bitmask_forward(
