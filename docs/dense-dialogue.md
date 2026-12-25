@@ -80,3 +80,31 @@ python scripts/dialogue_bench.py report results
 * [CommonsenseQA](https://huggingface.co/datasets/tau/commonsense_qa/tree/94630fe30dad47192a8546eb75f094926d47e155) uses all 1,221 validation questions. Rank five candidate answer strings by mean token log likelihood excluding EOS. The secondary calibrated score subtracts each answer's mean log likelihood after a neutral question. Ties use the first candidate. This is a likelihood-based zero-shot test. It does not measure free-form answer accuracy.
 * The overlap audit applies Unicode NFKC, case folding and whitespace normalization. A second SmolTalk score excludes exact training question or answer matches. A second CommonsenseQA score excludes every validation question found as a substring of any training question or answer. These checks do not detect paraphrases.
 * The free-generation test records 14 fixed prompts with greedy decoding and sampling at temperature 0.75. It retains all generated token IDs, the unedited decoded text and the stopping reason. The consistency check compares prefix-only predictions with full-batch predictions at selected answer offsets.
+
+## Hungarian and English adaptation
+
+The optional `dense-chat-01` branch keeps the full `dense-01` snapshot intact. It loads the parent weights, step and moment estimates, resets the corpus cursor and makes one pass over new instructions at a peak learning rate of 0.000035. This is a separate research variant. Alpaca and No Robots carry non-commercial licensing terms. Review all source licenses before reuse.
+
+The extra training set contains 24,332 Hungarian Alpaca pairs, 44,011 English Alpaca pairs, 4,047 No Robots pairs and 25,000 NQ Open pairs. The data tool excludes the fixed free-generation prompts and validation questions from CommonsenseQA as normalized substrings. It also removes exact normalized question matches against the original train and test splits and exact matches against the SmolTalk test answers. Four groups of 256 held-out questions are reserved before training. The adaptation decision followed inspection of the original free-generation examples. These examples therefore serve as regression checks.
+
+Once the base evaluation above has produced `results/generations.json` and `results/csqa.parquet`, the preparation and training commands for a fresh variant are
+
+```sh
+python -m modal run scripts/dialogue_adapt.py::main --folder results
+python -m modal run --detach scripts/dialogue_adapt.py::fit
+```
+
+For a completed variant, use the following commands to compare the additional held-out groups and run the same generation test. Use the existing `dense-chat-01` name with the question command above to try a custom prompt.
+
+```sh
+mkdir -p adapted
+vol=jaide-1b-fineweb-ssi
+modal volume get "$vol" /dense-dialogue/adapt-test.bin adapted/adapt-test.bin
+for f in config.json before.pred before.pred.nll after.pred after.pred.nll; do
+  modal volume get "$vol" "/dense-dialogue/dense-chat-01/$f" "adapted/$f"
+done
+python scripts/dialogue_transfer.py adapted
+python -m modal run scripts/jaide_dense_chat.py --name dense-chat-01 --test --output adapted/generations.json
+```
+
+The exact-match column requires every greedy next-token prediction including EOS to match the reference on the supplied reference prefixes. This strict measure rejects equally valid paraphrases.
