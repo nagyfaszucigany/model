@@ -64,6 +64,7 @@ for f in test.jsonl test.bin tokens.hex mgt.vocab; do
 done
 python -m modal run scripts/dialogue_baseline.py --output results/baseline.bin
 python scripts/dialogue_bench.py prepare results
+python -m modal run scripts/dialogue_overlap.py --folder results
 modal volume put "$vol" results/benchmark.bin /dense-dialogue/benchmark.bin
 python -m modal run scripts/modal_dense.py
 python -m modal run scripts/jaide_dense_chat.py --test --name "$run" --limit 96 --output results/generations.json
@@ -77,4 +78,5 @@ python scripts/dialogue_bench.py report results
 * The frequency baselines count assistant targets from training only. The bigram baseline conditions on the immediately preceding token. Unseen continuations fall back to the global frequency ranking.
 * The control sorts test questions by token length, swaps adjacent questions and checks that every answer target stays identical. The paired bootstrap resamples whole dialogues 5,000 times with seed 42.
 * [CommonsenseQA](https://huggingface.co/datasets/tau/commonsense_qa/tree/94630fe30dad47192a8546eb75f094926d47e155) uses all 1,221 validation questions. Rank five candidate answer strings by mean token log likelihood excluding EOS. The secondary calibrated score subtracts each answer's mean log likelihood after a neutral question. Ties use the first candidate. This is a likelihood-based zero-shot test. It does not measure free-form answer accuracy.
+* The overlap audit applies Unicode NFKC, case folding and whitespace normalization. A second SmolTalk score excludes exact training question or answer matches. A second CommonsenseQA score excludes every validation question found as a substring of any training question or answer. These checks do not detect paraphrases.
 * The free-generation test records 14 fixed prompts with greedy decoding and sampling at temperature 0.75. It retains all generated token IDs, the unedited decoded text and the stopping reason. The consistency check compares prefix-only predictions with full-batch predictions at selected answer offsets.

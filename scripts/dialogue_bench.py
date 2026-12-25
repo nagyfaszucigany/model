@@ -107,12 +107,22 @@ def report(folder):
     freq = baseline[prev]
     first = np.arange(len(truth)) - starts.repeat(lengths)
     results = {"pairs": len(starts), "rescoring_disagreements": int((scored != predictions).sum())}
+    overlap_file = folder / "overlap.json"
+    audit = json.loads(overlap_file.read_text()) if overlap_file.exists() else None
+    extra = {}
+    if audit is not None:
+        if audit["test_pairs"] != len(starts):
+            raise ValueError("Audit and test set differ")
+        clean = ~np.isin(np.arange(len(starts)), audit["test_matches"])
+        results["no_exact_match_pairs"] = int(clean.sum())
+        extra["no_exact_match"] = clean.repeat(lengths)
     for key, subset in {
         "all": np.ones_like(truth, dtype=bool),
         "alphanumeric": content[truth],
         "first_32": first < 32,
         "after_128": first >= 128,
         "eos": truth == 3,
+        **extra,
     }.items():
         target = truth[subset]
         values = {"positions": len(target)}
@@ -148,14 +158,24 @@ def report(folder):
         ("commonsenseQA_calibrated", conditional - neutral),
     ):
         right = value.argmin(axis=1) == labels
-        results[name] = {
-            "correct": int(right.sum()),
-            "questions": len(labels),
-            "accuracy": float(right.mean()),
-            "chance": 0.2,
-            "ci95": bootstrap(right, np.ones_like(right, dtype=int)),
-            "ties": int(((value == value.min(axis=1)[:, None]).sum(axis=1) > 1).sum()),
-        }
+        selections = {name: np.ones(len(labels), dtype=bool)}
+        if audit is not None:
+            if len(labels) != audit["commonsense_questions"]:
+                raise ValueError("Audit and CommonsenseQA differ")
+            selections[name + "_no_exact_match"] = ~np.isin(
+                np.arange(len(labels)), audit["commonsense_substring_matches"]
+            )
+        ties = (value == value.min(axis=1)[:, None]).sum(axis=1) > 1
+        for key, selected in selections.items():
+            outcomes = right[selected]
+            results[key] = {
+                "correct": int(outcomes.sum()),
+                "questions": len(outcomes),
+                "accuracy": float(outcomes.mean()),
+                "chance": 0.2,
+                "ci95": bootstrap(outcomes, np.ones_like(outcomes, dtype=int)),
+                "ties": int(ties[selected].sum()),
+            }
     text = json.dumps(results, indent=2, allow_nan=False)
     (folder / "metrics.json").write_text(text + "\n")
     print(text)
