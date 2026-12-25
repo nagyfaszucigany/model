@@ -5,9 +5,7 @@ const fs = std.fs;
 const Thread = std.Thread;
 const Allocator = mem.Allocator;
 const RSF = @import("../processor/rsf.zig").RSF;
-const RSFLatentState = @import("../processor/rsf.zig").RSFLatentState;
 const MGT = @import("../tokenizer/mgt.zig").MGT;
-const SSI = @import("../index/ssi.zig").SSI;
 const Tensor = @import("../core/tensor.zig").Tensor;
 const ModelFormat = @import("../core/model_io.zig").ModelFormat;
 const importModel = @import("../core/model_io.zig").importModel;
@@ -18,19 +16,7 @@ const CREVPipeline = core_relational.CREVPipeline;
 const crev = core_relational.crev_pipeline;
 const crev_log = std.log.scoped(.crev);
 const MAX_KNOWLEDGE_CUES = 8;
-const EntangledStochasticSymmetryOptimizer = core_relational.EntangledStochasticSymmetryOptimizer;
-const ReasoningOrchestrator = core_relational.ReasoningOrchestrator;
-const SurpriseMemoryManager = core_relational.SurpriseMemoryManager;
-const TemporalGraph = core_relational.TemporalGraph;
-const SignalPropagationEngine = core_relational.SignalPropagationEngine;
-const ZRuntime = core_relational.ZRuntime;
 const SelfSimilarRelationalGraph = core_relational.SelfSimilarRelationalGraph;
-const QuantumState = core_relational.QuantumState;
-const FractalLPU = @import("../hw/accel/fractal_lpu.zig").FractalLPU;
-const RelationalGraphProcessingUnit = core_relational.RelationalGraphProcessingUnit;
-const VPU = core_relational.VPU;
-const FNDSManager = core_relational.FNDSManager;
-const PatternLocation = core_relational.PatternLocation;
 const checkpoint_schema = @import("../distributed/checkpoint_envelope.zig");
 
 const RESERVED_TOKEN_COUNT: usize = 4;
@@ -407,9 +393,6 @@ pub const ServerConfig = struct {
     require_api_key: bool = true,
     num_worker_threads: u32 = 4,
     keep_alive_timeout_ms: u64 = 5000,
-    esso_initial_temp: f64 = 100.0,
-    esso_cooling_rate: f64 = 0.95,
-    esso_max_iterations: usize = 10000,
 };
 
 const RateLimiter = struct {
@@ -661,7 +644,6 @@ const KnowledgeGuidance = struct {
 const LoadedInferenceState = struct {
     allocator: Allocator,
     model: ?ModelFormat = null,
-    ssi: ?SSI = null,
     frozen_target: ?[]f32 = null,
     contextual: bool = false,
     streaming: bool = false,
@@ -671,25 +653,12 @@ const LoadedInferenceState = struct {
     embedding: ?LearnedEmbedding = null,
     nsir_graph: ?SelfSimilarRelationalGraph = null,
     chaos_kernel: ?ChaosCoreKernel = null,
-    esso: ?EntangledStochasticSymmetryOptimizer = null,
-    surprise_memory: ?SurpriseMemoryManager = null,
-    temporal_graph: ?TemporalGraph = null,
-    signal_engine: ?SignalPropagationEngine = null,
-    z_runtime: ?*ZRuntime = null,
-    fractal_lpu: ?FractalLPU = null,
-    r_gpu: ?RelationalGraphProcessingUnit = null,
-    vpu: ?VPU = null,
-    fnds_manager: ?FNDSManager = null,
     crev_pipeline: ?CREVPipeline = null,
 
     fn deinit(self: *LoadedInferenceState) void {
         if (self.model) |*model| {
             model.deinit();
             self.model = null;
-        }
-        if (self.ssi) |*ssi| {
-            ssi.deinit();
-            self.ssi = null;
         }
         if (self.frozen_target) |weights| {
             self.allocator.free(weights);
@@ -703,30 +672,6 @@ const LoadedInferenceState = struct {
             pipeline.deinit();
             self.crev_pipeline = null;
         }
-        if (self.fnds_manager) |*manager| {
-            manager.deinit();
-            self.fnds_manager = null;
-        }
-        if (self.vpu) |*vpu| {
-            vpu.deinit();
-            self.vpu = null;
-        }
-        if (self.signal_engine) |*engine| {
-            engine.deinit();
-            self.signal_engine = null;
-        }
-        if (self.temporal_graph) |*graph| {
-            graph.deinit();
-            self.temporal_graph = null;
-        }
-        if (self.surprise_memory) |*memory| {
-            memory.deinit();
-            self.surprise_memory = null;
-        }
-        if (self.esso) |*esso| {
-            esso.deinit();
-            self.esso = null;
-        }
         if (self.chaos_kernel) |*kernel| {
             kernel.deinit();
             self.chaos_kernel = null;
@@ -734,18 +679,6 @@ const LoadedInferenceState = struct {
         if (self.nsir_graph) |*graph| {
             graph.deinit();
             self.nsir_graph = null;
-        }
-        if (self.z_runtime) |runtime| {
-            runtime.deinit();
-            self.z_runtime = null;
-        }
-        if (self.fractal_lpu) |*lpu| {
-            lpu.deinit();
-            self.fractal_lpu = null;
-        }
-        if (self.r_gpu) |*gpu| {
-            gpu.deinit();
-            self.r_gpu = null;
         }
     }
 };
@@ -755,7 +688,9 @@ pub const InferenceServer = struct {
     config: ServerConfig,
     state: ?*LoadedInferenceState = null,
     request_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    inference_mutex: Thread.Mutex = .{},
+    state_lock: Thread.RwLock = .{},
+    knowledge_lock: Thread.Mutex = .{},
+    legacy_lock: Thread.Mutex = .{},
     start_time: i64,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     rate_limiter: RateLimiter,
@@ -824,8 +759,6 @@ pub const InferenceServer = struct {
         staged.embedding = staged.model.?.embedding orelse return error.MissingModelEmbedding;
         staged.model.?.embedding = null;
 
-        staged.ssi = SSI.init(self.allocator);
-
         const base_rsf = staged.model.?.rsf orelse return error.MissingRSFControl;
         const dim = (base_rsf.ctrl orelse return error.MissingRSFControl).dim;
 
@@ -837,23 +770,6 @@ pub const InferenceServer = struct {
         tokenizer.allow_dynamic_tokens = false;
 
         staged.chaos_kernel = ChaosCoreKernel.init(self.allocator);
-        staged.esso = EntangledStochasticSymmetryOptimizer.init(
-            self.allocator,
-            self.config.esso_initial_temp,
-            self.config.esso_cooling_rate,
-            self.config.esso_max_iterations,
-        );
-        staged.surprise_memory = SurpriseMemoryManager.init(self.allocator, &staged.chaos_kernel.?.storage, &staged.chaos_kernel.?.flow_analyzer);
-        staged.temporal_graph = TemporalGraph.init(self.allocator);
-        staged.signal_engine = SignalPropagationEngine.init(self.allocator, &staged.nsir_graph.?, &staged.chaos_kernel.?.flow_analyzer);
-
-        staged.z_runtime = try ZRuntime.init(self.allocator);
-
-        staged.fractal_lpu = FractalLPU.init(self.allocator, 65536, 1.5) catch null;
-        staged.r_gpu = RelationalGraphProcessingUnit.init(self.allocator, 4, 4) catch null;
-
-        staged.vpu = VPU.init(self.allocator) catch null;
-        staged.fnds_manager = FNDSManager.init(self.allocator) catch null;
         staged.crev_pipeline = try CREVPipeline.init(self.allocator, &staged.chaos_kernel.?);
         try staged.crev_pipeline.?.attachGraph(&staged.nsir_graph.?);
 
@@ -863,8 +779,8 @@ pub const InferenceServer = struct {
         defer self.allocator.free(default_store_path);
         const store_path = std.posix.getenv("JAIDE_CREV_STORE") orelse default_store_path;
 
-        self.inference_mutex.lock();
-        defer self.inference_mutex.unlock();
+        self.state_lock.lock();
+        defer self.state_lock.unlock();
 
         const previous_pipeline = if (self.state) |state|
             if (state.crev_pipeline) |*pipeline| pipeline else null
@@ -1099,9 +1015,9 @@ pub const InferenceServer = struct {
         const uptime_ms = now_ms - start_ms;
         const uptime_seconds: u64 = if (uptime_ms >= 0) @intCast(@divTrunc(uptime_ms, 1000)) else 0;
 
-        self.inference_mutex.lock();
+        self.state_lock.lockShared();
         const model_loaded = self.state != null;
-        self.inference_mutex.unlock();
+        self.state_lock.unlockShared();
 
         const response = HealthResponse{
             .uptime_seconds = uptime_seconds,
@@ -1115,8 +1031,8 @@ pub const InferenceServer = struct {
     }
 
     fn handleInference(self: *InferenceServer, http: *std.http.Server.Request, body: []const u8, allocator: Allocator) !void {
-        self.inference_mutex.lock();
-        defer self.inference_mutex.unlock();
+        self.state_lock.lockShared();
+        defer self.state_lock.unlockShared();
 
         if (self.state == null) {
             try sendError(http, allocator, "Model not loaded", .service_unavailable);
@@ -1139,7 +1055,7 @@ pub const InferenceServer = struct {
 
         var tokens = std.ArrayList(u32).init(allocator);
         defer tokens.deinit();
-        self.state.?.model.?.mgt.?.encode(request.text, &tokens) catch {
+        self.encodePrompt(request.text, &tokens) catch {
             try sendError(http, allocator, "Encoding failed", .internal_server_error);
             return;
         };
@@ -1150,179 +1066,10 @@ pub const InferenceServer = struct {
             return;
         }
 
-        self.processCrev(request.text) catch |err| {
-            crev_log.warn("Inference knowledge ingestion failed: {s}", .{@errorName(err)});
-            try sendError(http, allocator, "Knowledge ingestion failed", .internal_server_error);
-            return;
-        };
-
         var embeddings: ?[]f32 = null;
         defer if (embeddings) |emb| allocator.free(emb);
 
-        if (self.state.?.model.?.rsf != null) {
-            const dim = (self.state.?.model.?.rsf.?.ctrl orelse {
-                try sendError(http, allocator, "RSF not initialized", .internal_server_error);
-                return;
-            }).dim;
-
-            const last_token = final_tokens[final_tokens.len - 1 ..];
-            var input_tensor = try self.state.?.embedding.?.forward(allocator, last_token, 1);
-            defer input_tensor.deinit();
-
-            self.state.?.model.?.rsf.?.forward(&input_tensor) catch {
-                try sendError(http, allocator, "Forward pass failed", .internal_server_error);
-                return;
-            };
-
-            if (self.state.?.ssi) |*ssi_idx| {
-                if (self.state.?.model.?.rsf) |base_model| {
-                    var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                    if (latent_state) |*state| {
-                        defer state.deinit();
-                        if (input_tensor.data.len >= dim * 2) {
-                            for (0..dim) |d| {
-                                state.data.data[d * 2] = input_tensor.data[d];
-                                state.data.data[d * 2 + 1] = input_tensor.data[dim + d];
-                            }
-                            const is_anchor = (self.request_count.load(.monotonic) % 10 == 0);
-                            ssi_idx.addLatent(base_model, state, final_tokens, self.request_count.load(.monotonic), is_anchor) catch {};
-                        }
-                    }
-                }
-            }
-
-            if (self.state.?.nsir_graph) |*graph| {
-                const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                _ = graph.encodeInformation(tensor_bytes) catch {};
-            }
-
-            if (self.state.?.fractal_lpu) |*fl| {
-                if (self.state.?.nsir_graph) |*graph| {
-                    var node_iter = graph.nodes.iterator();
-                    while (node_iter.next()) |entry| {
-                        const node = entry.value_ptr;
-                        var hasher = std.hash.Wyhash.init(0);
-                        hasher.update(node.id);
-                        const node_hash = hasher.final();
-                        fl.mapNode(node_hash, 1.0) catch {};
-                    }
-                    fl.balanceAllTiles();
-                }
-            }
-
-            if (self.state.?.r_gpu) |*rg| {
-                if (self.state.?.nsir_graph) |*graph| {
-                    rg.distributeGraph(graph) catch {};
-                }
-            }
-
-            if (self.state.?.esso) |*esso_opt| {
-                if (self.state.?.nsir_graph) |*graph| {
-                    if (self.state.?.chaos_kernel) |*kernel| {
-                        var orchestrator = ReasoningOrchestrator.init(self.allocator, graph, esso_opt, kernel);
-                        defer orchestrator.deinit();
-                        var reasoning_cycles: usize = 1;
-                        if (std.posix.getenv("JAIDE_REASONING_CYCLES")) |cycles_str| {
-                            reasoning_cycles = std.fmt.parseInt(usize, cycles_str, 10) catch 1;
-                        }
-                        _ = orchestrator.runHierarchicalReasoning(reasoning_cycles) catch {};
-                    }
-                }
-            }
-
-            if (self.state.?.surprise_memory) |*sm| {
-                const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                _ = sm.storeWithSurprise(tensor_bytes, null) catch {};
-            }
-
-            if (self.state.?.temporal_graph) |*tg| {
-                const now_ns: i64 = @truncate(std.time.nanoTimestamp());
-                if (self.state.?.nsir_graph) |*graph| {
-                    var node_iter = graph.nodes.iterator();
-                    while (node_iter.next()) |entry| {
-                        const node = entry.value_ptr;
-                        const qs = QuantumState.init(
-                            node.qubit.a.re,
-                            node.qubit.a.im,
-                            node.qubit.b.re,
-                            node.qubit.b.im,
-                            node.phase,
-                            0.0,
-                        );
-                        tg.addNodeAtTime(node.id, qs, now_ns) catch {};
-                    }
-                }
-                const after_ns: i64 = @truncate(std.time.nanoTimestamp());
-                tg.advanceTime(after_ns - now_ns);
-            }
-
-            if (self.state.?.signal_engine) |*se| {
-                se.propagateStep() catch {};
-            }
-
-            if (self.state.?.z_runtime) |zr| {
-                var name_buf: [64]u8 = undefined;
-                const req_count = self.request_count.load(.monotonic);
-                const var_name = std.fmt.bufPrint(&name_buf, "inf_{}", .{req_count}) catch "inf";
-                _ = zr.createVariable(var_name, null) catch {};
-            }
-
-            if (self.state.?.vpu) |*v| {
-                if (self.state.?.nsir_graph) |*graph| {
-                    var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
-                    if (graph_embeddings_opt) |*embs| {
-                        defer embs.deinit();
-                        if (embs.items.len > 0) {
-                            const req_count = self.request_count.load(.monotonic);
-                            const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
-                            const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
-                            v.quantumVectorOps(embs.items, theta, phi);
-                            if (embs.items.len >= 2) {
-                                var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
-                                if (sim_matrix_opt) |*sm| {
-                                    defer {
-                                        for (sm.items) |*row| row.deinit();
-                                        sm.deinit();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (self.state.?.fnds_manager) |*fm| {
-                const tree_id_opt = fm.createTree(4, 3) catch null;
-                if (tree_id_opt) |tid| {
-                    const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                    var node_id_buf: [64]u8 = undefined;
-                    const req_count = self.request_count.load(.monotonic);
-                    const node_id = std.fmt.bufPrint(&node_id_buf, "inf_{d}", .{req_count}) catch "inf_node";
-                    _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
-                    fm.createIndex("inference_patterns") catch {};
-                    const pattern_len = @min(req_bytes.len, 32);
-                    if (pattern_len > 0) {
-                        var loc = PatternLocation.init(
-                            self.allocator,
-                            tid,
-                            0,
-                            node_id,
-                            0,
-                            pattern_len,
-                            1.0,
-                        ) catch null;
-                        if (loc) |*loc_val| {
-                            var loc_added = false;
-                            defer if (!loc_added) loc_val.deinit();
-                            fm.addPatternToIndex("inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
-                            loc_added = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        var guidance = self.collectCrevGuidance(request.text, allocator) catch |err| {
+        var guidance = self.prepareGuidance(request.text, allocator) catch |err| {
             crev_log.warn("Inference knowledge lookup failed: {s}", .{@errorName(err)});
             try sendError(http, allocator, "Knowledge lookup failed", .internal_server_error);
             return;
@@ -1356,8 +1103,8 @@ pub const InferenceServer = struct {
     }
 
     fn handleBatchInference(self: *InferenceServer, http: *std.http.Server.Request, body: []const u8, allocator: Allocator) !void {
-        self.inference_mutex.lock();
-        defer self.inference_mutex.unlock();
+        self.state_lock.lockShared();
+        defer self.state_lock.unlockShared();
 
         if (self.state == null) {
             try sendError(http, allocator, "Model not loaded", .service_unavailable);
@@ -1392,7 +1139,7 @@ pub const InferenceServer = struct {
 
             var tokens = std.ArrayList(u32).init(allocator);
             defer tokens.deinit();
-            self.state.?.model.?.mgt.?.encode(batch_req.texts[ti], &tokens) catch {
+            self.encodePrompt(batch_req.texts[ti], &tokens) catch {
                 try writer.writeAll("{\"error\":\"Encoding failed\"}");
                 continue;
             };
@@ -1402,103 +1149,9 @@ pub const InferenceServer = struct {
                 continue;
             }
 
-            self.processCrev(batch_req.texts[ti]) catch |err| {
-                crev_log.warn("Batch knowledge ingestion failed: {s}", .{@errorName(err)});
-                try writer.writeAll("{\"error\":\"Knowledge ingestion failed\"}");
-                continue;
-            };
-
             var embeddings: ?[]f32 = null;
             defer if (embeddings) |values| allocator.free(values);
-            {
-                const rsf_model = self.state.?.model.?.rsf.?;
-                const dim = rsf_model.ctrl.?.dim;
-                const last_token = tokens.items[tokens.items.len - 1 ..];
-                var input_tensor = try self.state.?.embedding.?.forward(allocator, last_token, 1);
-                defer input_tensor.deinit();
-                rsf_model.forward(&input_tensor) catch {
-                    try writer.writeAll("{\"error\":\"Forward pass failed\"}");
-                    continue;
-                };
-
-                if (self.state.?.ssi) |*ssi_idx| {
-                    if (self.state.?.model.?.rsf) |base_model| {
-                        var latent_state = RSFLatentState.init(allocator, base_model, 1) catch null;
-                        if (latent_state) |*state| {
-                            defer state.deinit();
-                            if (input_tensor.data.len >= dim * 2) {
-                                for (0..dim) |d| {
-                                    state.data.data[d * 2] = input_tensor.data[d];
-                                    state.data.data[d * 2 + 1] = input_tensor.data[dim + d];
-                                }
-                                const is_anchor = (self.request_count.load(.monotonic) % 10 == 0);
-                                ssi_idx.addLatent(base_model, state, tokens.items, self.request_count.load(.monotonic), is_anchor) catch {};
-                            }
-                        }
-                    }
-                }
-
-                if (self.state.?.nsir_graph) |*graph| {
-                    const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                    _ = graph.encodeInformation(tensor_bytes) catch {};
-                }
-
-                if (self.state.?.vpu) |*v| {
-                    if (self.state.?.nsir_graph) |*graph| {
-                        var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
-                        if (graph_embeddings_opt) |*embs| {
-                            defer embs.deinit();
-                            if (embs.items.len > 0) {
-                                const req_count = self.request_count.load(.monotonic);
-                                const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
-                                const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
-                                v.quantumVectorOps(embs.items, theta, phi);
-                                if (embs.items.len >= 2) {
-                                    var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
-                                    if (sim_matrix_opt) |*sm| {
-                                        defer {
-                                            for (sm.items) |*row| row.deinit();
-                                            sm.deinit();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (self.state.?.fnds_manager) |*fm| {
-                    const tree_id_opt = fm.createTree(4, 3) catch null;
-                    if (tree_id_opt) |tid| {
-                        const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
-                        var node_id_buf: [64]u8 = undefined;
-                        const req_count = self.request_count.load(.monotonic);
-                        const node_id = std.fmt.bufPrint(&node_id_buf, "batch_{d}_{d}", .{ req_count, ti }) catch "batch_node";
-                        _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
-                        fm.createIndex("batch_inference_patterns") catch {};
-                        const pattern_len = @min(req_bytes.len, 32);
-                        if (pattern_len > 0) {
-                            var loc = PatternLocation.init(
-                                self.allocator,
-                                tid,
-                                0,
-                                node_id,
-                                0,
-                                pattern_len,
-                                1.0,
-                            ) catch null;
-                            if (loc) |*loc_val| {
-                                var loc_added = false;
-                                defer if (!loc_added) loc_val.deinit();
-                                fm.addPatternToIndex("batch_inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
-                                loc_added = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            var guidance = self.collectCrevGuidance(batch_req.texts[ti], allocator) catch |err| {
+            var guidance = self.prepareGuidance(batch_req.texts[ti], allocator) catch |err| {
                 crev_log.warn("Batch knowledge lookup failed: {s}", .{@errorName(err)});
                 try writer.writeAll("{\"error\":\"Knowledge lookup failed\"}");
                 continue;
@@ -1532,11 +1185,24 @@ pub const InferenceServer = struct {
     }
 
     pub fn registerInferenceHook(self: *InferenceServer, hook: crev.InferenceHook) !void {
-        self.inference_mutex.lock();
-        defer self.inference_mutex.unlock();
+        self.state_lock.lock();
+        defer self.state_lock.unlock();
         const state = self.state orelse return error.ModelNotLoaded;
         const pipeline = if (state.crev_pipeline) |*value| value else return error.KnowledgePipelineUnavailable;
         try pipeline.registerInferenceHook(hook);
+    }
+
+    fn encodePrompt(self: *InferenceServer, text: []const u8, tokens: *std.ArrayList(u32)) !void {
+        self.knowledge_lock.lock();
+        defer self.knowledge_lock.unlock();
+        try self.state.?.model.?.mgt.?.encode(text, tokens);
+    }
+
+    fn prepareGuidance(self: *InferenceServer, text: []const u8, allocator: Allocator) !KnowledgeGuidance {
+        self.knowledge_lock.lock();
+        defer self.knowledge_lock.unlock();
+        try self.processCrev(text);
+        return self.collectCrevGuidance(text, allocator);
     }
 
     fn processCrev(self: *InferenceServer, text: []const u8) !void {
@@ -1626,6 +1292,8 @@ pub const InferenceServer = struct {
                 if (self.decoder) |*d| {
                     try d.advance(self.original, self.tensor.data);
                 } else {
+                    self.server.legacy_lock.lock();
+                    defer self.server.legacy_lock.unlock();
                     @memcpy(self.tensor.data, self.original);
                     try state.model.?.rsf.?.forward(&self.tensor);
                     if (!self.server.inversionDriftPasses(self.allocator, self.original, embedding.dim, embedding.dim, self.tensor.data)) return error.InferenceInversionDrift;
