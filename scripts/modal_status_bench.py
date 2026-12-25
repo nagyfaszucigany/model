@@ -25,7 +25,7 @@ DATA_MOUNT_PATH = Path("/data")
 CHECKPOINT_MOUNT_PATH = Path("/checkpoints")
 REPORT_MOUNT_PATH = Path("/reports")
 BUILD_MOUNT_PATH = Path("/build_artifacts")
-SOURCE_SUFFIXES = {".zig", ".fut", ".hs"}
+SOURCE_SUFFIXES = {".zig", ".fut", ".hs", ".cu"}
 SOURCE_FILENAMES = {"futhark.pkg", "futhark_abi_check.c", "jaide.h"}
 
 
