@@ -1,5 +1,7 @@
 # JAIDE
 
+[JAIDE Dense dialogue](docs/dense-dialogue.md) covers the 1.007B parameter B200 training path, checkpoint formats, question answering and evaluation. The following overview describes the original training path.
+
 JAIDE is a foundation large language model built on the 5th root architecture paradigm, utilizing a Reversible Scatter Flow (RSF) stack of bijective, invertible cross-affine coupling layers — fundamentally distinct from all σ(W·x+b)-based architectures — which enables O(dim) memory complexity during backpropagation, hierarchical latent-space representation instead of next-token prediction, context preservation via versioned temporal graphs and surprise-based memory rather than KV cache, convergence-driven reasoning, and multi-layered gradient stability through spectral norm constraints, exp-range clipping, dynamic loss scaling, and a GradientFlowController.
 
 Ranker-Processor Hybrid Long Context: Succinct Semantic Index (SSI) Processor: Reversible Scatter-Flow (RSF) Tokenization: Morpho-Graph Tokenizer (MGT) Optimizer: Spectral Fisher Diagonalizer (SFD)
