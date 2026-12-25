@@ -512,7 +512,8 @@ int main(int argc,char **argv)try {
     string mode=argv[1],path=argv[3];
     int batch=stoi(argv[2]);
     if(batch<1 || batch>32768)throw runtime_error("invalid batch");
-    Model net(batch,mode=="train" || mode=="resume");
+    const bool adapt=mode=="adapt";
+    Model net(batch,mode=="train" || mode=="resume" || adapt);
     Model::Header h;
     if(mode=="export"){
         if(argc!=5)throw runtime_error("export requires output file");
@@ -531,10 +532,17 @@ int main(int argc,char **argv)try {
         }
         return 0;
     }
-    if(argc!=7 || (mode!="train" && mode!="resume"))throw runtime_error("train requires corpus, test set, snapshot frequency");
+    if(argc!=(adapt?8:7) || (!adapt && mode!="train" && mode!="resume"))throw runtime_error("train requires corpus, test set, snapshot frequency");
     int interval=stoi(argv[6]);
     auto data=dataset(argv[4]), test=dataset(argv[5]);
-    if(mode=="resume") {
+    if(adapt){
+        if(path==argv[7] || interval!=0)throw runtime_error("adapt requires separate output and final-only save");
+        net.checkpoint(argv[7],h,false);
+        if(h.position!=h.tokens)throw runtime_error("incomplete parent checkpoint");
+        cout<<"parent_steps="<<h.step<<" parent_tokens="<<h.tokens<<endl;
+        h.position=0;
+        h.tokens=data.size();
+    } else if(mode=="resume") {
         net.checkpoint(path,h,false);
         if(h.tokens!=data.size() || h.position>=h.tokens || data[h.position].position!=0)throw runtime_error("resume cursor mismatch");
     } else {
@@ -548,7 +556,7 @@ int main(int argc,char **argv)try {
     while(h.position<data.size()){
         int n=batch_size(data,h.position,batch);
         double fraction=double(h.position)/h.tokens;
-        float lr=0.00015f*min(1.0,double(h.step+1)/200.0)*(0.12+0.88*(0.5+0.5*cos(3.141592653589793*fraction)));
+        float lr=(adapt?0.000035f:0.00015f)*min(1.0,double(h.step+1)/200.0)*(0.12+0.88*(0.5+0.5*cos(3.141592653589793*fraction)));
         auto s=net.batch(&data[h.position],n,h.step+1,lr);
         h.step++;h.position+=n;
         sum+=s.loss;hits+=s.correct;answers+=s.answers;nll+=s.answer_loss;tokens+=n;
