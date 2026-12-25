@@ -180,6 +180,20 @@ pub fn build(b: *std.Build) void {
         distributed_futhark_step.dependOn(&distributed_install.step);
     }
 
+    const dialogue_exe = b.addExecutable(.{
+        .name = "jaide-dialogue",
+        .root_source_file = b.path("src/dialogue_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    dialogue_exe.linkLibC();
+    dialogue_exe.root_module.addOptions("build_options", build_options);
+
+    const dialogue_install = b.addInstallArtifact(dialogue_exe, .{});
+    b.getInstallStep().dependOn(&dialogue_install.step);
+    const dialogue_step = b.step("dialogue", "Encode dialogue prompts and supervised pairs with MGT and SSI");
+    dialogue_step.dependOn(&dialogue_install.step);
+
     const pretokenize_exe = b.addExecutable(.{
         .name = "jaide-pretokenize",
         .root_source_file = b.path("src/pretokenize_main.zig"),
