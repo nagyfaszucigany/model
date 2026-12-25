@@ -988,28 +988,6 @@ pub const ComplexFixedPoint = struct {
     }
 };
 
-pub const Vector3D = packed struct {
-    x: FixedPoint16,
-    y: FixedPoint16,
-    z: FixedPoint16,
-};
-
-pub const Matrix4x4 = [4][4]FixedPoint32;
-
-pub const Quaternion = struct {
-    w: FixedPoint32,
-    x: FixedPoint32,
-    y: FixedPoint32,
-    z: FixedPoint32,
-};
-
-pub const ColorRGBA = packed struct {
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-};
-
 pub const DateTime = packed struct {
     year: u16,
     month: u8,
@@ -1107,237 +1085,6 @@ pub const BloomFilter = struct {
     }
 };
 
-pub const VoxelGrid = struct {
-    data: []u8,
-    dim_x: usize,
-    dim_y: usize,
-    dim_z: usize,
-    allocator: Allocator,
-
-    pub fn init(allocator: Allocator) !VoxelGrid {
-        const dim_x: usize = 32;
-        const dim_y: usize = 32;
-        const dim_z: usize = 32;
-        const data = try allocator.alloc(u8, dim_x * dim_y * dim_z);
-        @memset(data, 0);
-        return .{ .data = data, .dim_x = dim_x, .dim_y = dim_y, .dim_z = dim_z, .allocator = allocator };
-    }
-
-    pub fn deinit(self: *VoxelGrid) void {
-        self.allocator.free(self.data);
-    }
-
-    pub fn get(self: *const VoxelGrid, x: usize, y: usize, z: usize) ?u8 {
-        if (x >= self.dim_x or y >= self.dim_y or z >= self.dim_z) return null;
-        return self.data[x * self.dim_y * self.dim_z + y * self.dim_z + z];
-    }
-
-    pub fn set(self: *VoxelGrid, x: usize, y: usize, z: usize, value: u8) void {
-        if (x >= self.dim_x or y >= self.dim_y or z >= self.dim_z) return;
-        self.data[x * self.dim_y * self.dim_z + y * self.dim_z + z] = value;
-    }
-};
-
-pub const Particle = struct {
-    position: Vector3D,
-    velocity: Vector3D,
-    mass: FixedPoint16,
-};
-
-pub const ParticleSystem = []Particle;
-
-pub const Spring = struct {
-    p1: usize,
-    p2: usize,
-    rest_length: FixedPoint16,
-    stiffness: FixedPoint16,
-};
-
-pub const ClothSimulation = struct {
-    particles: ParticleSystem,
-    springs: []Spring,
-};
-
-pub const FluidCell = struct {
-    density: FixedPoint16,
-    velocity: Vector3D,
-};
-
-pub const FluidGrid = struct {
-    data: []FluidCell,
-    dim_x: usize,
-    dim_y: usize,
-    dim_z: usize,
-    allocator: Allocator,
-
-    pub fn init(allocator: Allocator) !FluidGrid {
-        const dim_x: usize = 64;
-        const dim_y: usize = 64;
-        const dim_z: usize = 64;
-        const data = try allocator.alloc(FluidCell, dim_x * dim_y * dim_z);
-        @memset(data, .{ .density = .{ .value = 0 }, .velocity = .{ .x = .{ .value = 0 }, .y = .{ .value = 0 }, .z = .{ .value = 0 } } });
-        return .{ .data = data, .dim_x = dim_x, .dim_y = dim_y, .dim_z = dim_z, .allocator = allocator };
-    }
-
-    pub fn deinit(self: *FluidGrid) void {
-        self.allocator.free(self.data);
-    }
-
-    pub fn get(self: *const FluidGrid, x: usize, y: usize, z: usize) ?*const FluidCell {
-        if (x >= self.dim_x or y >= self.dim_y or z >= self.dim_z) return null;
-        return &self.data[x * self.dim_y * self.dim_z + y * self.dim_z + z];
-    }
-
-    pub fn getPtr(self: *FluidGrid, x: usize, y: usize, z: usize) ?*FluidCell {
-        if (x >= self.dim_x or y >= self.dim_y or z >= self.dim_z) return null;
-        return &self.data[x * self.dim_y * self.dim_z + y * self.dim_z + z];
-    }
-};
-
-pub const GeneticIndividual = struct {
-    genome: []u8,
-    fitness: FixedPoint32,
-};
-
-pub const GeneticPopulation = []GeneticIndividual;
-pub const AntColonyPath = []usize;
-
-pub const AntColony = struct {
-    ants: []AntColonyPath,
-    pheromone: []FixedPoint32,
-    node_count: usize,
-    allocator: Allocator,
-
-    pub fn init(allocator: Allocator, node_count: usize, ant_count: usize) !AntColony {
-        const pheromone = try allocator.alloc(FixedPoint32, node_count * node_count);
-        var idx: usize = 0;
-        while (idx < pheromone.len) : (idx += 1) {
-            pheromone[idx] = .{ .value = 0 };
-        }
-        const ants = try allocator.alloc(AntColonyPath, ant_count);
-        var ant_idx: usize = 0;
-        while (ant_idx < ant_count) : (ant_idx += 1) {
-            ants[ant_idx] = try allocator.alloc(usize, node_count);
-            @memset(ants[ant_idx], 0);
-        }
-        return .{
-            .ants = ants,
-            .pheromone = pheromone,
-            .node_count = node_count,
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *AntColony) void {
-        for (self.ants) |ant_path| {
-            self.allocator.free(ant_path);
-        }
-        self.allocator.free(self.pheromone);
-        self.allocator.free(self.ants);
-    }
-
-    pub fn getPheromone(self: *const AntColony, from: usize, to: usize) FixedPoint32 {
-        return self.pheromone[from * self.node_count + to];
-    }
-
-    pub fn setPheromone(self: *AntColony, from: usize, to: usize, value: FixedPoint32) void {
-        self.pheromone[from * self.node_count + to] = value;
-    }
-};
-
-pub const SwarmParticle = struct {
-    position: Vector3D,
-    velocity: Vector3D,
-    best_position: Vector3D,
-};
-
-pub const Mesh = struct {
-    vertices: []Vector3D,
-    indices: []u32,
-};
-
-pub const Keyframe = struct {
-    time: f32,
-    value: Vector3D,
-};
-
-pub const Animation = []Keyframe;
-
-pub const Camera = struct {
-    position: Vector3D,
-    rotation: Quaternion,
-    fov: FixedPoint16,
-};
-
-pub const Light = struct {
-    position: Vector3D,
-    color: ColorRGBA,
-    intensity: FixedPoint16,
-};
-
-pub const Material = struct {
-    ambient: ColorRGBA,
-    diffuse: ColorRGBA,
-    specular: ColorRGBA,
-    shininess: FixedPoint16,
-};
-
-pub const Ray = struct {
-    origin: Vector3D,
-    direction: Vector3D,
-};
-
-pub const AABB = struct {
-    min: Vector3D,
-    max: Vector3D,
-};
-
-pub const Sphere = struct {
-    center: Vector3D,
-    radius: FixedPoint16,
-};
-
-pub const Plane = struct {
-    normal: Vector3D,
-    distance: FixedPoint16,
-};
-
-pub const Triangle = struct {
-    vertices: [3]Vector3D,
-};
-
-pub const BVHNode = struct {
-    bbox: AABB,
-    left: ?*BVHNode,
-    right: ?*BVHNode,
-    object_id: u32,
-};
-
-pub const OctreeNode = struct {
-    bbox: AABB,
-    children: ?[8]*OctreeNode,
-    objects: []u32,
-};
-
-pub const KDTreeNode = struct {
-    split_axis: u8,
-    split_value: FixedPoint32,
-    left: ?*KDTreeNode,
-    right: ?*KDTreeNode,
-};
-
-pub const QuadTree = struct {
-    bbox: BoundingBox,
-    children: ?[4]*QuadTree,
-    points: []GeoPoint,
-};
-
-pub const RTree = struct {
-    bbox: AABB,
-    children: []RTree,
-    data: []u64,
-};
-
 pub const SkipList = struct {
     levels: [][]u64,
     max_level: usize,
@@ -1397,16 +1144,6 @@ pub const GPUKernelParam = union {
 };
 
 pub const GPUKernel = *const fn ([]GPUKernelParam) void;
-pub const VulkanBuffer = u64;
-pub const MetalShader = u64;
-pub const CUDAKernel = *const fn () void;
-pub const OpenCLContext = u64;
-pub const FPGAConfig = []u8;
-pub const ASICDesign = []u8;
-pub const QuantumBit = bool;
-pub const QuantumGate = *const fn (QuantumBit) QuantumBit;
-pub const QuantumCircuit = []QuantumGate;
-
 pub const RTLSignal = struct {
     width: u32,
     value: u64,
@@ -1532,46 +1269,6 @@ pub const InferenceTrace = struct {
     proofs: []u8,
 };
 
-pub const Texture = struct {
-    data: []ColorRGBA,
-    width: usize,
-    height: usize,
-    allocator: Allocator,
-
-    pub fn init(allocator: Allocator, width: usize, height: usize) !Texture {
-        const data = try allocator.alloc(ColorRGBA, width * height);
-        var idx: usize = 0;
-        while (idx < data.len) : (idx += 1) {
-            data[idx] = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
-        }
-        return .{ .data = data, .width = width, .height = height, .allocator = allocator };
-    }
-
-    pub fn deinit(self: *Texture) void {
-        self.allocator.free(self.data);
-    }
-
-    pub fn get(self: *const Texture, x: usize, y: usize) ?ColorRGBA {
-        if (x >= self.width or y >= self.height) return null;
-        return self.data[y * self.width + x];
-    }
-
-    pub fn set(self: *Texture, x: usize, y: usize, color: ColorRGBA) void {
-        if (x >= self.width or y >= self.height) return;
-        self.data[y * self.width + x] = color;
-    }
-};
-
-pub const ShaderProgram = u32;
-pub const RenderPipeline = []ShaderProgram;
-
-pub const Resolution = struct {
-    width: u16,
-    height: u16,
-};
-
-pub const FrameRate = u32;
-
 pub const LoggerLevel = enum {
     debug,
     info,
@@ -1583,25 +1280,6 @@ pub const LogEntry = struct {
     level: LoggerLevel,
     msg: []u8,
     timestamp: DateTime,
-};
-
-pub const Currency = u32;
-pub const Wallet = Currency;
-
-pub const Transaction = struct {
-    from: []u8,
-    to: []u8,
-    amount: Currency,
-};
-
-pub const NFT = struct {
-    id: u64,
-    metadata: []u8,
-};
-
-pub const Avatar = struct {
-    model: Mesh,
-    textures: []Texture,
 };
 
 pub const ChatMessage = struct {
@@ -1622,36 +1300,6 @@ pub const Session = struct {
     user: u64,
     token: AuthToken,
     expiry: DateTime,
-};
-
-pub const InputKey = enum { up, down, left, right };
-
-pub const ControllerAxis = FixedPoint16;
-
-pub const ControllerState = struct {
-    buttons: BitSet,
-    axes: [4]ControllerAxis,
-};
-
-pub const VRPose = struct {
-    head: Quaternion,
-    hands: [2]Quaternion,
-};
-
-pub const ARMarker = struct {
-    id: u32,
-    pos: Vector3D,
-};
-
-pub const Drone = struct {
-    position: Vector3D,
-    altitude: FixedPoint16,
-    battery: u8,
-};
-
-pub const RobotArm = struct {
-    joints: [6]FixedPoint16,
-    end_effector: Vector3D,
 };
 
 pub const RSFSpace = enum(u8) {
