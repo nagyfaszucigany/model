@@ -25,6 +25,7 @@ fn generateFuthark(
     const directory = command.addOutputDirectoryArg(output);
     command.addArgs(&.{ backend, output });
     command.addFileArg(source);
+    command.addFileInput(b.path("src/hw/accel/graph_encoding.fut"));
     command.addFileInput(b.path("src/hw/accel/futhark.pkg"));
     command.step.dependOn(&sync.step);
     return directory;

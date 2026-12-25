@@ -24,9 +24,9 @@ class AcceleratedNumerics(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "hw" / "accel" / "main.fut"
         subprocess.run(["futhark", "c", str(source), "-o", str(cls.binary)], check=True)
 
-    def invoke(self, entry, *args, rejected=False):
+    def invoke(self, entry, *args, rejected=False, binary=None):
         result = subprocess.run(
-            [str(self.binary), "-e", entry],
+            [str(binary or self.binary), "-e", entry],
             input=" ".join(map(encode, args)) + "\n",
             text=True,
             capture_output=True,
@@ -36,7 +36,7 @@ class AcceleratedNumerics(unittest.TestCase):
             self.assertIn("assertion", result.stderr.lower())
             return
         self.assertEqual(result.returncode, 0, result.stderr)
-        return [ast.literal_eval(re.sub(r"f(?:16|32)\b", "", line))
+        return [ast.literal_eval(re.sub(r"(?:f(?:16|32)|[ui]64)\b", "", line))
                 for line in result.stdout.splitlines()]
 
     def close(self, value, expected, tolerance=1e-5):
@@ -47,6 +47,23 @@ class AcceleratedNumerics(unittest.TestCase):
         else:
             self.assertTrue(math.isclose(value, expected, abs_tol=tolerance, rel_tol=tolerance),
                             f"{value} != {expected}")
+
+    def test_seeded_graph_encoding(self):
+        other = Path(self.work.name) / "kernels"
+        source = Path(__file__).resolve().parents[1] / "hw" / "accel" / "futhark_kernels.fut"
+        subprocess.run(["futhark", "c", str(source), "-o", str(other)], check=True)
+        hashes = list(range(67))
+        direct = self.invoke("graph_batch_encode", hashes, 42)
+        legacy = self.invoke("graph_batch_encode", hashes, 42, binary=other)
+        packed = self.invoke("graph_batch_encode_bitmask", hashes, 42, binary=other)
+        self.close(direct, legacy)
+        self.close(direct, packed[:5] + packed[6:])
+        self.assertEqual(direct[0], hashes)
+        self.assertNotEqual(direct[1], self.invoke("graph_batch_encode", hashes, 43)[1])
+        for i, words in enumerate(packed[5]):
+            expected = sum(1 << j for j in range(max(0, i - 3), i))
+            self.assertEqual(words[0] | words[1] << 64, expected)
+            self.close(sum(channel[i] ** 2 for channel in direct[1:5]), 1.0)
 
     def test_zero_matrix(self):
         for rows, cols in [(2, 37), (11, 5), (1, 1)]:
