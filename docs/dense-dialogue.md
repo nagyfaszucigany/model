@@ -108,3 +108,16 @@ python -m modal run scripts/jaide_dense_chat.py --name dense-chat-01 --test --ou
 ```
 
 The exact-match column requires every greedy next-token prediction including EOS to match the reference on the supplied reference prefixes. This strict measure rejects equally valid paraphrases.
+
+## Recorded measurements
+
+[Full metrics, prompts, raw outputs and token IDs](dense-dialogue-results.json) cover both checkpoints. The 254,907,312-position SmolTalk pass took 1,963.75 seconds including local snapshots. Adapting the copy on another 10,703,767 positions took 88.78 seconds. All 415,140 held-out positions had identical top predictions in each checkpoint's training and BF16 export paths.
+
+| Test | Dense-01 | Dense-Chat-01 |
+| --- | ---: | ---: |
+| SmolTalk assistant next-token accuracy | 62.94% | 60.54% |
+| Hungarian Alpaca next-token accuracy | 7.75% | 47.90% |
+| CommonsenseQA after overlap filtering | 262/1,149 | 279/1,149 |
+| Exact answers on the additional held-out groups | 0/1,024 | 1/1,024 |
+
+The model identified Paris in both decoding modes. It failed the Hungarian capital and elementary addition probes. Free-form responses remain unreliable.
