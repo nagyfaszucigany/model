@@ -1,0 +1,499 @@
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <chrono>
+#include <filesystem>
+#include <random>
+#include <cstring>
+
+using BF = __nv_bfloat16;
+using namespace std;
+constexpr int H=4096, D=2*H, V=16384, L=22, E=D*V, P=H*H, M=P+H;
+constexpr int N=2*E+2*L*M, BS=256;
+constexpr float S=0.25f, T=0.20f;
+struct Record { uint16_t ids[4],target,position,assistant,reserved; };
+static_assert(sizeof(Record)==16);
+#define GPU(call) do { auto status=(call); if(status!=cudaSuccess) throw runtime_error(string(#call)+" "+cudaGetErrorString(status)); } while(0)
+#define BLAS(call) do { auto status=(call); if(status!=CUBLAS_STATUS_SUCCESS) throw runtime_error(string(#call)+" "+to_string(status)); } while(0)
+template<class A> struct Buffer {
+    A *p;
+    explicit Buffer(size_t n) { GPU(cudaMalloc(&p,n*sizeof(A))); }
+    Buffer(const Buffer&)=delete;
+    ~Buffer() { cudaFree(p); }
+    operator A*() const { return p; }
+};
+__device__ float add(float x) {
+    __shared__ float v[32];
+    int l=threadIdx.x%32,w=threadIdx.x/32;
+    #pragma unroll
+    for(int s=16;s;s/=2) x+=__shfl_xor_sync(0xffffffff,x,s);
+    __syncthreads();
+    if(l==0)v[w]=x;
+    __syncthreads();
+    x=l<blockDim.x/32?v[l]:0;
+    #pragma unroll
+    for(int s=16;s;s/=2) x+=__shfl_xor_sync(0xffffffff,x,s);
+    return x;
+}
+__device__ float maximum(float x) {
+    __shared__ float v[32];
+    int l=threadIdx.x%32,w=threadIdx.x/32;
+    for(int s=16;s;s/=2)x=fmaxf(x,__shfl_xor_sync(0xffffffff,x,s));
+    if(l==0)v[w]=x;
+    __syncthreads();
+    x=l<blockDim.x/32?v[l]:-INFINITY;
+    for(int s=16;s;s/=2)x=fmaxf(x,__shfl_xor_sync(0xffffffff,x,s));
+    return x;
+}
+__device__ unsigned hash32(unsigned x) {
+    x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; return x^(x>>16);
+}
+__global__ void init(float *w,BF *half_w,float *m,float *f,unsigned seed) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if(i>=N)return;
+    float a=i<E?0.35f:i<2*E?0.5f/sqrtf(D):((i-2*E)%M<P?0.70f/sqrtf(H):0.f);
+    float v=(float(hash32(i^seed))*2.3283064365386963e-10f-0.5f)*3.464101615f*a;
+    w[i]=v; half_w[i]=BF(v); m[i]=0; f[i]=0;
+}
+__global__ void castw(const float *w,BF *b) {
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    if(i<N)b[i]=BF(w[i]);
+}
+template<bool reverse>
+__global__ void embed(const Record *r,const BF *table,float *x,float *dw) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x, row=i/D,j=i%D,k=j/(D/4);
+    int id=r[row].ids[0]*D+j, addr=r[row].ids[k]*D+j;
+    if(reverse) {
+        atomicAdd(dw+id,x[i]);
+        if(k)atomicAdd(dw+addr,0.35f*x[i]);
+    } else x[i]=float(table[id])+(k?0.35f*float(table[addr]):0.f);
+}
+__device__ int lag(int j,int layer) {
+    int group=j/(H/8);
+    if(group<3)return 0;
+    if(group<5)return 1;
+    if(group==5)return 2;
+    if(group==6)return 4;
+    return 1<<(3+(layer/2)%4);
+}
+template<int width,bool reverse>
+__global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,float *dx,int rows,int layer) {
+    int t=blockIdx.x;
+    constexpr int size=width/BS;
+    float values[size],sum=0.f;
+    #pragma unroll
+    for(int i=0;i<size;++i) {
+        int j=threadIdx.x+BS*i, a=t*width+j;
+        if(reverse) {
+            values[i]=float(z[a]);
+            sum+=values[i]*float(dz[a]);
+        } else {
+            int l=width==H?lag(j,layer):0;
+            float v=l<=t && l<=r[t].position?x[(t-l)*width+j]:0;
+            values[i]=v; sum+=v*v;
+        }
+    }
+    sum=add(sum)/width;
+    float s=reverse?inv[t]:rsqrtf(sum+1.e-6f);
+    if(!reverse && threadIdx.x==0)inv[t]=s;
+    #pragma unroll
+    for(int i=0;i<size;++i) {
+        int j=threadIdx.x+BS*i, a=t*width+j;
+        if(!reverse) z[a]=BF(s*values[i]);
+        else if(width==D) dx[a]=(float(dz[a])-sum*values[i])*s;
+        else {
+            int l=lag(j,layer);
+            if(l<=t && l<=r[t].position)dx[(t-l)*H+j]+=(float(dz[a])-sum*values[i])*s;
+        }
+    }
+}
+__global__ void dilate(const float *x,const BF *s,const BF *bias,float *u,float *gate){
+    int i=blockIdx.x*blockDim.x+threadIdx.x,row=i/H,j=i%H;
+    float g=tanhf(float(s[i])+float(bias[j]));
+    gate[i]=g;
+    u[i]=x[row*D+j]*expf(S*g);
+}
+__global__ void dilate_back(const float *u,const float *gate,const float *du,float *dx,BF *ds) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x, row=i/H,j=i%H;
+    float g=gate[i];
+    ds[i]=BF(du[i]*u[i]*S*(1-g*g));
+    dx[row*D+j]=du[i]*expf(S*g);
+}
+__global__ void split(const float *x,float *b) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    b[i]=x[(i/H)*D+H+i%H];
+}
+__global__ void join(float *x,const float *b) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    x[(i/H)*D+H+i%H]=b[i];
+}
+template<bool reverse>
+__global__ void oftb(const float *b,float *u,const BF *translation,const BF *bias,float *x,float *db,BF *dt) {
+    __shared__ float data[D];
+    constexpr float c=0.7071067811865475f;
+    const int t=blockIdx.x, tid=threadIdx.x, base=t*D;
+    if(reverse) {
+        #pragma unroll
+        for(int j=tid;j<D;j+=BS)data[j]=x[base+j];
+    } else {
+        #pragma unroll
+        for(int j=tid;j<H;j+=BS){
+            int i=t*H+j;
+            float a=u[i], v=b[i]+T*(float(translation[i])+float(bias[j]));
+            data[j]=(a-v)*c;
+            data[j+H]=(a+v)*c;
+        }
+    }
+    __syncthreads();
+    float v[32];
+    #pragma unroll
+    for(int i=0;i<32;++i) {
+        float a=data[tid+i*BS];
+        #pragma unroll
+        for(int k=1;k<32;k*=2) {
+            float other=__shfl_xor_sync(0xffffffff,a,k);
+            a=(other+((tid&k)?-a:a))*c;
+        }
+        v[i]=a;
+    }
+    #pragma unroll
+    for(int k=1;k<32;k*=2){
+        #pragma unroll
+        for(int i=0;i<32;++i)if(!(i&k)){
+            float a=v[i],b1=v[i+k];
+            v[i]=(a+b1)*c; v[i+k]=(a-b1)*c;
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<32;++i)data[tid+i*BS]=v[i];
+    __syncthreads();
+    #pragma unroll
+    for(int k=32;k<256;k*=2){
+        #pragma unroll
+        for(int i=0;i<16;++i){
+            int p=i*BS+tid, j=2*(p&~(k-1))+(p&(k-1));
+            float a=data[j],b1=data[j+k];
+            data[j]=(a+b1)*c;data[j+k]=(a-b1)*c;
+        }
+        __syncthreads();
+    }
+    if(reverse){
+        #pragma unroll
+        for(int j=tid;j<H;j+=BS) {
+            int i=t*H+j;
+            float a=data[j],v1=data[j+H];
+            u[i]=(a+v1)*c;
+            db[i]=(v1-a)*c;
+            dt[i]=BF(db[i]*T);
+        }
+    } else {
+        #pragma unroll
+        for(int j=tid;j<D;j+=BS)x[base+j]=data[j];
+    }
+}
+__global__ void bias_grad(const BF *grad,float *dw,int n){
+    int j=blockIdx.x*BS+threadIdx.x;
+    float sum=0;
+    for(int i=blockIdx.y;i<n;i+=32)sum+=float(grad[i*H+j]);
+    atomicAdd(dw+j,sum);
+}
+struct Stats { float loss,answer_loss,correct,top5,answers,content; };
+__global__ void objective(const Record *r,BF *logits,Stats *stats,int rows,int *pred,bool testing) {
+    int t=blockIdx.x, j=threadIdx.x, y=r[t].target;
+    BF *p=logits+t*V;
+    float maxv=-INFINITY;
+    for(int i=j;i<V;i+=blockDim.x)if(i>=3)maxv=fmaxf(maxv,float(p[i]));
+    float mx=maximum(maxv);
+    float target=float(p[y]);
+    float den=0;
+    int higher=0;
+    for(int i=j;i<V;i+=blockDim.x) if(i>=3){
+        float v=float(p[i]);
+        den+=expf(v-mx);
+        higher+=(v>target || (v==target && i<y));
+    }
+    den=add(den);
+    float rank=add(float(higher));
+    float l=logf(den)+mx-target;
+    if(j==0){
+        atomicAdd(&stats->loss,l);
+        if(r[t].assistant){
+            atomicAdd(&stats->answer_loss,l);
+            atomicAdd(&stats->answers,1.f);
+            if(rank==0)atomicAdd(&stats->correct,1.f);
+            if(rank<5)atomicAdd(&stats->top5,1.f);
+        }
+    }
+    if(testing){
+        for(int i=j;i<V;i+=blockDim.x) if(i>=3 && float(p[i])==mx)atomicMin(pred+t,i);
+    } else {
+        float weight=(r[t].assistant?1.f:0.35f)/rows;
+        for(int i=j;i<V;i+=blockDim.x)
+            p[i]=BF(i<3?0.f:(expf(float(p[i])-mx)/den-float(i==y))*weight);
+    }
+}
+__global__ void grad_norm(const float *g,float *total) {
+    float norm=0;
+    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<N;i+=blockDim.x*gridDim.x)norm+=g[i]*g[i];
+    norm=add(norm);
+    if(!threadIdx.x)atomicAdd(total,norm);
+}
+__global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float rate,float mc,float fc,float clip){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=N)return;
+    float v=g[i]*clip;
+    float mom=0.9f*m[i]+0.1f*v;
+    float fisher=0.98f*f[i]+0.02f*v*v;
+    m[i]=mom;f[i]=fisher;
+    float lr=i<E?rate*10.f:rate;
+    float step=(mom*mc)/(sqrtf(fisher*fc)+1.e-8f);
+    float a=w[i]*(1.f-rate*0.05f)-lr*step;
+    w[i]=a; b[i]=BF(a);
+}
+struct Model {
+    int cap;
+    cublasHandle_t handle;
+    Buffer<float> w,g,m,f,x,u,gate,inv,dx,du,b,db,total;
+    Buffer<BF> weights,z,dz,aux,output,final_z;
+    Buffer<Stats> stats;
+    Buffer<Record> records;
+    Buffer<int> best;
+    Model(int batch):cap(batch),w(N),g(N),m(N),f(N),x(size_t(batch)*D*(L+1)),
+        u(size_t(batch)*H*L),gate(size_t(batch)*H*L),inv(batch*(2*L+1)),
+        dx(batch*D),du(batch*H),b(batch*H),db(batch*H),total(1),weights(N),
+        z(size_t(batch)*H*2*L),dz(batch*D),aux(batch*H),output(batch*V),
+        final_z(batch*D),stats(1),records(batch),best(batch) {
+        BLAS(cublasCreate(&handle));
+    }
+    ~Model(){cublasDestroy(handle);}
+    void start(){
+        init<<<(N+BS-1)/BS,BS>>>(w,weights,m,f,42);
+        GPU(cudaDeviceSynchronize());
+    }
+    void linear(BF *input,BF *matrix,BF *out,int n,int k,int o) {
+        float a=1,beta=0;
+        BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,o,n,k,&a,matrix,CUDA_R_16BF,k,
+            input,CUDA_R_16BF,k,&beta,out,CUDA_R_16BF,o,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    void backward(BF *input,BF *dy,int offset,int n,int k,int o) {
+        float a=1,beta=0;
+        BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
+            dy,CUDA_R_16BF,o,&beta,dz.p,CUDA_R_16BF,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,k,o,n,&a,input,CUDA_R_16BF,k,
+            dy,CUDA_R_16BF,o,&beta,g.p+offset,CUDA_R_32F,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if(o==H) {
+            GPU(cudaMemsetAsync(g.p+offset+P,0,H*sizeof(float)));
+            bias_grad<<<dim3(H/BS,32),BS>>>(dy,g.p+offset+P,n);
+        }
+    }
+    void forward(const Record *src, int n) {
+        if(n<1 || n>cap)throw runtime_error("invalid batch length");
+        GPU(cudaMemcpyAsync(records.p,src,n*sizeof(Record),cudaMemcpyHostToDevice));
+        embed<false><<<n*D/BS,BS>>>(records,weights,x,nullptr);
+        size_t h=size_t(n)*H;
+        int blocks=int(h)/BS;
+        for(int l=0;l<L;l++) {
+            int offset=2*E+2*l*M;
+            float *cur=x.p+2*l*h,*a=u.p+l*h,*iv=inv.p+2*l*n;
+            BF *key=z.p+2*l*h;
+            split<<<blocks,BS>>>(cur,b);
+            norm<H,false><<<n,BS>>>(records,b,key,iv,nullptr,nullptr,n,l);
+            linear(key,weights.p+offset,aux,n,H,H);
+            dilate<<<blocks,BS>>>(cur,aux,weights.p+offset+P,a,gate.p+l*h);
+            norm<H,false><<<n,BS>>>(records,a,key+h,iv+n,nullptr,nullptr,n,l);
+            linear(key+h,weights.p+offset+M,aux,n,H,H);
+            oftb<false><<<n,BS>>>(b,a,aux,weights.p+offset+M+P,cur+2*h,nullptr,nullptr);
+        }
+        norm<D,false><<<n,BS>>>(records,x.p+2*L*h,final_z,inv.p+2*L*n,nullptr,nullptr,n,0);
+        linear(final_z,weights.p+E,output,n,D,V);
+        GPU(cudaGetLastError());
+    }
+    Stats batch(const Record *src,int n,int step,float lr,int *pred=nullptr) {
+        forward(src,n);
+        GPU(cudaMemsetAsync(stats.p,0,sizeof(Stats)));
+        if(pred) GPU(cudaMemsetAsync(best.p,0x7f,n*sizeof(int)));
+        objective<<<n,512>>>(records,output,stats,n,best,pred!=nullptr);
+        if(!pred) {
+            const size_t h=size_t(n)*H;
+            const int blocks=int(h)/BS;
+            backward(final_z,output,E,n,D,V);
+            norm<D,true><<<n,BS>>>(records,nullptr,final_z,inv.p+2*L*n,dz,dx,n,0);
+            for(int l=L-1;l>=0;l--) {
+                int offset=2*E+2*l*M;
+                float *iv=inv.p+2*l*n;
+                BF *key=z.p+2*l*h;
+                oftb<true><<<n,BS>>>(nullptr,du,nullptr,nullptr,dx,db,aux);
+                backward(key+h,aux,offset+M,n,H,H);
+                norm<H,true><<<n,BS>>>(records,nullptr,key+h,iv+n,dz,du,n,l);
+                dilate_back<<<blocks,BS>>>(u.p+l*h,gate.p+l*h,du,dx,aux);
+                backward(key,aux,offset,n,H,H);
+                norm<H,true><<<n,BS>>>(records,nullptr,key,iv,dz,db,n,l);
+                join<<<blocks,BS>>>(dx,db);
+            }
+            GPU(cudaMemsetAsync(g.p,0,E*sizeof(float)));
+            embed<true><<<n*D/BS,BS>>>(records,nullptr,dx,g);
+            GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
+            grad_norm<<<8192,BS>>>(g,total);
+            float norm2;
+            GPU(cudaMemcpy(&norm2,total.p,sizeof(float),cudaMemcpyDeviceToHost));
+            if(!isfinite(norm2) || norm2<=0) throw runtime_error("invalid gradient norm");
+            last_norm=sqrtf(norm2);
+            optimize<<<(N+BS-1)/BS,BS>>>(w,weights,g,m,f,lr,1.f/(1.f-powf(.9f,step)),1.f/(1.f-powf(.98f,step)),min(1.f,1.f/last_norm));
+        } else GPU(cudaMemcpy(pred,best.p,n*sizeof(int),cudaMemcpyDeviceToHost));
+        Stats result;
+        GPU(cudaMemcpy(&result,stats.p,sizeof(result),cudaMemcpyDeviceToHost));
+        if(!isfinite(result.loss))throw runtime_error("nonfinite cross entropy");
+        return result;
+    }
+    float last_norm=0;
+    struct Header {
+        char magic[8]={'J','A','I','D','E','D','0','1'};
+        uint32_t width=D,layers=L,vocab=V,parameters=N;
+        uint64_t step=0,position=0,tokens=0;
+    };
+    void checkpoint(const string &path,Header &header,bool save) {
+        string temp=save?path+".tmp":path;
+        fstream file;
+        file.exceptions(ios::badbit|ios::failbit);
+        file.open(temp,ios::binary|(save?ios::out|ios::trunc:ios::in));
+        if(save)file.write((char*)&header,sizeof(Header));
+        else {
+            file.read((char*)&header,sizeof(Header));
+            if(memcmp(header.magic,"JAIDED01",8)!=0 || header.width!=D || header.layers!=L || header.vocab!=V ||
+               header.parameters!=N || filesystem::file_size(path)!=sizeof(Header)+3ull*N*sizeof(float))
+                throw runtime_error("incompatible dense checkpoint");
+        }
+        vector<float> host(1<<24);
+        for(float *param:{w.p,m.p,f.p})for(size_t i=0;i<N;i+=host.size()) {
+            size_t bytes=min(size_t(N)-i,host.size())*sizeof(float);
+            if(save){
+                GPU(cudaMemcpy(host.data(),param+i,bytes,cudaMemcpyDeviceToHost));
+                file.write((char*)host.data(),bytes);
+            } else {
+                file.read((char*)host.data(),bytes);
+                GPU(cudaMemcpy(param+i,host.data(),bytes,cudaMemcpyHostToDevice));
+            }
+        }
+        file.close();
+        if(save)filesystem::rename(temp,path);
+        else castw<<<(N+BS-1)/BS,BS>>>(w,weights);
+    }
+};
+vector<Record> dataset(const string &name){
+    auto bytes=filesystem::file_size(name);
+    if(bytes%sizeof(Record) || bytes==0)throw runtime_error("invalid corpus size");
+    vector<Record> data(bytes/sizeof(Record));
+    ifstream f(name,ios::binary);
+    if(!f.read((char*)data.data(),bytes))throw runtime_error("incomplete corpus");
+    size_t answers=0,docs=0;
+    for(size_t i=0;i<data.size();i++){
+        auto &r=data[i];
+        if(r.ids[0]>=V || r.ids[1]>=V || r.ids[2]>=V || r.ids[3]>=V || r.target>=V || r.target==0 ||
+           r.assistant>1 || (r.position==0 ? (r.ids[0]!=2 || (i && data[i-1].target!=3)) :
+            (!i || data[i-1].position+1!=r.position || data[i-1].target!=r.ids[0])))throw runtime_error("bad record at "+to_string(i));
+        answers+=r.assistant; docs+=r.position==0;
+    }
+    if(!answers || data.back().target!=3)throw runtime_error("incomplete final answer");
+    cout<<"data="<<name<<" pairs="<<docs<<" tokens="<<data.size()<<" answer_tokens="<<answers<<endl;
+    return data;
+}
+int batch_size(const vector<Record> &data,size_t pos,int cap){
+    size_t end=min(data.size(),pos+cap);
+    while(end<data.size() && end>pos && data[end].position)end--;
+    if(end==pos)throw runtime_error("dialogue exceeds batch");
+    return end-pos;
+}
+void evaluate(Model &model,const vector<Record>&data,const string &path){
+    vector<int> pred(data.size());
+    double ce=0,acc=0,five=0,n=0;
+    for(size_t i=0;i<data.size();){
+        int count=batch_size(data,i,model.cap);
+        Stats s=model.batch(&data[i],count,0,0,pred.data()+i);
+        ce+=s.answer_loss;acc+=s.correct;five+=s.top5;n+=s.answers;
+        i+=count;
+    }
+    cout<<"evaluation="<<path<<" answers="<<long(n)<<" nll="<<ce/n<<" top1="<<acc/n<<" top5="<<five/n<<endl;
+    ofstream out(path,ios::binary);
+    if(!out.write((char*)pred.data(),pred.size()*sizeof(int)))throw runtime_error("prediction write");
+}
+using Clock=chrono::steady_clock;
+double elapsed(Clock::time_point t){return chrono::duration<double>(Clock::now()-t).count();}
+void interact(Model& model){
+    uint32_t count;
+    vector<Record> prompt(model.cap);
+    vector<BF> logits(V);
+    while(cin.read((char*)&count,sizeof(count))) {
+        if(count==0 || count>unsigned(model.cap) || !cin.read((char*)prompt.data(),size_t(count)*sizeof(Record)))throw runtime_error("invalid prompt length");
+        for(unsigned i=0;i<count;i++){
+            if(prompt[i].position!=i)throw runtime_error("bad prompt position");
+            for(auto id:prompt[i].ids)if(id>=V)throw runtime_error("bad prompt token");
+        }
+        model.forward(prompt.data(),count);
+        GPU(cudaMemcpy(logits.data(),model.output.p+(count-1)*V,V*sizeof(BF),cudaMemcpyDeviceToHost));
+        cout.write((char*)logits.data(),V*sizeof(BF)).flush();
+    }
+}
+int main(int argc,char **argv)try {
+    if(argc<4)throw runtime_error("expected mode, capacity, checkpoint");
+    string mode=argv[1],path=argv[3];
+    int batch=stoi(argv[2]);
+    if(batch<1 || batch>32768)throw runtime_error("invalid batch");
+    Model net(batch);
+    Model::Header h;
+    if(mode=="serve" || mode=="eval"){
+        net.checkpoint(path,h,false);
+        if(mode=="serve")interact(net);
+        else {
+            if(argc!=6)throw runtime_error("eval requires data and output");
+            evaluate(net,dataset(argv[4]),argv[5]);
+        }
+        return 0;
+    }
+    if(argc!=7 || (mode!="train" && mode!="resume"))throw runtime_error("train requires corpus, test set, snapshot frequency");
+    int interval=stoi(argv[6]);
+    auto data=dataset(argv[4]), test=dataset(argv[5]);
+    if(mode=="resume") {
+        net.checkpoint(path,h,false);
+        if(h.tokens!=data.size() || h.position>=h.tokens || data[h.position].position!=0)throw runtime_error("resume cursor mismatch");
+    } else {
+        net.start();
+        h.tokens=data.size();
+    }
+    cout<<"JAIDE dense_affine parameters="<<N<<" RSF="<<2*L*M<<" vocab="<<V<<" width="<<D<<" layers="<<L<<" batch_cap="<<batch<<endl;
+    auto start=Clock::now(),last=start;
+    double sum=0,hits=0,answers=0,nll=0;
+    size_t tokens=0;
+    while(h.position<data.size()){
+        int n=batch_size(data,h.position,batch);
+        double fraction=double(h.position)/h.tokens;
+        float lr=0.00015f*min(1.0,double(h.step+1)/200.0)*(0.12+0.88*(0.5+0.5*cos(3.141592653589793*fraction)));
+        auto s=net.batch(&data[h.position],n,h.step+1,lr);
+        h.step++;h.position+=n;
+        sum+=s.loss;hits+=s.correct;answers+=s.answers;nll+=s.answer_loss;tokens+=n;
+        if(h.step<=5 || h.step%50==0 || h.position==data.size()){
+            double dt=elapsed(last);
+            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" grad_norm="<<net.last_norm<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
+            tokens=0;sum=hits=answers=nll=0;last=Clock::now();
+        }
+        if((interval>0 && h.step%interval==0) || h.position==h.tokens){
+            net.checkpoint(path,h,true);
+            cout<<"saved="<<h.step<<" position="<<h.position<<endl;
+            last=Clock::now();
+        }
+    }
+    cout<<"completed steps="<<h.step<<" seconds="<<elapsed(start)<<endl;
+    return 0;
+} catch(const exception &err) {
+    cerr<<err.what()<<endl;
+    return 1;
+}
