@@ -1,12 +1,11 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import urllib.request
+from pathlib import Path
 
 import numpy as np
-
 
 REVISION = "94630fe30dad47192a8546eb75f094926d47e155"
 CHECKSUM = "bdbd9bf9cc4d2349b24901038b2ab2f58e10e4e507ad2fd425dca55cd3cb6660"
@@ -44,17 +43,29 @@ def prepare(folder, encoder):
     np.save(folder / "labels.npy", np.array(labels))
     dest = folder / "benchmark.bin"
     with dest.open("wb") as target:
-        raw = "".join(json.dumps(dict(question=q, answer=a)) + "\n" for q, a in mismatch + candidates + neutral)
-        subprocess.run([encoder, folder / "mgt.vocab", "pairs"], input=raw.encode(), stdout=target, check=True)
+        raw = "".join(
+            json.dumps({"question": q, "answer": a}) + "\n"
+            for q, a in mismatch + candidates + neutral
+        )
+        subprocess.run(
+            [encoder, folder / "mgt.vocab", "pairs"], input=raw.encode(), stdout=target, check=True
+        )
     bench = read_records(dest)
     original = records[records[:, 6] == 1, 4]
     new = bench[bench[:, 6] == 1, 4]
-    if not np.array_equal(new[:len(original)], original):
+    if not np.array_equal(new[: len(original)], original):
         raise ValueError("Swapping questions changed answer tokens")
-    rest = new[len(original):]
+    rest = new[len(original) :]
     if not np.array_equal(*np.split(rest, 2)):
         raise ValueError("Inconsistent multiple choice tokenization")
-    print("benchmark", len(bench), "max_position", int(bench[:, 5].max()), "sha256", hashlib.sha256(dest.read_bytes()).hexdigest())
+    print(
+        "benchmark",
+        len(bench),
+        "max_position",
+        int(bench[:, 5].max()),
+        "sha256",
+        hashlib.sha256(dest.read_bytes()).hexdigest(),
+    )
 
 
 def bootstrap(values, weights):
@@ -62,7 +73,7 @@ def bootstrap(values, weights):
     draws = np.empty(5000)
     for begin in range(0, len(draws), 100):
         indices = rng.integers(0, len(weights), size=(100, len(weights)))
-        draws[begin:begin + 100] = values[indices].sum(axis=1) / weights[indices].sum(axis=1)
+        draws[begin : begin + 100] = values[indices].sum(axis=1) / weights[indices].sum(axis=1)
     return [float(v) for v in np.quantile(draws, (0.025, 0.975))]
 
 
@@ -84,45 +95,67 @@ def report(folder):
     swapped = read_records(folder / "benchmark.bin")
     alternate = swapped[:, 6] == 1
     alt_truth = swapped[alternate, 4]
-    mismatched = np.fromfile(folder / "alternate.pred", dtype="<i4")[alternate][:len(truth)]
+    mismatched = np.fromfile(folder / "alternate.pred", dtype="<i4")[alternate][: len(truth)]
     nll = np.fromfile(folder / "correct.pred.nll", dtype="<f4")[mask].astype(float)
     other = np.fromfile(folder / "alternate.pred.nll", dtype="<f4")[alternate].astype(float)
-    if not np.array_equal(alt_truth[:len(truth)], truth) or not np.isfinite(nll).all() or not np.isfinite(other).all():
+    if (
+        not np.array_equal(alt_truth[: len(truth)], truth)
+        or not np.isfinite(nll).all()
+        or not np.isfinite(other).all()
+    ):
         raise ValueError("Invalid evaluation data")
     freq = baseline[prev]
     first = np.arange(len(truth)) - starts.repeat(lengths)
-    results = dict(pairs=len(starts), rescoring_disagreements=int((scored != predictions).sum()))
+    results = {"pairs": len(starts), "rescoring_disagreements": int((scored != predictions).sum())}
     for key, subset in {
-        "all": np.ones_like(truth, dtype=bool), "alphanumeric": content[truth],
-        "first_32": first < 32, "after_128": first >= 128, "eos": truth == 3,
+        "all": np.ones_like(truth, dtype=bool),
+        "alphanumeric": content[truth],
+        "first_32": first < 32,
+        "after_128": first >= 128,
+        "eos": truth == 3,
     }.items():
         target = truth[subset]
-        values = dict(positions=len(target))
-        for name, pred in dict(model=predictions, mismatched=mismatched, bigram=freq[:, 0]).items():
+        values = {"positions": len(target)}
+        for name, pred in {
+            "model": predictions,
+            "mismatched": mismatched,
+            "bigram": freq[:, 0],
+        }.items():
             values[name] = float((pred[subset] == target).mean())
-        values.update(unigram=float((target == baseline[-1, 0]).mean()),
-                      bigram_top5=float((freq[subset] == target[:, None]).any(axis=1).mean()),
-                      nll=float(nll[subset].mean()), perplexity=float(np.exp(nll[subset].mean())),
-                      mismatched_nll=float(other[:len(truth)][subset].mean()))
+        values.update(
+            unigram=float((target == baseline[-1, 0]).mean()),
+            bigram_top5=float((freq[subset] == target[:, None]).any(axis=1).mean()),
+            nll=float(nll[subset].mean()),
+            perplexity=float(np.exp(nll[subset].mean())),
+            mismatched_nll=float(other[: len(truth)][subset].mean()),
+        )
         results[key] = values
     diff = (predictions == truth).astype(float) - (freq[:, 0] == truth)
     results["model_minus_bigram_95ci"] = bootstrap(np.add.reduceat(diff, starts), lengths)
-    gain = other[:len(truth)] - nll
+    gain = other[: len(truth)] - nll
     results["mismatched_minus_true_nll_95ci"] = bootstrap(np.add.reduceat(gain, starts), lengths)
     labels = np.load(folder / "labels.npy")
-    scores = other[len(truth):]
-    boundaries = np.flatnonzero(alt_truth[len(truth):] == 3)
+    scores = other[len(truth) :]
+    boundaries = np.flatnonzero(alt_truth[len(truth) :] == 3)
     begin = np.r_[0, boundaries[:-1] + 1]
     if len(begin) != len(labels) * 10 or np.any(boundaries <= begin):
         raise ValueError("Bad candidate boundaries")
     scores[boundaries] = 0
     totals = np.add.reduceat(scores, begin)
     conditional, neutral = (totals / (boundaries - begin)).reshape(2, len(labels), 5)
-    for name, value in (("commonsenseQA", conditional), ("commonsenseQA_calibrated", conditional - neutral)):
+    for name, value in (
+        ("commonsenseQA", conditional),
+        ("commonsenseQA_calibrated", conditional - neutral),
+    ):
         right = value.argmin(axis=1) == labels
-        results[name] = dict(correct=int(right.sum()), questions=len(labels), accuracy=float(right.mean()),
-                             chance=0.2, ci95=bootstrap(right, np.ones_like(right, dtype=int)),
-                             ties=int(((value == value.min(axis=1)[:, None]).sum(axis=1) > 1).sum()))
+        results[name] = {
+            "correct": int(right.sum()),
+            "questions": len(labels),
+            "accuracy": float(right.mean()),
+            "chance": 0.2,
+            "ci95": bootstrap(right, np.ones_like(right, dtype=int)),
+            "ties": int(((value == value.min(axis=1)[:, None]).sum(axis=1) > 1).sum()),
+        }
     text = json.dumps(results, indent=2, allow_nan=False)
     (folder / "metrics.json").write_text(text + "\n")
     print(text)

@@ -1,25 +1,27 @@
-from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
+from contextlib import contextmanager
+from pathlib import Path
 
 import modal
-
 
 app = modal.App("jaide-dense-chat")
 volume = modal.Volume.from_name("jaide-1b-fineweb-ssi")
 data = Path("/data/dense-dialogue")
 binaries = Path(os.getenv("JAIDE_BIN_DIR", "zig-out/bin"))
 source = Path(__file__).resolve().parents[1] / "src/hw/accel/rsf_dialogue.cu"
-image = (modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.11")
-         .entrypoint([]).pip_install("numpy==2.2.6")
-         .add_local_file(binaries / "jaide-dialogue", "/tools/jaide-dialogue")
-         .add_local_file(source, "/code/rsf_dialogue.cu"))
+image = (
+    modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.11")
+    .entrypoint([])
+    .pip_install("numpy==2.2.6")
+    .add_local_file(binaries / "jaide-dialogue", "/tools/jaide-dialogue")
+    .add_local_file(source, "/code/rsf_dialogue.cu")
+)
 prompts = [
     "What is the capital of France?",
     "What is the capital of Hungary?",
@@ -59,9 +61,12 @@ def exchange(process, payload, length):
 
 
 def prefix(tokenizer, question, generated, capacity):
-    request = json.dumps(dict(question=question, generated=generated), ensure_ascii=False).encode() + b"\n"
+    request = (
+        json.dumps({"question": question, "generated": generated}, ensure_ascii=False).encode()
+        + b"\n"
+    )
     header = exchange(tokenizer, request, 4)
-    count, = struct.unpack("<I", header)
+    (count,) = struct.unpack("<I", header)
     if count > capacity or not count:
         raise ValueError(f"Prompt requires {count} positions, capacity {capacity}")
     encoded = tokenizer.stdout.read(count * 16)
@@ -104,8 +109,14 @@ def generate(tokenizer, server, tokens, question, limit, temperature, seed, capa
             reason = "capacity"
             break
     text = b"".join(tokens[i] for i in generated).decode("utf-8", errors="replace")
-    return dict(question=question, answer=text, ids=generated, stop=reason,
-                temperature=temperature, seed=seed)
+    return {
+        "question": question,
+        "answer": text,
+        "ids": generated,
+        "stop": reason,
+        "temperature": temperature,
+        "seed": seed,
+    }
 
 
 def prefix_checks(tokenizer, server, capacity):
@@ -113,7 +124,9 @@ def prefix_checks(tokenizer, server, capacity):
 
     records = np.fromfile(data / "test.bin", dtype="<u2").reshape(-1, 8)
     gold = np.fromfile("/root/correct.pred", dtype="<i4")
-    questions = [json.loads(line)["question"] for line in (data / "test.jsonl").read_text().splitlines()]
+    questions = [
+        json.loads(line)["question"] for line in (data / "test.jsonl").read_text().splitlines()
+    ]
     starts = np.flatnonzero(records[:, 5] == 0)
     first = np.flatnonzero(np.diff(records[:, 6].astype(int), prepend=0) == 1)
     checks = []
@@ -122,17 +135,25 @@ def prefix_checks(tokenizer, server, capacity):
             end = first[i] + offset
             if end >= (starts[i + 1] if i + 1 < len(starts) else len(records)):
                 continue
-            known = records[first[i]:end, 4].tolist()
+            known = records[first[i] : end, 4].tolist()
             encoded = prefix(tokenizer, questions[i], known, capacity)
             rows = np.frombuffer(encoded[4:], dtype="<u2").reshape(-1, 8)
-            if not np.array_equal(rows[:, :4], records[starts[i]:end + 1, :4]):
+            if not np.array_equal(rows[:, :4], records[starts[i] : end + 1, :4]):
                 raise ValueError(f"Deployment prefix mismatch at dialogue {i} offset {offset}")
             checks.append(int(logits(server, encoded).argmax()) == int(gold[end]))
-    return dict(prefixes=len(checks), identical_argmax=sum(checks))
+    return {"prefixes": len(checks), "identical_argmax": sum(checks)}
 
 
-@app.function(image=image, gpu="B200:1", cpu=4, memory=24576, volumes={"/data": volume},
-              timeout=1200, scaledown_window=2, max_containers=1)
+@app.function(
+    image=image,
+    gpu="B200:1",
+    cpu=4,
+    memory=24576,
+    volumes={"/data": volume},
+    timeout=1200,
+    scaledown_window=2,
+    max_containers=1,
+)
 def run(name: str, question: str, test: bool, limit: int, temperature: float, seed: int):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
         raise ValueError("Invalid run name")
@@ -143,28 +164,66 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
     folder = data / name
     config = json.loads((folder / "config.json").read_text())
     sha = hashlib.sha256(Path("/code/rsf_dialogue.cu").read_bytes()).hexdigest()
-    exe = data / ("rsf-" + sha[:16] if test else config["executable"])
+    model = folder / "model.bf16"
+    packed = not test and model.is_file()
+    exe = data / ("rsf-" + sha[:16] if test or packed else config["executable"])
     if not exe.is_file():
         raise FileNotFoundError("Run the Modal dense build for the current source first")
-    ckpt = Path("/root/dense.ckpt")
-    shutil.copyfile(folder / "dense.ckpt", ckpt)
+    ckpt = model if packed else folder / "dense.ckpt"
     with ckpt.open("rb") as f:
-        magic, width, layers, vocab, params, step, seen, total = struct.unpack("<8sIIIIQQQ", f.read(48))
-    if magic != b"JAIDED01" or (test and seen != total):
+        magic, width, layers, vocab, params, step, seen, total = struct.unpack(
+            "<8sIIIIQQQ", f.read(48)
+        )
+    if magic != (b"JAIDEB01" if packed else b"JAIDED01") or (test and seen != total):
         raise ValueError("Unexpected checkpoint format or incomplete evaluation run")
-    report = dict(run=name, step=step, seen=seen, total=total, params=params, width=width, layers=layers,
-                  executable=exe.name, training_executable=config["executable"], generations=[])
+    report = {
+        "run": name,
+        "step": step,
+        "seen": seen,
+        "total": total,
+        "params": params,
+        "width": width,
+        "layers": layers,
+        "executable": exe.name,
+        "training_executable": config["executable"],
+        "generations": [],
+    }
     if test:
-        command = [exe, "score", "8192", ckpt, data / "test.bin", "/root/correct.pred",
-                   data / "benchmark.bin", "/root/alternate.pred"]
+        local = Path("/root/model.bf16")
+        subprocess.run([exe, "export", "1", ckpt, local], check=True)
+        ckpt = local
+        with local.open("rb") as stream:
+            report["bf16_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        report["bf16_bytes"] = local.stat().st_size
+        command = [
+            exe,
+            "score",
+            "8192",
+            ckpt,
+            data / "test.bin",
+            "/root/correct.pred",
+            data / "benchmark.bin",
+            "/root/alternate.pred",
+        ]
         report["summary"] = subprocess.check_output(command, text=True)
         print(report["summary"], flush=True)
+        original = folder / "pred.bin"
+        if original.is_file():
+            if original.read_bytes() != Path("/root/correct.pred").read_bytes():
+                raise RuntimeError("Export changed original checkpoint predictions")
+            report["all_predictions_match"] = True
+        temp = folder / "model.incoming"
+        shutil.copyfile(ckpt, temp)
+        temp.replace(model)
+        volume.commit()
     tokens = [bytes.fromhex(line) for line in (data / "tokens.hex").read_text().splitlines()]
     if len(tokens) != vocab:
         raise ValueError("Tokenizer vocabulary mismatch")
     capacity = 4096
-    with worker(["/tools/jaide-dialogue", data / "mgt.vocab", "prompt"]) as tokenizer, worker(
-            [exe, "serve", str(capacity), ckpt]) as server:
+    with (
+        worker(["/tools/jaide-dialogue", data / "mgt.vocab", "prompt"]) as tokenizer,
+        worker([exe, "serve", str(capacity), ckpt]) as server,
+    ):
         if test:
             report["consistency"] = prefix_checks(tokenizer, server, capacity)
             print(report["consistency"], flush=True)
@@ -173,11 +232,21 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
                 result = generate(tokenizer, server, tokens, q, limit, t, seed, capacity)
                 report["generations"].append(result)
                 if test:
-                    print(json.dumps({k: v for k, v in result.items() if k != "ids"}, ensure_ascii=False), flush=True)
+                    print(
+                        json.dumps(
+                            {k: v for k, v in result.items() if k != "ids"}, ensure_ascii=False
+                        ),
+                        flush=True,
+                    )
     if test:
         output = folder / "evaluation"
         output.mkdir(exist_ok=True)
-        for filename in ("correct.pred", "correct.pred.nll", "alternate.pred", "alternate.pred.nll"):
+        for filename in (
+            "correct.pred",
+            "correct.pred.nll",
+            "alternate.pred",
+            "alternate.pred.nll",
+        ):
             shutil.copyfile(Path("/root") / filename, output / filename)
         (output / "generations.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
         volume.commit()
@@ -185,8 +254,15 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
 
 
 @app.local_entrypoint()
-def main(name: str = "dense-01", question: str = "", test: bool = False, limit: int = 96,
-         temperature: float = 0.75, seed: int = 42, output: str = "generations.json"):
+def main(
+    name: str = "dense-01",
+    question: str = "",
+    test: bool = False,
+    limit: int = 96,
+    temperature: float = 0.75,
+    seed: int = 42,
+    output: str = "generations.json",
+):
     if not question.strip() and not test:
         raise ValueError("Use --question or --test")
     report = run.remote(name, question, test, limit, temperature, seed)

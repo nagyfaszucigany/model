@@ -1,4 +1,5 @@
 from pathlib import Path
+
 import modal
 
 app = modal.App("jaide-dialogue-baseline")
@@ -9,9 +10,10 @@ base = Path("/data/dense-dialogue")
 
 @app.function(image=image, volumes={"/data": volume}, cpu=4, memory=12288, timeout=1200)
 def frequencies():
-    import numpy as np
-    import shutil
     import hashlib
+    import shutil
+
+    import numpy as np
 
     vocab = 16384
     counts = np.zeros((vocab, vocab), dtype=np.int32)
@@ -41,7 +43,9 @@ def frequencies():
             empty[take] = False
         best[:, k] = col
         counts[row, col] = -1
-    print("train_sha256", digest.hexdigest(), "assistant_positions", n, "unigram", order, flush=True)
+    print(
+        "train_sha256", digest.hexdigest(), "assistant_positions", n, "unigram", order, flush=True
+    )
     return best.tobytes(), order.astype("<u2").tobytes()
 
 

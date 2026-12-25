@@ -27,7 +27,7 @@ static_assert(sizeof(Record)==16);
 #define BLAS(call) do { auto status=(call); if(status!=CUBLAS_STATUS_SUCCESS) throw runtime_error(string(#call)+" "+to_string(status)); } while(0)
 template<class A> struct Buffer {
     A *p;
-    explicit Buffer(size_t n) { GPU(cudaMalloc(&p,n*sizeof(A))); }
+    explicit Buffer(size_t n):p(nullptr) { if(n)GPU(cudaMalloc(&p,n*sizeof(A))); }
     Buffer(const Buffer&)=delete;
     ~Buffer() { cudaFree(p); }
     operator A*() const { return p; }
@@ -65,9 +65,9 @@ __global__ void init(float *w,BF *half_w,float *m,float *f,unsigned seed) {
     float v=(float(hash32(i^seed))*2.3283064365386963e-10f-0.5f)*3.464101615f*a;
     w[i]=v; half_w[i]=BF(v); m[i]=0; f[i]=0;
 }
-__global__ void castw(const float *w,BF *b) {
+__global__ void castw(const float *w,BF *b,int count) {
     int i=blockDim.x*blockIdx.x+threadIdx.x;
-    if(i<N)b[i]=BF(w[i]);
+    if(i<count)b[i]=BF(w[i]);
 }
 template<bool reverse>
 __global__ void embed(const Record *r,const BF *table,float *x,float *dw) {
@@ -263,16 +263,19 @@ __global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float r
 }
 struct Model {
     int cap;
+    bool training;
     cublasHandle_t handle;
     Buffer<float> w,g,m,f,x,u,gate,inv,dx,du,b,db,total;
     Buffer<BF> weights,z,dz,aux,output,final_z;
     Buffer<Stats> stats;
     Buffer<Record> records;
     Buffer<int> best;
-    Model(int batch):cap(batch),w(N),g(N),m(N),f(N),x(size_t(batch)*D*(L+1)),
-        u(size_t(batch)*H*L),gate(size_t(batch)*H*L),inv(batch*(2*L+1)),
-        dx(batch*D),du(batch*H),b(batch*H),db(batch*H),total(1),weights(N),
-        z(size_t(batch)*H*2*L),dz(batch*D),aux(batch*H),output(batch*V),
+    Model(int batch,bool train):cap(batch),training(train),
+        w(train?N:0),g(train?N:0),m(train?N:0),f(train?N:0),
+        x(size_t(batch)*D*(train?L+1:2)),u(size_t(batch)*H*(train?L:1)),
+        gate(size_t(batch)*H*(train?L:1)),inv(batch*(train?2*L+1:3)),
+        dx(train?batch*D:0),du(train?batch*H:0),b(batch*H),db(train?batch*H:0),total(train?1:0),weights(N),
+        z(size_t(batch)*H*2*(train?L:1)),dz(train?batch*D:0),aux(batch*H),output(batch*V),
         final_z(batch*D),stats(1),records(batch),best(batch) {
         BLAS(cublasCreate(&handle));
     }
@@ -305,21 +308,24 @@ struct Model {
         int blocks=int(h)/BS;
         for(int l=0;l<L;l++) {
             int offset=2*E+2*l*M;
-            float *cur=x.p+2*l*h,*a=u.p+l*h,*iv=inv.p+2*l*n;
-            BF *key=z.p+2*l*h;
+            int slot=training?l:0;
+            float *cur=x.p+2*(training?l:l%2)*h,*next=x.p+2*(training?l+1:(l+1)%2)*h;
+            float *a=u.p+slot*h,*iv=inv.p+2*slot*n;
+            BF *key=z.p+2*slot*h;
             split<<<blocks,BS>>>(cur,b);
             norm<H,false><<<n,BS>>>(records,b,key,iv,nullptr,nullptr,n,l);
             linear(key,weights.p+offset,aux,n,H,H);
-            dilate<<<blocks,BS>>>(cur,aux,weights.p+offset+P,a,gate.p+l*h);
+            dilate<<<blocks,BS>>>(cur,aux,weights.p+offset+P,a,gate.p+slot*h);
             norm<H,false><<<n,BS>>>(records,a,key+h,iv+n,nullptr,nullptr,n,l);
             linear(key+h,weights.p+offset+M,aux,n,H,H);
-            oftb<false><<<n,BS>>>(b,a,aux,weights.p+offset+M+P,cur+2*h,nullptr,nullptr);
+            oftb<false><<<n,BS>>>(b,a,aux,weights.p+offset+M+P,next,nullptr,nullptr);
         }
-        norm<D,false><<<n,BS>>>(records,x.p+2*L*h,final_z,inv.p+2*L*n,nullptr,nullptr,n,0);
+        norm<D,false><<<n,BS>>>(records,x.p+2*(training?L:L%2)*h,final_z,inv.p+2*(training?L:1)*n,nullptr,nullptr,n,0);
         linear(final_z,weights.p+E,output,n,D,V);
         GPU(cudaGetLastError());
     }
     Stats batch(const Record *src,int n,int step,float lr,int *pred=nullptr,float *losses=nullptr) {
+        if(!training && !pred)throw runtime_error("training buffers unavailable");
         forward(src,n);
         GPU(cudaMemsetAsync(stats.p,0,sizeof(Stats)));
         if(pred) GPU(cudaMemsetAsync(best.p,0x7f,n*sizeof(int)));
@@ -362,7 +368,53 @@ struct Model {
         uint32_t width=D,layers=L,vocab=V,parameters=N;
         uint64_t step=0,position=0,tokens=0;
     };
+    static_assert(sizeof(Header)==48);
+    void load_inference(const string &path,Header &header,const string &out_path="") {
+        if(training)throw runtime_error("inference weights cannot resume training");
+        ifstream input(path,ios::binary);
+        input.exceptions(ios::badbit|ios::failbit);
+        input.read((char*)&header,sizeof(Header));
+        bool packed=memcmp(header.magic,"JAIDEB01",8)==0;
+        size_t bytes=sizeof(Header)+size_t(N)*(packed?sizeof(BF):3*sizeof(float));
+        if((!packed && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D ||
+           header.layers!=L || header.vocab!=V || header.parameters!=N || filesystem::file_size(path)!=bytes)
+            throw runtime_error("invalid inference weights");
+        ofstream out;
+        if(!out_path.empty()){
+            if(packed || out_path==path)throw runtime_error("expected full checkpoint and distinct export path");
+            out.exceptions(ios::badbit|ios::failbit);
+            out.open(out_path+".tmp",ios::binary);
+            memcpy(header.magic,"JAIDEB01",8);
+            out.write((char*)&header,sizeof(Header));
+        }
+        constexpr int chunk=1<<23;
+        Buffer<float> staging(packed?0:chunk);
+        vector<float> master(packed?0:chunk);
+        vector<BF> host(chunk);
+        for(int i=0;i<N;i+=chunk){
+            int count=min(chunk,N-i);
+            size_t size=count*sizeof(BF);
+            if(packed){
+                input.read((char*)host.data(),size);
+                GPU(cudaMemcpy(weights.p+i,host.data(),size,cudaMemcpyHostToDevice));
+            } else {
+                input.read((char*)master.data(),count*sizeof(float));
+                GPU(cudaMemcpy(staging.p,master.data(),count*sizeof(float),cudaMemcpyHostToDevice));
+                castw<<<(count+BS-1)/BS,BS>>>(staging,weights.p+i,count);
+                GPU(cudaGetLastError());
+                if(out.is_open()){
+                    GPU(cudaMemcpy(host.data(),weights.p+i,size,cudaMemcpyDeviceToHost));
+                    out.write((char*)host.data(),size);
+                }
+            }
+        }
+        if(out.is_open()){
+            out.close();
+            filesystem::rename(out_path+".tmp",out_path);
+        }
+    }
     void checkpoint(const string &path,Header &header,bool save) {
+        if(!training)throw runtime_error("optimizer state unavailable");
         string temp=save?path+".tmp":path;
         fstream file;
         file.exceptions(ios::badbit|ios::failbit);
@@ -387,7 +439,7 @@ struct Model {
         }
         file.close();
         if(save)filesystem::rename(temp,path);
-        else castw<<<(N+BS-1)/BS,BS>>>(w,weights);
+        else castw<<<(N+BS-1)/BS,BS>>>(w,weights,N);
     }
 };
 vector<Record> dataset(const string &name){
@@ -460,10 +512,15 @@ int main(int argc,char **argv)try {
     string mode=argv[1],path=argv[3];
     int batch=stoi(argv[2]);
     if(batch<1 || batch>32768)throw runtime_error("invalid batch");
-    Model net(batch);
+    Model net(batch,mode=="train" || mode=="resume");
     Model::Header h;
+    if(mode=="export"){
+        if(argc!=5)throw runtime_error("export requires output file");
+        net.load_inference(path,h,argv[4]);
+        return 0;
+    }
     if(mode=="serve" || mode=="eval" || mode=="score"){
-        net.checkpoint(path,h,false);
+        net.load_inference(path,h);
         if(mode=="score") {
             if(argc<6 || argc%2)throw runtime_error("score requires dataset/output pairs");
             for(int i=4;i<argc;i+=2)evaluate(net,dataset(argv[i]),argv[i+1],true);
