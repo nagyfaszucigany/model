@@ -208,7 +208,7 @@ __global__ void bias_grad(const BF *grad,float *dw,int n){
     atomicAdd(dw+j,sum);
 }
 struct Stats { float loss,answer_loss,correct,top5,answers,content; };
-__global__ void objective(const Record *r,BF *logits,Stats *stats,int rows,int *pred,bool testing) {
+__global__ void objective(const Record *r,BF *logits,Stats *stats,int rows,int *pred,bool testing,float *losses) {
     int t=blockIdx.x, j=threadIdx.x, y=r[t].target;
     BF *p=logits+t*V;
     float maxv=-INFINITY;
@@ -226,6 +226,7 @@ __global__ void objective(const Record *r,BF *logits,Stats *stats,int rows,int *
     float rank=add(float(higher));
     float l=logf(den)+mx-target;
     if(j==0){
+        if(losses)losses[t]=l;
         atomicAdd(&stats->loss,l);
         if(r[t].assistant){
             atomicAdd(&stats->answer_loss,l);
@@ -318,11 +319,11 @@ struct Model {
         linear(final_z,weights.p+E,output,n,D,V);
         GPU(cudaGetLastError());
     }
-    Stats batch(const Record *src,int n,int step,float lr,int *pred=nullptr) {
+    Stats batch(const Record *src,int n,int step,float lr,int *pred=nullptr,float *losses=nullptr) {
         forward(src,n);
         GPU(cudaMemsetAsync(stats.p,0,sizeof(Stats)));
         if(pred) GPU(cudaMemsetAsync(best.p,0x7f,n*sizeof(int)));
-        objective<<<n,512>>>(records,output,stats,n,best,pred!=nullptr);
+        objective<<<n,512>>>(records,output,stats,n,best,pred!=nullptr,losses);
         if(!pred) {
             const size_t h=size_t(n)*H;
             const int blocks=int(h)/BS;
@@ -413,18 +414,29 @@ int batch_size(const vector<Record> &data,size_t pos,int cap){
     if(end==pos)throw runtime_error("dialogue exceeds batch");
     return end-pos;
 }
-void evaluate(Model &model,const vector<Record>&data,const string &path){
+void evaluate(Model &model,const vector<Record>&data,const string &path,bool details=false){
+    Buffer<float> losses(details?model.cap:1);
+    vector<float> nll(details?data.size():0);
     vector<int> pred(data.size());
     double ce=0,acc=0,five=0,n=0;
     for(size_t i=0;i<data.size();){
         int count=batch_size(data,i,model.cap);
-        Stats s=model.batch(&data[i],count,0,0,pred.data()+i);
+        Stats s=model.batch(&data[i],count,0,0,pred.data()+i,details?losses.p:nullptr);
+        if(details) GPU(cudaMemcpy(nll.data()+i,losses.p,count*sizeof(float),cudaMemcpyDeviceToHost));
         ce+=s.answer_loss;acc+=s.correct;five+=s.top5;n+=s.answers;
         i+=count;
     }
     cout<<"evaluation="<<path<<" answers="<<long(n)<<" nll="<<ce/n<<" top1="<<acc/n<<" top5="<<five/n<<endl;
     ofstream out(path,ios::binary);
-    if(!out.write((char*)pred.data(),pred.size()*sizeof(int)))throw runtime_error("prediction write");
+    out.exceptions(ios::badbit|ios::failbit);
+    out.write((char*)pred.data(),pred.size()*sizeof(int));
+    out.close();
+    if(details){
+        ofstream scores(path+".nll",ios::binary);
+        scores.exceptions(ios::badbit|ios::failbit);
+        scores.write((char*)nll.data(),nll.size()*sizeof(float));
+        scores.close();
+    }
 }
 using Clock=chrono::steady_clock;
 double elapsed(Clock::time_point t){return chrono::duration<double>(Clock::now()-t).count();}
@@ -450,9 +462,12 @@ int main(int argc,char **argv)try {
     if(batch<1 || batch>32768)throw runtime_error("invalid batch");
     Model net(batch);
     Model::Header h;
-    if(mode=="serve" || mode=="eval"){
+    if(mode=="serve" || mode=="eval" || mode=="score"){
         net.checkpoint(path,h,false);
-        if(mode=="serve")interact(net);
+        if(mode=="score") {
+            if(argc<6 || argc%2)throw runtime_error("score requires dataset/output pairs");
+            for(int i=4;i<argc;i+=2)evaluate(net,dataset(argv[i]),argv[i+1],true);
+        } else if(mode=="serve")interact(net);
         else {
             if(argc!=6)throw runtime_error("eval requires data and output");
             evaluate(net,dataset(argv[4]),argv[5]);
