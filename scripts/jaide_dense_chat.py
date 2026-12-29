@@ -90,7 +90,7 @@ def feedback(scores, generated, context):
     boosts = {}
     for hint in context["hints"]:
         ids = hint["ids"]
-        if len(generated) < len(ids) and generated == ids[:len(generated)]:
+        if len(generated) < len(ids) and generated == ids[: len(generated)]:
             nxt = ids[len(generated)]
             weight = (18 if hint["direct"] else 2) * hint["confidence"]
             boosts[nxt] = max(weight, boosts.get(nxt, 0.0))
@@ -98,22 +98,22 @@ def feedback(scores, generated, context):
     active = {}
     for edge in context["links"]:
         src = edge["source"]
-        for end in range(len(recent), len(src)-1, -1):
-            if recent[end-len(src):end] == src:
-                active[tuple(src)] = 0.94 ** (len(recent)-end)
+        for end in range(len(recent), len(src) - 1, -1):
+            if recent[end - len(src) : end] == src:
+                active[tuple(src)] = 0.94 ** (len(recent) - end)
                 break
     for _ in range(3):
         propagated = {}
         for edge in context["links"]:
-            strength = active.get(tuple(edge["source"]), 0.0)*edge["weight"]
+            strength = active.get(tuple(edge["source"]), 0.0) * edge["weight"]
             ids = edge["target"]
             if strength <= 0 or tuple(ids) in active:
                 continue
-            propagated[tuple(ids)] = max(propagated.get(tuple(ids), 0.0), 0.6*strength)
-            for size in range(min(len(ids)-1,len(recent)), -1, -1):
+            propagated[tuple(ids)] = max(propagated.get(tuple(ids), 0.0), 0.6 * strength)
+            for size in range(min(len(ids) - 1, len(recent)), -1, -1):
                 if size == 0 or recent[-size:] == ids[:size]:
                     nxt = ids[size]
-                    boosts[nxt] = max(boosts.get(nxt, 0.0), 3.0*strength)
+                    boosts[nxt] = max(boosts.get(nxt, 0.0), 3.0 * strength)
                     break
         if not propagated:
             break
@@ -143,6 +143,10 @@ def generate(tokenizer, server, tokens, question, limit, temperature, seed, capa
             reason = "eos"
             break
         generated.append(nxt)
+        direct = [h for h in context["hints"] if h["direct"]]
+        if len(direct) == 1 and generated == direct[0]["ids"]:
+            reason = "graph_answer"
+            break
         if len(encoded) == 4 + 16 * capacity:
             reason = "capacity"
             break
@@ -192,13 +196,17 @@ def prefix_checks(tokenizer, server, capacity):
     scaledown_window=2,
     max_containers=1,
 )
-def run(name: str, question: str, test: bool, limit: int, temperature: float, seed: int, facts: str):
+def run(
+    name: str, question: str, test: bool, limit: int, temperature: float, seed: int, facts: str
+):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
         raise ValueError("Invalid run name")
     if not test and not (0 < len(question.strip()) <= 3000):
         raise ValueError("Provide a nonempty question up to 3000 characters")
     if not (1 <= limit <= 1024 and 0 <= temperature <= 2 and seed >= 0):
         raise ValueError("Invalid decoding options")
+    if len(facts.encode()) > 8192 or (test and facts):
+        raise ValueError("Facts must fit 8192 bytes and are disabled in benchmark mode")
     folder = data / name
     config = json.loads((folder / "config.json").read_text())
     sha = hashlib.sha256(Path("/code/rsf_dialogue.cu").read_bytes()).hexdigest()
@@ -212,7 +220,9 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
         magic, width, layers, vocab, params, step, seen, total = struct.unpack(
             "<8sIIIIQQQ", f.read(48)
         )
-    if magic not in ((b"JAIDEB01",) if packed else (b"JAIDED01", b"JAIDED02")) or (test and seen != total):
+    if magic not in ((b"JAIDEB01",) if packed else (b"JAIDED01", b"JAIDED02")) or (
+        test and seen != total
+    ):
         raise ValueError("Unexpected checkpoint format or incomplete evaluation run")
     report = {
         "run": name,
@@ -267,10 +277,10 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
             report["consistency"] = prefix_checks(tokenizer, server, capacity)
             print(report["consistency"], flush=True)
         for q in prompts if test else [question]:
-            graph.stdin.write(json.dumps({"question":q,"facts":facts}).encode()+b"\n")
+            graph.stdin.write(json.dumps({"question": q, "facts": facts}).encode() + b"\n")
             graph.stdin.flush()
-            context=json.loads(graph.stdout.readline())
-            report.setdefault("feedback",[]).append(context)
+            context = json.loads(graph.stdout.readline())
+            report.setdefault("feedback", []).append(context)
             for t in (0.0, 0.75) if test else (temperature,):
                 result = generate(tokenizer, server, tokens, q, limit, t, seed, capacity, context)
                 report["generations"].append(result)

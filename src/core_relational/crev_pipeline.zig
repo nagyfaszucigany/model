@@ -2036,6 +2036,13 @@ pub const CREVPipeline = struct {
             const subject_mentioned = promptContains(terms, triplet.subject);
             const object_mentioned = promptContains(terms, triplet.object);
             if (subject_mentioned == object_mentioned) continue;
+            if (fact_question and subject_mentioned and terms.len > 1 and
+                (std.ascii.eqlIgnoreCase(terms[0], "what") or std.ascii.eqlIgnoreCase(terms[0], "who"))) {
+                if (relation) |matched| {
+                    if (std.ascii.eqlIgnoreCase(terms[1], std.mem.trim(u8, matched.pattern, " ")) and
+                        !std.mem.eql(u8, matched.relation_type, "is")) continue;
+                }
+            }
             const target = if (subject_mentioned) triplet.object else triplet.subject;
             const confidence = self.inferenceConfidence(triplet);
             if (confidence <= 0.0) continue;

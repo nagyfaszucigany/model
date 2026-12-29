@@ -1,0 +1,80 @@
+data=/data/dense-dialogue/test.bin pairs=1024 tokens=415140 answer_tokens=309947
+evaluation=/root/replay answers=309947 nll=1.75016 top1=0.605362 top5=0.823896
+All held-out predictions match
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=29247 midpoint=0
+roundtrip_rmse=9.47077e-06
+step=0 loss=1.67853 midpoint_mse=0 grad_norm=0.831858
+step=1 loss=1.78404 midpoint_mse=0 grad_norm=0.856949
+step=2 loss=1.77969 midpoint_mse=0 grad_norm=0.900973
+step=3 loss=1.98033 midpoint_mse=0 grad_norm=0.903857
+step=4 loss=1.65746 midpoint_mse=0 grad_norm=0.737468
+step=5 loss=1.8691 midpoint_mse=0 grad_norm=0.841943
+step=6 loss=1.68285 midpoint_mse=0 grad_norm=0.711416
+step=7 loss=1.83579 midpoint_mse=0 grad_norm=0.817786
+step=8 loss=1.77311 midpoint_mse=0 grad_norm=0.781434
+step=9 loss=1.66674 midpoint_mse=0 grad_norm=0.711534
+step=10 loss=1.73342 midpoint_mse=0 grad_norm=0.711632
+step=11 loss=1.74892 midpoint_mse=0 grad_norm=0.798351
+step=12 loss=1.65479 midpoint_mse=0 grad_norm=0.636072
+step=13 loss=1.68263 midpoint_mse=0 grad_norm=0.667249
+step=14 loss=1.72187 midpoint_mse=0 grad_norm=0.731093
+step=15 loss=1.66819 midpoint_mse=0 grad_norm=0.685607
+step=16 loss=1.81939 midpoint_mse=0 grad_norm=0.697258
+step=17 loss=1.71666 midpoint_mse=0 grad_norm=0.702898
+step=18 loss=1.47487 midpoint_mse=0 grad_norm=0.633425
+step=19 loss=1.73349 midpoint_mse=0 grad_norm=0.612761
+step=20 loss=1.56326 midpoint_mse=0 grad_norm=0.61454
+step=21 loss=1.76706 midpoint_mse=0 grad_norm=0.690553
+step=22 loss=1.78074 midpoint_mse=0 grad_norm=0.689171
+step=23 loss=1.83347 midpoint_mse=0 grad_norm=0.718597
+step=24 loss=1.65611 midpoint_mse=0 grad_norm=0.627631
+step=25 loss=1.53044 midpoint_mse=0 grad_norm=0.612533
+step=26 loss=1.52777 midpoint_mse=0 grad_norm=0.565568
+step=27 loss=1.79342 midpoint_mse=0 grad_norm=0.704981
+step=28 loss=1.68322 midpoint_mse=0 grad_norm=0.657884
+step=29 loss=1.70866 midpoint_mse=0 grad_norm=0.573978
+step=30 loss=1.69025 midpoint_mse=0 grad_norm=0.647091
+step=31 loss=1.70965 midpoint_mse=0 grad_norm=0.667553
+step=32 loss=1.77565 midpoint_mse=0 grad_norm=0.601746
+step=33 loss=1.85332 midpoint_mse=0 grad_norm=0.703477
+measured=515254 tok_s=112409
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=33087 midpoint=1
+roundtrip_rmse=1.254e-05
+step=0 loss=1.67853 midpoint_mse=8.48813 grad_norm=0.832057
+step=1 loss=1.78404 midpoint_mse=8.45819 grad_norm=0.857217
+step=2 loss=1.7797 midpoint_mse=8.05032 grad_norm=0.901154
+step=3 loss=1.98041 midpoint_mse=7.75359 grad_norm=0.904232
+step=4 loss=1.65741 midpoint_mse=8.19962 grad_norm=0.737556
+step=5 loss=1.86902 midpoint_mse=8.0029 grad_norm=0.842079
+step=6 loss=1.68288 midpoint_mse=8.09026 grad_norm=0.711879
+step=7 loss=1.83582 midpoint_mse=7.68677 grad_norm=0.817981
+step=8 loss=1.77317 midpoint_mse=7.82376 grad_norm=0.782036
+step=9 loss=1.6667 midpoint_mse=7.99428 grad_norm=0.711968
+step=10 loss=1.73348 midpoint_mse=8.06194 grad_norm=0.712207
+step=11 loss=1.74907 midpoint_mse=7.72946 grad_norm=0.79904
+step=12 loss=1.65476 midpoint_mse=8.10003 grad_norm=0.636499
+step=13 loss=1.68274 midpoint_mse=7.72983 grad_norm=0.66806
+step=14 loss=1.72197 midpoint_mse=7.57275 grad_norm=0.731829
+step=15 loss=1.66818 midpoint_mse=7.77588 grad_norm=0.685704
+step=16 loss=1.81947 midpoint_mse=7.59818 grad_norm=0.697701
+step=17 loss=1.71661 midpoint_mse=7.30672 grad_norm=0.703442
+step=18 loss=1.47489 midpoint_mse=7.73463 grad_norm=0.633696
+step=19 loss=1.73365 midpoint_mse=7.62205 grad_norm=0.613377
+step=20 loss=1.56342 midpoint_mse=7.80403 grad_norm=0.614053
+step=21 loss=1.76709 midpoint_mse=7.67695 grad_norm=0.691153
+step=22 loss=1.78077 midpoint_mse=7.20984 grad_norm=0.68966
+step=23 loss=1.83349 midpoint_mse=7.50864 grad_norm=0.719217
+step=24 loss=1.65629 midpoint_mse=7.37655 grad_norm=0.628141
+step=25 loss=1.5305 midpoint_mse=7.22334 grad_norm=0.612299
+step=26 loss=1.52785 midpoint_mse=7.69503 grad_norm=0.565986
+step=27 loss=1.79376 midpoint_mse=7.0153 grad_norm=0.705696
+step=28 loss=1.68333 midpoint_mse=7.32897 grad_norm=0.657047
+step=29 loss=1.70876 midpoint_mse=7.17505 grad_norm=0.574209
+step=30 loss=1.69056 midpoint_mse=6.98062 grad_norm=0.646629
+step=31 loss=1.70984 midpoint_mse=7.0199 grad_norm=0.667624
+step=32 loss=1.7759 midpoint_mse=7.1318 grad_norm=0.602103
+step=33 loss=1.85351 midpoint_mse=6.96429 grad_norm=0.704425
+measured=515254 tok_s=76893
+D02_reload_step=16519

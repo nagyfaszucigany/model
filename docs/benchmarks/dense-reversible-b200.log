@@ -1,0 +1,123 @@
+data=/data/dense-dialogue/test.bin pairs=1024 tokens=415140 answer_tokens=309947
+evaluation=/root/replay answers=309947 nll=1.75016 top1=0.605362 top5=0.823896
+All held-out predictions match
+batch_cap 8192
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=26495 midpoint=1
+roundtrip_rmse=1.25277e-05
+step=0 loss=1.76113 midpoint_mse=8.21438 grad_norm=1.02172
+step=1 loss=1.72586 midpoint_mse=8.32083 grad_norm=1.13459
+step=2 loss=1.74482 midpoint_mse=8.83638 grad_norm=0.938395
+step=3 loss=1.64673 midpoint_mse=8.45764 grad_norm=1.06493
+step=4 loss=1.75067 midpoint_mse=7.93287 grad_norm=1.10719
+step=5 loss=1.78566 midpoint_mse=8.04332 grad_norm=0.970375
+step=6 loss=1.93482 midpoint_mse=7.71365 grad_norm=1.03818
+step=7 loss=1.9336 midpoint_mse=7.69216 grad_norm=1.0605
+step=8 loss=1.78281 midpoint_mse=8.14041 grad_norm=1.02099
+step=9 loss=1.65984 midpoint_mse=8.00724 grad_norm=0.917625
+step=10 loss=1.8619 midpoint_mse=7.78143 grad_norm=0.921602
+step=11 loss=1.91779 midpoint_mse=7.72008 grad_norm=1.04657
+step=12 loss=1.60121 midpoint_mse=8.17665 grad_norm=0.877458
+step=13 loss=1.58948 midpoint_mse=7.80421 grad_norm=0.922325
+step=14 loss=1.79881 midpoint_mse=7.86645 grad_norm=0.924621
+step=15 loss=1.9387 midpoint_mse=7.22298 grad_norm=0.948914
+step=16 loss=1.71407 midpoint_mse=7.45344 grad_norm=0.921431
+step=17 loss=1.763 midpoint_mse=7.40537 grad_norm=0.973767
+step=18 loss=1.91942 midpoint_mse=7.43891 grad_norm=0.963331
+step=19 loss=1.44917 midpoint_mse=7.92165 grad_norm=0.893861
+step=20 loss=1.71434 midpoint_mse=7.58483 grad_norm=1.00711
+step=21 loss=1.64839 midpoint_mse=8.07953 grad_norm=0.846528
+step=22 loss=1.7135 midpoint_mse=7.45034 grad_norm=1.00514
+step=23 loss=1.85176 midpoint_mse=7.40466 grad_norm=1.10362
+step=24 loss=1.49458 midpoint_mse=7.22574 grad_norm=0.811079
+step=25 loss=1.6441 midpoint_mse=7.63156 grad_norm=0.82154
+step=26 loss=1.83607 midpoint_mse=7.66529 grad_norm=0.984935
+step=27 loss=1.57735 midpoint_mse=7.1438 grad_norm=0.819194
+step=28 loss=1.70656 midpoint_mse=7.4261 grad_norm=1.0256
+step=29 loss=1.75712 midpoint_mse=7.16884 grad_norm=0.876309
+step=30 loss=1.63919 midpoint_mse=6.92834 grad_norm=0.974429
+step=31 loss=1.55304 midpoint_mse=7.45356 grad_norm=0.857877
+step=32 loss=1.86372 midpoint_mse=7.07953 grad_norm=1.00781
+step=33 loss=1.71203 midpoint_mse=7.15702 grad_norm=0.913507
+measured=254954 tok_s=72404
+D02_reload_step=16519
+batch_cap 16384
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=33087 midpoint=1
+roundtrip_rmse=1.254e-05
+step=0 loss=1.67853 midpoint_mse=8.48815 grad_norm=0.832057
+step=1 loss=1.78403 midpoint_mse=8.4582 grad_norm=0.857217
+step=2 loss=1.7797 midpoint_mse=8.05034 grad_norm=0.901154
+step=3 loss=1.98041 midpoint_mse=7.75361 grad_norm=0.904232
+step=4 loss=1.65741 midpoint_mse=8.19961 grad_norm=0.737556
+step=5 loss=1.86902 midpoint_mse=8.00289 grad_norm=0.842079
+step=6 loss=1.68288 midpoint_mse=8.09026 grad_norm=0.711879
+step=7 loss=1.83582 midpoint_mse=7.68677 grad_norm=0.817981
+step=8 loss=1.77317 midpoint_mse=7.82377 grad_norm=0.782036
+step=9 loss=1.6667 midpoint_mse=7.99428 grad_norm=0.711968
+step=10 loss=1.73348 midpoint_mse=8.06195 grad_norm=0.712208
+step=11 loss=1.74907 midpoint_mse=7.72946 grad_norm=0.79904
+step=12 loss=1.65475 midpoint_mse=8.10003 grad_norm=0.636499
+step=13 loss=1.68274 midpoint_mse=7.72983 grad_norm=0.66806
+step=14 loss=1.72197 midpoint_mse=7.57276 grad_norm=0.731829
+step=15 loss=1.66818 midpoint_mse=7.77587 grad_norm=0.685704
+step=16 loss=1.81947 midpoint_mse=7.59818 grad_norm=0.697701
+step=17 loss=1.71661 midpoint_mse=7.30673 grad_norm=0.703442
+step=18 loss=1.47489 midpoint_mse=7.73464 grad_norm=0.633696
+step=19 loss=1.73365 midpoint_mse=7.62205 grad_norm=0.613377
+step=20 loss=1.56341 midpoint_mse=7.80404 grad_norm=0.614064
+step=21 loss=1.7671 midpoint_mse=7.67695 grad_norm=0.691219
+step=22 loss=1.78078 midpoint_mse=7.20987 grad_norm=0.689615
+step=23 loss=1.83344 midpoint_mse=7.50864 grad_norm=0.719123
+step=24 loss=1.65627 midpoint_mse=7.37654 grad_norm=0.628204
+step=25 loss=1.53058 midpoint_mse=7.22333 grad_norm=0.612356
+step=26 loss=1.52783 midpoint_mse=7.69501 grad_norm=0.565904
+step=27 loss=1.79376 midpoint_mse=7.01531 grad_norm=0.705594
+step=28 loss=1.68332 midpoint_mse=7.32897 grad_norm=0.657162
+step=29 loss=1.70877 midpoint_mse=7.17502 grad_norm=0.574192
+step=30 loss=1.69056 midpoint_mse=6.98059 grad_norm=0.646646
+step=31 loss=1.70982 midpoint_mse=7.0199 grad_norm=0.667592
+step=32 loss=1.77582 midpoint_mse=7.13182 grad_norm=0.602114
+step=33 loss=1.85358 midpoint_mse=6.9643 grad_norm=0.70452
+measured=515254 tok_s=77125
+D02_reload_step=16519
+batch_cap 32768
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=46271 midpoint=1
+roundtrip_rmse=1.25725e-05
+step=0 loss=1.73035 midpoint_mse=8.47055 grad_norm=0.71994
+step=1 loss=1.87904 midpoint_mse=7.90428 grad_norm=0.819607
+step=2 loss=1.76344 midpoint_mse=8.20364 grad_norm=0.717314
+step=3 loss=1.78283 midpoint_mse=7.93128 grad_norm=0.735126
+step=4 loss=1.73121 midpoint_mse=8.04067 grad_norm=0.710693
+step=5 loss=1.74204 midpoint_mse=8.04333 grad_norm=0.667065
+step=6 loss=1.70201 midpoint_mse=8.16358 grad_norm=0.57834
+step=7 loss=1.74706 midpoint_mse=7.91077 grad_norm=0.657459
+step=8 loss=1.71185 midpoint_mse=7.93521 grad_norm=0.596074
+step=9 loss=1.62718 midpoint_mse=7.89717 grad_norm=0.52985
+step=10 loss=1.71901 midpoint_mse=8.10667 grad_norm=0.551318
+step=11 loss=1.78845 midpoint_mse=7.87451 grad_norm=0.54999
+step=12 loss=1.62054 midpoint_mse=7.72587 grad_norm=0.507406
+step=13 loss=1.69556 midpoint_mse=7.8561 grad_norm=0.493914
+step=14 loss=1.7104 midpoint_mse=7.80059 grad_norm=0.446662
+step=15 loss=1.70597 midpoint_mse=7.53337 grad_norm=0.496698
+step=16 loss=1.8024 midpoint_mse=7.6135 grad_norm=0.509403
+step=17 loss=1.72569 midpoint_mse=7.43816 grad_norm=0.505438
+step=18 loss=1.69885 midpoint_mse=7.49324 grad_norm=0.468647
+step=19 loss=1.73978 midpoint_mse=7.39243 grad_norm=0.469953
+step=20 loss=1.71238 midpoint_mse=7.44344 grad_norm=0.470608
+step=21 loss=1.65064 midpoint_mse=7.27184 grad_norm=0.458106
+step=22 loss=1.60018 midpoint_mse=7.43365 grad_norm=0.458311
+step=23 loss=1.84222 midpoint_mse=7.21664 grad_norm=0.475231
+step=24 loss=1.73016 midpoint_mse=7.22688 grad_norm=0.440113
+step=25 loss=1.64989 midpoint_mse=7.29433 grad_norm=0.417228
+step=26 loss=1.64832 midpoint_mse=7.17326 grad_norm=0.451138
+step=27 loss=1.65076 midpoint_mse=7.15511 grad_norm=0.442141
+step=28 loss=1.6489 midpoint_mse=7.21486 grad_norm=0.416444
+step=29 loss=1.63568 midpoint_mse=6.83915 grad_norm=0.467839
+step=30 loss=1.62629 midpoint_mse=7.02101 grad_norm=0.437716
+step=31 loss=1.63636 midpoint_mse=7.07854 grad_norm=0.449053
+step=32 loss=1.62989 midpoint_mse=6.9573 grad_norm=0.455372
+step=33 loss=1.69122 midpoint_mse=6.93791 grad_norm=0.470381
+measured=1039890 tok_s=79054
+D02_reload_step=16519

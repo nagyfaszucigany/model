@@ -117,7 +117,10 @@ fn guidance(a: std.mem.Allocator, mgt: *MGT, pair: Pair, writer: anytype) !void 
         }
     }
     var buf: [8]crev.InferenceCue = undefined;
-    const cues = try cp.findInferenceCues(pair.question, &buf);
+    const input = std.mem.trim(u8, pair.question, " \r\n\t");
+    const start = if (std.mem.lastIndexOfAny(u8, input, ".!\n")) |at| at + 1 else 0;
+    const query = std.mem.trim(u8, input[start..], " \r\n\t");
+    const cues = try cp.findInferenceCues(if (query.len == 0) input else query, &buf);
     const Hint = struct { ids: []const u32, confidence: f64, direct: bool };
     var hints = std.ArrayList(Hint).init(a);
     for (cues) |cue| {

@@ -56,7 +56,9 @@ def build():
     timeout=21600,
     scaledown_window=2,
 )
-def train(name: str, resume: bool):
+def train(name: str, resume: bool, batch_cap: int = 32768):
+    if batch_cap not in (8192, 16384, 32768):
+        raise ValueError("Invalid batch cap")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
         raise ValueError("Invalid run name")
     folder = data / name
@@ -66,7 +68,7 @@ def train(name: str, resume: bool):
         "run": name,
         "executable": "rsf-" + source_hash[:16],
         "epochs": 1,
-        "batch_cap": 16384,
+        "batch_cap": batch_cap,
     }
     if resume:
         config = json.loads((folder / "config.json").read_text())
@@ -118,7 +120,7 @@ def train(name: str, resume: bool):
                 [
                     exe,
                     "resume" if resume else "train",
-                    "16384",
+                    str(config["batch_cap"]),
                     local,
                     data / "train.bin",
                     data / "test.bin",
@@ -150,15 +152,22 @@ def train(name: str, resume: bool):
 
 
 @app.local_entrypoint()
-def main(name: str = "dense-01", run: bool = False, resume: bool = False):
+def main(
+    name: str = "dense-reversible-01",
+    run: bool = False,
+    resume: bool = False,
+    batch_cap: int = 32768,
+):
     if run or resume:
-        train.remote(name, resume)
+        train.remote(name, resume, batch_cap)
     else:
         build.remote()
 
 
-@app.function(image=image, gpu="B200:1", cpu=4, memory=49152, volumes=mounts, timeout=900, scaledown_window=2)
-def benchmark(steps: int = 32):
+@app.function(
+    image=image, gpu="B200:1", cpu=4, memory=49152, volumes=mounts, timeout=900, scaledown_window=2
+)
+def benchmark(steps: int = 32, sweep: bool = False):
     import os
 
     if not 1 <= steps <= 500:
@@ -167,13 +176,22 @@ def benchmark(steps: int = 32):
     parent = data / "dense-chat-01"
     checkpoint = Path("/root/parent.ckpt")
     shutil.copyfile(parent / "dense.ckpt", checkpoint)
-    subprocess.run([exe, "eval", "8192", parent / "model.bf16", data / "test.bin", "/root/replay"], check=True)
+    subprocess.run(
+        [exe, "eval", "8192", parent / "model.bf16", data / "test.bin", "/root/replay"], check=True
+    )
     if Path("/root/replay").read_bytes() != (parent / "pred.bin").read_bytes():
         raise ValueError("Inference regression")
     print("All held-out predictions match", flush=True)
-    for collision in (False, True):
+    for cap, collision in (
+        [(8192, True), (16384, True), (32768, True)] if sweep else [(16384, False), (16384, True)]
+    ):
+        print("batch_cap", cap, flush=True)
         env = os.environ.copy()
         env.pop("JAIDE_CE_ONLY", None)
         if not collision:
             env["JAIDE_CE_ONLY"] = "1"
-        subprocess.run([exe, "bench", "16384", checkpoint, data / "train.bin", str(steps)], env=env, check=True)
+        subprocess.run(
+            [exe, "bench", str(cap), checkpoint, data / "train.bin", str(steps)],
+            env=env,
+            check=True,
+        )

@@ -1,5 +1,7 @@
 # JAIDE Dense dialogue
 
+The training numbers below refer to the original D01 runs. For new training on this branch see [reversible dense training](reversible-feedback.md).
+
 The dense dialogue path uses Zig 0.14.1 for MGT and causal SSI/Ranker context and CUDA 12.8 with cuBLAS on a single B200 for training and scoring. Run commands from a Linux x86-64 checkout with an authenticated Modal CLI. The reference environment used Python 3.12 and Modal 1.7.1. Training, evaluation and question answering allocate paid compute.
 
 ## Ask a question
