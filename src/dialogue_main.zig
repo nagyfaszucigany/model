@@ -1,7 +1,7 @@
 const std = @import("std");
 const MGT = @import("tokenizer/mgt.zig").MGT;
 const Stream = @import("core/stream_context.zig").Stream;
-const Pair = struct { question: []const u8, answer: ?[]const u8 = null, generated: []const u32 = &.{} };
+const Pair = struct { facts: []const u8 = "", question: []const u8, answer: ?[]const u8 = null, generated: []const u32 = &.{} };
 const Record = extern struct { ids: [4]u16, target: u16, position: u16, assistant: u16, reserved: u16 = 0 };
 
 pub fn main() !void {
@@ -31,8 +31,9 @@ pub fn main() !void {
         try out.flush();
         return;
     }
+    const knowledge = std.mem.eql(u8, args[2], "knowledge");
     const prompt = std.mem.eql(u8, args[2], "prompt");
-    if (!prompt and !std.mem.eql(u8, args[2], "pairs")) return error.UnknownMode;
+    if (!knowledge and !prompt and !std.mem.eql(u8, args[2], "pairs")) return error.UnknownMode;
     var input = std.io.bufferedReader(std.io.getStdIn().reader());
     const reader = input.reader();
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -43,6 +44,11 @@ pub fn main() !void {
     while (try reader.readUntilDelimiterOrEofAlloc(a, '\n', 1 << 20)) |line| {
         defer _ = arena.reset(.retain_capacity);
         const pair = try std.json.parseFromSliceLeaky(Pair, a, line, .{ .ignore_unknown_fields = true });
+        if (knowledge) {
+            try guidance(a, &mgt, pair, writer);
+            try out.flush();
+            continue;
+        }
         const text = try std.fmt.allocPrint(a, "User: {s}\nAssistant:", .{pair.question});
         ids.clearRetainingCapacity();
         try ids.append(MGT.SPECIAL_TOKENS.BOS);
@@ -72,4 +78,53 @@ pub fn main() !void {
         if (prompt) try out.flush();
     }
     try out.flush();
+}
+
+fn guidance(a: std.mem.Allocator, mgt: *MGT, pair: Pair, writer: anytype) !void {
+    const crev = @import("core_relational/crev_pipeline.zig");
+    const ESSO = @import("core_relational/esso_optimizer.zig").EntangledStochasticSymmetryOptimizer;
+    if (pair.facts.len > 8192 or pair.question.len > 16384) return error.ContextTooLarge;
+    var kernel = crev.ChaosCoreKernel.init(a);
+    defer kernel.deinit();
+    var graph = try crev.SelfSimilarRelationalGraph.init(a);
+    defer graph.deinit();
+    var cp = try crev.CREVPipeline.init(a, &kernel);
+    defer cp.deinit();
+    try cp.attachGraph(&graph);
+    if (pair.facts.len > 0) _ = try cp.processInferenceText(pair.facts);
+    if (!std.mem.endsWith(u8, std.mem.trim(u8, pair.question, " \n\t"), "?")) _ = try cp.processInferenceText(pair.question);
+    var optimizer = ESSO.initWithSeed(a, 0.1, 0.92, 32, 42);
+    defer optimizer.deinit();
+    if (cp.getKnowledgeGraphSize() > 0) {
+        const best = try optimizer.optimize(&graph, null);
+        defer a.destroy(best);
+        defer best.deinit();
+        var edges = graph.edges.valueIterator();
+        while (edges.next()) |list| {
+            for (list.items) |*edge| {
+                const relation = edge.metadata.get("crev_relation") orelse continue;
+                const updated = best.getEdgesConst(edge.source, edge.target) orelse continue;
+                for (updated) |candidate| {
+                    if (std.mem.eql(u8, relation, candidate.metadata.get("crev_relation") orelse continue)) {
+                        edge.weight = (edge.weight + candidate.weight) * 0.5;
+                        const src = best.getNodeConst(edge.source) orelse break;
+                        const dst = best.getNodeConst(edge.target) orelse break;
+                        edge.weight *= 0.9 + 0.1 * @cos(src.phase - dst.phase);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    var buf: [8]crev.InferenceCue = undefined;
+    const cues = try cp.findInferenceCues(pair.question, &buf);
+    const Hint = struct { ids: []const u32, confidence: f64, direct: bool };
+    var hints = std.ArrayList(Hint).init(a);
+    for (cues) |cue| {
+        var tokens = std.ArrayList(u32).init(a);
+        try mgt.encode(try std.fmt.allocPrint(a, " {s}", .{cue.text}), &tokens);
+        if (tokens.items.len > 0) try hints.append(.{ .ids = tokens.items, .confidence = cue.confidence, .direct = cue.direct });
+    }
+    try std.json.stringify(.{ .relations = cp.getKnowledgeGraphSize(), .iterations = optimizer.current_iteration, .hints = hints.items }, .{}, writer);
+    try writer.writeByte('\n');
 }

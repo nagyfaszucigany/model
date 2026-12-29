@@ -86,7 +86,16 @@ def logits(server, encoded):
     return scores
 
 
-def generate(tokenizer, server, tokens, question, limit, temperature, seed, capacity):
+def feedback(scores, generated, hints):
+    for hint in hints:
+        ids = hint["ids"]
+        if len(generated) < len(ids) and generated == ids[:len(generated)]:
+            nxt = ids[len(generated)]
+            if 4 <= nxt < len(scores):
+                scores[nxt] += (12 if hint["direct"] else 2) * hint["confidence"]
+
+
+def generate(tokenizer, server, tokens, question, limit, temperature, seed, capacity, hints):
     import numpy as np
 
     rng = np.random.default_rng(seed)
@@ -95,6 +104,7 @@ def generate(tokenizer, server, tokens, question, limit, temperature, seed, capa
     for _ in range(limit):
         encoded = prefix(tokenizer, question, generated, capacity)
         scores = logits(server, encoded)
+        feedback(scores, generated, hints)
         if temperature == 0:
             nxt = int(scores.argmax())
         else:
@@ -154,7 +164,7 @@ def prefix_checks(tokenizer, server, capacity):
     scaledown_window=2,
     max_containers=1,
 )
-def run(name: str, question: str, test: bool, limit: int, temperature: float, seed: int):
+def run(name: str, question: str, test: bool, limit: int, temperature: float, seed: int, facts: str):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
         raise ValueError("Invalid run name")
     if not test and not (0 < len(question.strip()) <= 3000):
@@ -222,14 +232,19 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
     capacity = 4096
     with (
         worker(["/tools/jaide-dialogue", data / "mgt.vocab", "prompt"]) as tokenizer,
+        worker(["/tools/jaide-dialogue", data / "mgt.vocab", "knowledge"]) as graph,
         worker([exe, "serve", str(capacity), ckpt]) as server,
     ):
         if test:
             report["consistency"] = prefix_checks(tokenizer, server, capacity)
             print(report["consistency"], flush=True)
         for q in prompts if test else [question]:
+            graph.stdin.write(json.dumps({"question":q,"facts":facts}).encode()+b"\n")
+            graph.stdin.flush()
+            context=json.loads(graph.stdout.readline())
+            report.setdefault("feedback",[]).append(context)
             for t in (0.0, 0.75) if test else (temperature,):
-                result = generate(tokenizer, server, tokens, q, limit, t, seed, capacity)
+                result = generate(tokenizer, server, tokens, q, limit, t, seed, capacity, context["hints"])
                 report["generations"].append(result)
                 if test:
                     print(
@@ -262,10 +277,11 @@ def main(
     temperature: float = 0.75,
     seed: int = 42,
     output: str = "generations.json",
+    facts: str = "",
 ):
     if not question.strip() and not test:
         raise ValueError("Use --question or --test")
-    report = run.remote(name, question, test, limit, temperature, seed)
+    report = run.remote(name, question, test, limit, temperature, seed, facts)
     if test:
         Path(output).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     else:
