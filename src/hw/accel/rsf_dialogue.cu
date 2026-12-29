@@ -87,7 +87,7 @@ __device__ int lag(int j,int layer) {
     return 1<<(3+(layer/2)%4);
 }
 template<int width,bool reverse>
-__global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,float *dx,int rows,int layer) {
+__global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,float *dx,int rows,int layer,BF *low=nullptr) {
     int t=blockIdx.x;
     constexpr int size=width/BS;
     float values[size],sum=0.f;
@@ -109,7 +109,11 @@ __global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,floa
     #pragma unroll
     for(int i=0;i<size;++i) {
         int j=threadIdx.x+BS*i, a=t*width+j;
-        if(!reverse) z[a]=BF(s*values[i]);
+        if(!reverse) {
+            float v=s*values[i];
+            z[a]=BF(v);
+            if(low)low[a]=BF(v-float(z[a]));
+        }
         else if(width==D) dx[a]=(float(dz[a])-sum*values[i])*s;
         else {
             int l=lag(j,layer);
@@ -117,7 +121,8 @@ __global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,floa
         }
     }
 }
-__global__ void dilate(const float *x,const BF *s,const BF *bias,float *u,float *gate){
+template<class A>
+__global__ void dilate(const float *x,const A *s,const BF *bias,float *u,float *gate){
     int i=blockIdx.x*blockDim.x+threadIdx.x,row=i/H,j=i%H;
     float g=tanhf(float(s[i])+float(bias[j]));
     gate[i]=g;
@@ -137,8 +142,8 @@ __global__ void join(float *x,const float *b) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     x[(i/H)*D+H+i%H]=b[i];
 }
-template<bool reverse>
-__global__ void oftb(const float *b,float *u,const BF *translation,const BF *bias,float *x,float *db,BF *dt) {
+template<bool reverse,class A>
+__global__ void oftb(const float *b,float *u,const A *translation,const BF *bias,float *x,float *db,BF *dt) {
     __shared__ float data[D];
     constexpr float c=0.7071067811865475f;
     const int t=blockIdx.x, tid=threadIdx.x, base=t*D;
@@ -270,11 +275,11 @@ __global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float *
     float wb=w[i+1]*decay-ratio*db;
     w[i]=wa;w[i+1]=wb;b[i]=BF(wa);b[i+1]=BF(wb);
 }
-__global__ void undo_translation(float *b,const BF *t,const BF *bias){
+__global__ void undo_translation(float *b,const float *t,const BF *bias){
     int i=blockDim.x*blockIdx.x+threadIdx.x;
     b[i]-=T*(float(t[i])+float(bias[i%H]));
 }
-__global__ void undo_scale(float *x,const float *a,const float *b,const BF *s,const BF *bias,float *gate){
+__global__ void undo_scale(float *x,const float *a,const float *b,const float *s,const BF *bias,float *gate){
     int i=blockDim.x*blockIdx.x+threadIdx.x,j=i/H*D+i%H;
     float g=tanhf(float(s[i])+float(bias[i%H]));
     gate[i]=g;x[j]=a[i]*expf(-S*g);x[j+H]=b[i];
@@ -316,7 +321,8 @@ struct Model {
     bool training;
     bool midpoint;
     Buffer<float> cross,other,midgrad;
-    Buffer<BF> projections;
+    Buffer<BF> low;
+    Buffer<float> projected;
     float midpoint_mse=0;
     cublasHandle_t handle;
     Buffer<float> w,g,m,f,x,u,gate,inv,dx,du,b,db,total;
@@ -326,7 +332,7 @@ struct Model {
     Buffer<int> best;
     Model(int batch,bool train):cap(batch),training(train),midpoint(train && !getenv("JAIDE_CE_ONLY")),
         cross(train?N/2:0),other(midpoint?batch*D:0),midgrad(midpoint?batch*D:0),
-        projections(train?size_t(batch)*D*(L+(midpoint?L/2:0)):0),
+        low(train?batch*H:0),projected(train?batch*H:0),
         w(train?N:0),g(train?N:0),m(train?N:0),f(train?N:0),
         x(size_t(batch)*D),u(size_t(batch)*H),
         gate(size_t(batch)*H),inv(batch*3),
@@ -346,6 +352,14 @@ struct Model {
         BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,o,n,k,&a,matrix,CUDA_R_16BF,k,
             input,CUDA_R_16BF,k,&beta,out,CUDA_R_16BF,o,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
+    void project(BF *input,BF *matrix,int n){
+        float a=1,beta=0;
+        for(BF *part:{input,low.p}){
+            BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,H,n,H,&a,matrix,CUDA_R_16BF,H,
+                part,CUDA_R_16BF,H,&beta,projected.p,CUDA_R_32F,H,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            beta=1;
+        }
+    }
     void backward(BF *input,BF *dy,int offset,int n,int k,int o,bool accumulate=false) {
         float a=1,beta=0;
         BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
@@ -358,38 +372,35 @@ struct Model {
             bias_grad<<<dim3(H/BS,32),BS>>>(dy,g.p+offset+P,n);
         }
     }
-    void invert(float *state,BF *cache,int l,int n,bool compute){
+    void invert(float *state,int l,int n){
         int h=n*H,blocks=h/BS,off=2*E+2*l*M;
-        oftb<true><<<n,BS>>>(nullptr,u,nullptr,nullptr,state,b,nullptr);
-        norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l);
-        if(compute)linear(z.p+h,weights.p+off+M,cache+h,n,H,H);
-        undo_translation<<<blocks,BS>>>(b,cache+h,weights.p+off+M+P);
-        norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
-        if(compute)linear(z,weights.p+off,cache,n,H,H);
-        undo_scale<<<blocks,BS>>>(state,u,b,cache,weights.p+off+P,gate);
+        oftb<true,BF><<<n,BS>>>(nullptr,u,nullptr,nullptr,state,b,nullptr);
+        norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l,low.p);
+        project(z.p+h,weights.p+off+M,n);
+        undo_translation<<<blocks,BS>>>(b,projected.p,weights.p+off+M+P);
+        norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l,low.p);
+        project(z,weights.p+off,n);
+        undo_scale<<<blocks,BS>>>(state,u,b,projected.p,weights.p+off+P,gate);
     }
-    void verify_inverse(const Record *src,int n){
-        forward(src,n);
+    float roundtrip_rmse=0;
+    void check_reconstruction(int n){
         GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
         if(midpoint){
-            GPU(cudaMemsetAsync(g.p,0,N*sizeof(float)));
-            backward_target(n);
             target_state<<<n*D/BS,BS>>>(records,weights.p+E,dx);
             reconstruction_error<<<n*D/BS,BS>>>(other,dx,total,n);
         }
-        for(int l=L-1;l>=0;--l)invert(x,projections.p+size_t(l)*D*n,l,n,false);
         embed<false><<<n*D/BS,BS>>>(records,weights,dx,nullptr);
         reconstruction_error<<<n*D/BS,BS>>>(x,dx,total,n);
         float err;
         GPU(cudaMemcpy(&err,total.p,sizeof(float),cudaMemcpyDeviceToHost));
-        cout<<"roundtrip_rmse="<<sqrtf(err)<<endl;
-        if(!isfinite(err) || err>1.e-6f)throw runtime_error("reconstruction drift");
+        roundtrip_rmse=sqrtf(err);
+        if(!isfinite(err) || err>1.e-6f)throw runtime_error("reconstruction drift "+to_string(roundtrip_rmse));
     }
     void collide(int n){
         size_t h=size_t(n)*H;
         target_state<<<2*h/BS,BS>>>(records,weights.p+E,other);
         for(int l=L-1;l>=L/2;--l)
-            invert(other,projections.p+2*(l+L/2)*h,l,n,true);
+            invert(other,l,n);
         GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
         collision<<<2*h/BS,BS>>>(midgrad,x,other,total,n);
         GPU(cudaMemcpy(&midpoint_mse,total.p,sizeof(float),cudaMemcpyDeviceToHost));
@@ -399,20 +410,21 @@ struct Model {
         size_t h=size_t(n)*H;
         int blocks=int(h)/BS;
         for(int l=L/2;l<L;l++){
-            BF *cache=projections.p+2*(l+L/2)*h;
             int off=2*E+2*l*M;
             split<<<blocks,BS>>>(other,b);
-            norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
-            dilate<<<blocks,BS>>>(other,cache,weights.p+off+P,u,gate);
-            norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l);
+            norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l,low.p);
+            project(z,weights.p+off,n);
+            dilate<<<blocks,BS>>>(other,projected.p,weights.p+off+P,u,gate);
+            norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l,low.p);
             inverse_scale_adj<<<blocks,BS>>>(other,gate,midgrad,du,db,aux);
             backward(z,aux,off,n,H,H,true);
             norm<H,true><<<n,BS>>>(records,nullptr,z,inv,dz,db,n,l);
             inverse_shift_adj<<<blocks,BS>>>(db,aux);
             backward(z.p+h,aux,off+M,n,H,H,true);
             norm<H,true><<<n,BS>>>(records,nullptr,z.p+h,inv.p+n,dz,du,n,l);
-            oftb<false><<<n,BS>>>(db,du,nullptr,nullptr,midgrad,nullptr,nullptr);
-            oftb<false><<<n,BS>>>(b,u,cache+h,weights.p+off+M+P,other,nullptr,nullptr);
+            oftb<false,BF><<<n,BS>>>(db,du,nullptr,nullptr,midgrad,nullptr,nullptr);
+            project(z.p+h,weights.p+off+M,n);
+            oftb<false><<<n,BS>>>(b,u,projected.p,weights.p+off+M+P,other,nullptr,nullptr);
         }
     }
     void forward(const Record *src, int n) {
@@ -423,15 +435,23 @@ struct Model {
         int blocks=int(h)/BS;
         for(int l=0;l<L;l++) {
             int offset=2*E+2*l*M;
-            BF *cache=training?projections.p+2*l*h:nullptr;
-            BF *sc=training?cache:aux.p,*tr=training?cache+h:aux.p;
             split<<<blocks,BS>>>(x,b);
-            norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
-            linear(z,weights.p+offset,sc,n,H,H);
-            dilate<<<blocks,BS>>>(x,sc,weights.p+offset+P,u,gate);
-            norm<H,false><<<n,BS>>>(records,u,z,inv,nullptr,nullptr,n,l);
-            linear(z,weights.p+offset+M,tr,n,H,H);
-            oftb<false><<<n,BS>>>(b,u,tr,weights.p+offset+M+P,x,nullptr,nullptr);
+            norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l,low.p);
+            if(training){
+                project(z,weights.p+offset,n);
+                dilate<<<blocks,BS>>>(x,projected.p,weights.p+offset+P,u,gate);
+            } else {
+                linear(z,weights.p+offset,aux,n,H,H);
+                dilate<<<blocks,BS>>>(x,aux.p,weights.p+offset+P,u,gate);
+            }
+            norm<H,false><<<n,BS>>>(records,u,z,inv,nullptr,nullptr,n,l,low.p);
+            if(training){
+                project(z,weights.p+offset+M,n);
+                oftb<false><<<n,BS>>>(b,u,projected.p,weights.p+offset+M+P,x,nullptr,nullptr);
+            } else {
+                linear(z,weights.p+offset+M,aux,n,H,H);
+                oftb<false><<<n,BS>>>(b,u,aux.p,weights.p+offset+M+P,x,nullptr,nullptr);
+            }
             if(midpoint && l+1==L/2)collide(n);
         }
         norm<D,false><<<n,BS>>>(records,x,final_z,inv.p+2*n,nullptr,nullptr,n,0);
@@ -452,10 +472,10 @@ struct Model {
             for(int l=L-1;l>=0;l--) {
                 int offset=2*E+2*l*M;
                 if(midpoint && l+1==L/2)combine<<<2*blocks,BS>>>(dx,midgrad);
-                invert(x,projections.p+2*l*h,l,n,false);
+                invert(x,l,n);
                 float *iv=inv.p;
                 BF *key=z.p;
-                oftb<true><<<n,BS>>>(nullptr,du,nullptr,nullptr,dx,db,aux);
+                oftb<true,BF><<<n,BS>>>(nullptr,du,nullptr,nullptr,dx,db,aux);
                 backward(key+h,aux,offset+M,n,H,H);
                 norm<H,true><<<n,BS>>>(records,nullptr,key+h,iv+n,dz,du,n,l);
                 dilate_back<<<blocks,BS>>>(u,gate,du,dx,aux);
@@ -466,6 +486,7 @@ struct Model {
             if(midpoint)backward_target(n);
             GPU(cudaMemsetAsync(g.p,0,E*sizeof(float)));
             embed<true><<<n*D/BS,BS>>>(records,nullptr,dx,g);
+            check_reconstruction(n);
             GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
             grad_norm<<<8192,BS>>>(g,total);
             float norm2;
@@ -649,7 +670,6 @@ int main(int argc,char **argv)try {
         if(steps<1)throw runtime_error("invalid steps");
         GPU(cudaMemGetInfo(&free_bytes,&all_bytes));
         cout<<"used_mib="<<((all_bytes-free_bytes)>>20)<<" midpoint="<<net.midpoint<<endl;
-        net.verify_inverse(corpus.data(),batch_size(corpus,0,batch));
         auto start=Clock::now();
         for(int i=0;i<steps+2;i++){
             if(pos>=corpus.size())throw runtime_error("insufficient data");
@@ -658,7 +678,7 @@ int main(int argc,char **argv)try {
             pos+=count;
             if(i==1)start=Clock::now();
             if(i>=2)measured+=count;
-            cout<<"step="<<i<<" loss="<<result.loss/count<<" midpoint_mse="<<net.midpoint_mse<<" grad_norm="<<net.last_norm<<endl;
+            cout<<"step="<<i<<" loss="<<result.loss/count<<" midpoint_mse="<<net.midpoint_mse<<" roundtrip_rmse="<<net.roundtrip_rmse<<" grad_norm="<<net.last_norm<<endl;
         }
         GPU(cudaDeviceSynchronize());
         cout<<"measured="<<measured<<" tok_s="<<long(measured/elapsed(start))<<endl;
@@ -722,7 +742,7 @@ int main(int argc,char **argv)try {
         sum+=s.loss;hits+=s.correct;answers+=s.answers;nll+=s.answer_loss;tokens+=n;
         if(h.step<=5 || h.step%50==0 || h.position==data.size()){
             double dt=elapsed(last);
-            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" midpoint_mse="<<net.midpoint_mse<<" grad_norm="<<net.last_norm<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
+            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" midpoint_mse="<<net.midpoint_mse<<" roundtrip_rmse="<<net.roundtrip_rmse<<" grad_norm="<<net.last_norm<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
             tokens=0;sum=hits=answers=nll=0;last=Clock::now();
         }
         if((interval>0 && h.step%interval==0) || h.position==h.tokens){
