@@ -1,3 +1,6 @@
+#include <cuda_fp8.h>
+#include <cublasLt.h>
+#include <memory>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -316,11 +319,82 @@ __global__ void reconstruction_error(const float *a,const float *b,float *total,
     float sum=add(diff*diff);
     if(!threadIdx.x)atomicAdd(total,sum/(n*D));
 }
+using FP8=__nv_fp8_e4m3;
+__global__ void peak(const BF *p,int count,float *out){
+    float a=0;
+    for(int i=blockIdx.x*BS+threadIdx.x;i<count;i+=gridDim.x*BS)a=fmaxf(a,fabsf(float(p[i])));
+    a=maximum(a);
+    if(!threadIdx.x)atomicMax(reinterpret_cast<unsigned*>(out),__float_as_uint(a));
+}
+__global__ void scales_from_peak(float *scale){
+    int i=threadIdx.x;
+    scale[i]=fmaxf(scale[i]/448.f,1.e-30f);
+}
+__global__ void pack_transpose(const BF *p,int rows,int cols,int padded,const float *scale,FP8 *transposed,FP8 *direct){
+    __shared__ unsigned char tile[32][33];
+    int x=blockIdx.x*32+threadIdx.x,y=blockIdx.y*32+threadIdx.y;
+    float inv=1.f/(*scale);
+    for(int j=0;j<32;j+=8){
+        int i=(y+j)*cols+x;
+        FP8 a((y+j<rows?float(p[i]):0.f)*inv);
+        tile[threadIdx.y+j][threadIdx.x]=a.__x;
+        if(direct)direct[i]=a;
+    }
+    __syncthreads();
+    for(int j=0;j<32;j+=8)
+        transposed[(blockIdx.x*32+threadIdx.y+j)*padded+blockIdx.y*32+threadIdx.x].__x=tile[threadIdx.x][threadIdx.y+j];
+}
+struct Fp8Adjoint {
+    cublasLtHandle_t handle;
+    Buffer<FP8> a,b,dt,direct;
+    Buffer<float> scales;
+    Buffer<char> workspace;
+    static constexpr size_t bytes=32<<20;
+    explicit Fp8Adjoint(int cap):a(cap*H),b(P),dt(cap*H),direct(cap*H),scales(3),workspace(bytes){
+        BLAS(cublasLtCreate(&handle));
+    }
+    ~Fp8Adjoint(){cublasLtDestroy(handle);}
+    void product(int k,int cols,FP8 *lhs,FP8 *rhs,float *scale,void *out,cudaDataType_t dtype,float beta){
+        cublasLtMatmulDesc_t op;
+        cublasLtMatrixLayout_t x,y,z;
+        BLAS(cublasLtMatmulDescCreate(&op,CUBLAS_COMPUTE_32F,CUDA_R_32F));
+        cublasOperation_t trans=CUBLAS_OP_T;
+        float *dy_scale=scales.p+2;
+        BLAS(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_TRANSA,&trans,sizeof(trans)));
+        BLAS(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,&scale,sizeof(scale)));
+        BLAS(cublasLtMatmulDescSetAttribute(op,CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,&dy_scale,sizeof(dy_scale)));
+        BLAS(cublasLtMatrixLayoutCreate(&x,CUDA_R_8F_E4M3,k,H,k));
+        BLAS(cublasLtMatrixLayoutCreate(&y,CUDA_R_8F_E4M3,k,cols,k));
+        BLAS(cublasLtMatrixLayoutCreate(&z,dtype,H,cols,H));
+        float one=1;
+        BLAS(cublasLtMatmul(handle,op,&one,lhs,x,rhs,y,&beta,out,z,out,z,nullptr,workspace.p,bytes,nullptr));
+        cublasLtMatrixLayoutDestroy(x);
+        cublasLtMatrixLayoutDestroy(y);
+        cublasLtMatrixLayoutDestroy(z);
+        cublasLtMatmulDescDestroy(op);
+    }
+    void apply(BF *input,BF *weights,BF *dy,int n,BF *dx,float *dw,bool accumulate){
+        int padded=(n+31)&~31;
+        GPU(cudaMemsetAsync(scales.p,0,3*sizeof(float)));
+        peak<<<4096,BS>>>(input,n*H,scales);
+        peak<<<4096,BS>>>(weights,P,scales.p+1);
+        peak<<<4096,BS>>>(dy,n*H,scales.p+2);
+        scales_from_peak<<<1,3>>>(scales);
+        dim3 threads(32,8),grid(H/32,padded/32);
+        pack_transpose<<<grid,threads>>>(input,n,H,padded,scales,a,nullptr);
+        pack_transpose<<<dim3(H/32,H/32),threads>>>(weights,H,H,H,scales.p+1,b,nullptr);
+        pack_transpose<<<grid,threads>>>(dy,n,H,padded,scales.p+2,dt,direct);
+        product(H,padded,b,direct,scales.p+1,dx,CUDA_R_16BF,0);
+        product(padded,H,a,dt,scales,dw,CUDA_R_32F,accumulate?1.f:0.f);
+    }
+};
 struct Model {
+    unique_ptr<Fp8Adjoint> fp8;
     int cap;
     bool training;
     bool midpoint;
     Buffer<float> cross,other,midgrad;
+    bool compensated=getenv("JAIDE_COMPENSATED")!=nullptr;
     Buffer<BF> low;
     Buffer<float> projected;
     float midpoint_mse=0;
@@ -336,9 +410,13 @@ struct Model {
         w(train?N:0),g(train?N:0),m(train?N:0),f(train?N:0),
         x(size_t(batch)*D),u(size_t(batch)*H),
         gate(size_t(batch)*H),inv(batch*3),
-        dx(train?batch*D:0),du(train?batch*H:0),b(batch*H),db(train?batch*H:0),total(train?1:0),weights(N),
+        dx(train?batch*D:0),du(train?batch*H:0),b(batch*H),db(train?batch*H:0),total(train?3:0),weights(N),
         z(size_t(batch)*H*2),dz(train?batch*D:0),aux(batch*H),output(batch*V),
         final_z(batch*D),stats(1),records(batch),best(batch) {
+        if(train && getenv("JAIDE_FP8_ADJOINT")){
+            if(batch%32)throw runtime_error("FP8 capacity must be divisible by 32");
+            fp8=make_unique<Fp8Adjoint>(batch);
+        }
         if(train)GPU(cudaMemset(cross.p,0,N/2*sizeof(float)));
         BLAS(cublasCreate(&handle));
     }
@@ -357,16 +435,22 @@ struct Model {
         for(BF *part:{input,low.p}){
             BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,H,n,H,&a,matrix,CUDA_R_16BF,H,
                 part,CUDA_R_16BF,H,&beta,projected.p,CUDA_R_32F,H,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            int projection=(matrix-weights.p-2*E)/M;
+            if(!compensated && (projection%2==0 || projection<L))break;
             beta=1;
         }
     }
     void backward(BF *input,BF *dy,int offset,int n,int k,int o,bool accumulate=false) {
-        float a=1,beta=0;
-        BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
-            dy,CUDA_R_16BF,o,&beta,dz.p,CUDA_R_16BF,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        if(accumulate)beta=1;
-        BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,k,o,n,&a,input,CUDA_R_16BF,k,
-            dy,CUDA_R_16BF,o,&beta,g.p+offset,CUDA_R_32F,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if(fp8 && k==H && o==H){
+            fp8->apply(input,weights.p+offset,dy,n,dz,g.p+offset,accumulate);
+        } else {
+            float a=1,beta=0;
+            BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
+                dy,CUDA_R_16BF,o,&beta,dz.p,CUDA_R_16BF,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            if(accumulate)beta=1;
+            BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,k,o,n,&a,input,CUDA_R_16BF,k,
+                dy,CUDA_R_16BF,o,&beta,g.p+offset,CUDA_R_32F,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
         if(o==H) {
             if(!accumulate)GPU(cudaMemsetAsync(g.p+offset+P,0,H*sizeof(float)));
             bias_grad<<<dim3(H/BS,32),BS>>>(dy,g.p+offset+P,n);
@@ -384,27 +468,19 @@ struct Model {
     }
     float roundtrip_rmse=0;
     void check_reconstruction(int n){
-        GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
         if(midpoint){
             target_state<<<n*D/BS,BS>>>(records,weights.p+E,dx);
             reconstruction_error<<<n*D/BS,BS>>>(other,dx,total,n);
         }
         embed<false><<<n*D/BS,BS>>>(records,weights,dx,nullptr);
         reconstruction_error<<<n*D/BS,BS>>>(x,dx,total,n);
-        float err;
-        GPU(cudaMemcpy(&err,total.p,sizeof(float),cudaMemcpyDeviceToHost));
-        roundtrip_rmse=sqrtf(err);
-        if(!isfinite(err) || err>1.e-6f)throw runtime_error("reconstruction drift "+to_string(roundtrip_rmse));
     }
     void collide(int n){
         size_t h=size_t(n)*H;
         target_state<<<2*h/BS,BS>>>(records,weights.p+E,other);
         for(int l=L-1;l>=L/2;--l)
             invert(other,l,n);
-        GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
-        collision<<<2*h/BS,BS>>>(midgrad,x,other,total,n);
-        GPU(cudaMemcpy(&midpoint_mse,total.p,sizeof(float),cudaMemcpyDeviceToHost));
-        if(!isfinite(midpoint_mse))throw runtime_error("invalid collision");
+        collision<<<2*h/BS,BS>>>(midgrad,x,other,total.p+1,n);
     }
     void backward_target(int n){
         size_t h=size_t(n)*H;
@@ -460,6 +536,7 @@ struct Model {
     }
     Stats batch(const Record *src,int n,int step,float lr,int *pred=nullptr,float *losses=nullptr) {
         if(!training && !pred)throw runtime_error("training buffers unavailable");
+        if(training)GPU(cudaMemsetAsync(total.p,0,3*sizeof(float)));
         forward(src,n);
         GPU(cudaMemsetAsync(stats.p,0,sizeof(Stats)));
         if(pred) GPU(cudaMemsetAsync(best.p,0x7f,n*sizeof(int)));
@@ -487,10 +564,19 @@ struct Model {
             GPU(cudaMemsetAsync(g.p,0,E*sizeof(float)));
             embed<true><<<n*D/BS,BS>>>(records,nullptr,dx,g);
             check_reconstruction(n);
-            GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
-            grad_norm<<<8192,BS>>>(g,total);
-            float norm2;
-            GPU(cudaMemcpy(&norm2,total.p,sizeof(float),cudaMemcpyDeviceToHost));
+            grad_norm<<<8192,BS>>>(g,total.p+2);
+            float metrics[3];
+            GPU(cudaMemcpy(metrics,total.p,sizeof(metrics),cudaMemcpyDeviceToHost));
+            roundtrip_rmse=sqrtf(metrics[0]);
+            midpoint_mse=metrics[1];
+            if(!compensated && isfinite(roundtrip_rmse) && roundtrip_rmse>0.001f){
+                compensated=true;
+                cout<<"retry_full_precision_residual="<<roundtrip_rmse<<endl;
+                return batch(src,n,step,lr,nullptr,losses);
+            }
+            if(!isfinite(roundtrip_rmse) || roundtrip_rmse>0.001f)throw runtime_error("reconstruction drift "+to_string(roundtrip_rmse));
+            if(!isfinite(midpoint_mse))throw runtime_error("invalid collision");
+            float norm2=metrics[2];
             if(!isfinite(norm2) || norm2<=0) throw runtime_error("invalid gradient norm");
             last_norm=sqrtf(norm2);
             optimize<<<N/2/BS,BS>>>(w,weights,g,m,f,cross,lr,1.f/(1.f-powf(.9f,step)),1.f/(1.f-powf(.98f,step)),min(1.f,1.f/last_norm));
@@ -669,20 +755,22 @@ int main(int argc,char **argv)try {
         int steps=stoi(argv[5]);
         if(steps<1)throw runtime_error("invalid steps");
         GPU(cudaMemGetInfo(&free_bytes,&all_bytes));
-        cout<<"used_mib="<<((all_bytes-free_bytes)>>20)<<" midpoint="<<net.midpoint<<endl;
+        cout<<"used_mib="<<((all_bytes-free_bytes)>>20)<<" fp8_adjoint="<<bool(net.fp8)<<" compensated="<<net.compensated<<" midpoint="<<net.midpoint<<endl;
         auto start=Clock::now();
+        float worst=0;
         for(int i=0;i<steps+2;i++){
             if(pos>=corpus.size())throw runtime_error("insufficient data");
             int count=batch_size(corpus,pos,batch);
             auto result=net.batch(corpus.data()+pos,count,++h.step,1.e-5f);
+            worst=max(worst,net.roundtrip_rmse);
             pos+=count;
             if(i==1)start=Clock::now();
             if(i>=2)measured+=count;
-            cout<<"step="<<i<<" loss="<<result.loss/count<<" midpoint_mse="<<net.midpoint_mse<<" roundtrip_rmse="<<net.roundtrip_rmse<<" grad_norm="<<net.last_norm<<endl;
+            if(i==0 || i==steps+1)cout<<"step="<<i<<" loss="<<result.loss/count<<" midpoint_mse="<<net.midpoint_mse<<" roundtrip_rmse="<<net.roundtrip_rmse<<" grad_norm="<<net.last_norm<<endl;
         }
         GPU(cudaDeviceSynchronize());
-        cout<<"measured="<<measured<<" tok_s="<<long(measured/elapsed(start))<<endl;
-        if(net.midpoint){
+        cout<<"measured="<<measured<<" tok_s="<<long(measured/elapsed(start))<<" max_rmse="<<worst<<" compensated_end="<<net.compensated<<endl;
+        if(net.midpoint && getenv("JAIDE_BENCH_RELOAD")){
             auto scratch=path+".benchmark";
             if(filesystem::exists(scratch))throw runtime_error("benchmark output exists");
             h.position=pos;h.tokens=corpus.size();
@@ -714,7 +802,7 @@ int main(int argc,char **argv)try {
     }
     if(argc!=(adapt?8:7) || (!adapt && mode!="train" && mode!="resume"))throw runtime_error("train requires corpus, test set, snapshot frequency");
     int interval=stoi(argv[6]);
-    auto data=dataset(argv[4]), test=dataset(argv[5]);
+    auto data=dataset(argv[4]);
     if(adapt){
         if(path==argv[7] || interval!=0)throw runtime_error("adapt requires separate output and final-only save");
         net.checkpoint(argv[7],h,false);

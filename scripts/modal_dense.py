@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,20 @@ image = (
 mounts = {"/data": volume}
 
 
+def training_env(fp8, compensated, ce_only=False, verify=False):
+    env = os.environ.copy()
+    for key, enabled in {
+        "JAIDE_FP8_ADJOINT": fp8,
+        "JAIDE_CE_ONLY": ce_only,
+        "JAIDE_BENCH_RELOAD": verify,
+        "JAIDE_COMPENSATED": compensated,
+    }.items():
+        env.pop(key, None)
+        if enabled:
+            env[key] = "1"
+    return env
+
+
 def digest(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -36,6 +51,7 @@ def build():
             "-Xptxas=-v",
             str(code),
             "-lcublas",
+            "-lcublasLt",
             "-o",
             "/root/rsf",
         ],
@@ -56,7 +72,10 @@ def build():
     timeout=21600,
     scaledown_window=2,
 )
-def train(name: str, resume: bool, batch_cap: int = 32768):
+def train(
+    name: str, resume: bool, batch_cap: int = 32768, fp8: bool = False,
+    billion: bool = False, compensated: bool = False,
+):
     if batch_cap not in (8192, 16384, 32768):
         raise ValueError("Invalid batch cap")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
@@ -69,6 +88,9 @@ def train(name: str, resume: bool, batch_cap: int = 32768):
         "executable": "rsf-" + source_hash[:16],
         "epochs": 1,
         "batch_cap": batch_cap,
+        "fp8_adjoint": fp8,
+        "billion": billion,
+        "compensated": compensated,
     }
     if resume:
         config = json.loads((folder / "config.json").read_text())
@@ -79,7 +101,11 @@ def train(name: str, resume: bool, batch_cap: int = 32768):
     exe = data / config["executable"]
     if not exe.is_file():
         raise FileNotFoundError("Build the CUDA executable before training")
-    for item in ("train.bin", "test.bin", "mgt.vocab", "tokens.hex", "source.json"):
+    corpus = data / ("train-1b.bin" if config.get("billion") else "train.bin")
+    if config.get("billion") and corpus.stat().st_size != 16 * 1_000_000_000:
+        raise ValueError("train-1b.bin must contain exactly 1,000,000,000 MGT records")
+    manifest = "source-1b.json" if config.get("billion") else "source.json"
+    for item in (corpus.name, "test.bin", "mgt.vocab", "tokens.hex", manifest):
         if (data / item).stat().st_size == 0:
             raise ValueError(f"Empty corpus artifact {item}")
     folder.mkdir(exist_ok=resume)
@@ -94,12 +120,14 @@ def train(name: str, resume: bool, batch_cap: int = 32768):
         raise RuntimeError(smi)
     print(smi, flush=True)
     if not resume:
+        config["train_sha256"] = digest(corpus)
+        config["train_records"] = corpus.stat().st_size // 16
         config["vocab_sha256"] = digest(data / "mgt.vocab")
         config["test_sha256"] = digest(data / "test.bin")
-        config["data_source"] = json.loads((data / "source.json").read_text())
+        config["data_source"] = json.loads((data / manifest).read_text())
         (folder / "config.json").write_text(json.dumps(config, indent=2))
     else:
-        for key, filename in (("vocab_sha256", "mgt.vocab"), ("test_sha256", "test.bin")):
+        for key, filename in (("train_sha256", corpus.name), ("vocab_sha256", "mgt.vocab"), ("test_sha256", "test.bin")):
             if key in config and digest(data / filename) != config[key]:
                 raise ValueError(f"Corpus changed since training: {filename}")
     volume.commit()
@@ -122,10 +150,11 @@ def train(name: str, resume: bool, batch_cap: int = 32768):
                     "resume" if resume else "train",
                     str(config["batch_cap"]),
                     local,
-                    data / "train.bin",
+                    corpus,
                     data / "test.bin",
                     "3000",
                 ],
+                env=training_env(config.get("fp8_adjoint", False), config.get("compensated", False)),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -157,9 +186,12 @@ def main(
     run: bool = False,
     resume: bool = False,
     batch_cap: int = 32768,
+    fp8: bool = False,
+    billion: bool = False,
+    compensated: bool = False,
 ):
     if run or resume:
-        train.remote(name, resume, batch_cap)
+        train.remote(name, resume, batch_cap, fp8, billion, compensated)
     else:
         build.remote()
 
@@ -167,31 +199,40 @@ def main(
 @app.function(
     image=image, gpu="B200:1", cpu=4, memory=49152, volumes=mounts, timeout=900, scaledown_window=2
 )
-def benchmark(steps: int = 32, sweep: bool = False):
-    import os
-
+def benchmark(
+    steps: int = 32,
+    sweep: bool = False,
+    verify: bool = False,
+    compensated: bool = False,
+    fp8: bool = False,
+    compare: bool = False,
+    ce_only: bool = False,
+):
     if not 1 <= steps <= 500:
         raise ValueError("Expected 1 to 500 measured updates")
     exe = data / ("rsf-" + digest("/code/rsf_dialogue.cu")[:16])
     parent = data / "dense-chat-01"
     checkpoint = Path("/root/parent.ckpt")
     shutil.copyfile(parent / "dense.ckpt", checkpoint)
-    subprocess.run(
-        [exe, "eval", "8192", parent / "model.bf16", data / "test.bin", "/root/replay"], check=True
-    )
-    if Path("/root/replay").read_bytes() != (parent / "pred.bin").read_bytes():
-        raise ValueError("Inference regression")
-    print("All held-out predictions match", flush=True)
-    for cap, collision in (
-        [(8192, True), (16384, True), (32768, True)] if sweep else [(16384, False), (16384, True)]
-    ):
-        print("batch_cap", cap, flush=True)
-        env = os.environ.copy()
-        env.pop("JAIDE_CE_ONLY", None)
-        if not collision:
-            env["JAIDE_CE_ONLY"] = "1"
+    gpu = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], text=True
+    ).strip()
+    if len(gpu.splitlines()) != 1 or "B200" not in gpu:
+        raise RuntimeError(gpu)
+    print(gpu, flush=True)
+    if verify:
         subprocess.run(
-            [exe, "bench", str(cap), checkpoint, data / "train.bin", str(steps)],
-            env=env,
-            check=True,
+            [exe, "eval", "8192", parent / "model.bf16", data / "test.bin", "/root/replay"], check=True
         )
+        if Path("/root/replay").read_bytes() != (parent / "pred.bin").read_bytes():
+            raise ValueError("Inference regression")
+        print("All held-out predictions match", flush=True)
+    for cap in ([8192, 16384, 32768] if sweep else [16384]):
+        for mixed in ([False, True] if compare else [fp8]):
+            print("batch_cap", cap, "fp8_adjoint", mixed, flush=True)
+            env = training_env(mixed, compensated, ce_only, verify)
+            subprocess.run(
+                [exe, "bench", str(cap), checkpoint, data / "train.bin", str(steps)],
+                env=env,
+                check=True,
+            )
