@@ -257,14 +257,17 @@ __global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float *
     float a=.98f*f[i]+.02f*x*x,d=.98f*f[i+1]+.02f*y*y;
     float c=.98f*cross[i/2]+.02f*x*y;
     m[i]=u;m[i+1]=v;f[i]=a;f[i+1]=d;cross[i/2]=c;
-    float damping=1.e-16f+1.e-4f*(a+d);
-    a+=damping;d+=damping;
-    float det=sqrtf(fmaxf(damping*damping,fmaf(a,d,-c*c)));
-    float scale=mc/(sqrtf(fc)*det*sqrtf(a+d+2*det));
-    float lr=(i<E?10.f:1.f)*rate*scale;
+    float trace=a+d;
+    float damping=1.e-16f+0.05f*trace;
+    float det=fmaxf(0.f,fmaf(a,d,-c*c))+damping*(trace+damping);
+    float lr=(i<E?10.f:1.f)*rate;
+    float factor=lr*mc*sqrtf((0.5f*trace+damping)/fc)/det;
+    float da=factor*((d+damping)*u-c*v),db=factor*((a+damping)*v-c*u);
+    float bound=4.f*lr;
+    float ratio=bound/fmaxf(bound,fmaxf(fabsf(da),fabsf(db)));
     float decay=1.f-rate*.05f;
-    float wa=w[i]*decay-lr*((d+det)*u-c*v);
-    float wb=w[i+1]*decay-lr*((a+det)*v-c*u);
+    float wa=w[i]*decay-ratio*da;
+    float wb=w[i+1]*decay-ratio*db;
     w[i]=wa;w[i+1]=wb;b[i]=BF(wa);b[i+1]=BF(wb);
 }
 __global__ void undo_translation(float *b,const BF *t,const BF *bias){
@@ -302,6 +305,12 @@ __global__ void inverse_shift_adj(const float *db,BF *dt){
     int i=blockDim.x*blockIdx.x+threadIdx.x;
     dt[i]=BF(-T*db[i]);
 }
+__global__ void reconstruction_error(const float *a,const float *b,float *total,int n){
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    float diff=a[i]-b[i];
+    float sum=add(diff*diff);
+    if(!threadIdx.x)atomicAdd(total,sum/(n*D));
+}
 struct Model {
     int cap;
     bool training;
@@ -319,7 +328,7 @@ struct Model {
         cross(train?N/2:0),other(midpoint?batch*D:0),midgrad(midpoint?batch*D:0),
         projections(train?size_t(batch)*D*(L+(midpoint?L/2:0)):0),
         w(train?N:0),g(train?N:0),m(train?N:0),f(train?N:0),
-        x(size_t(batch)*D*2),u(size_t(batch)*H),
+        x(size_t(batch)*D),u(size_t(batch)*H),
         gate(size_t(batch)*H),inv(batch*3),
         dx(train?batch*D:0),du(train?batch*H:0),b(batch*H),db(train?batch*H:0),total(train?1:0),weights(N),
         z(size_t(batch)*H*2),dz(train?batch*D:0),aux(batch*H),output(batch*V),
@@ -358,6 +367,23 @@ struct Model {
         norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
         if(compute)linear(z,weights.p+off,cache,n,H,H);
         undo_scale<<<blocks,BS>>>(state,u,b,cache,weights.p+off+P,gate);
+    }
+    void verify_inverse(const Record *src,int n){
+        forward(src,n);
+        GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
+        if(midpoint){
+            GPU(cudaMemsetAsync(g.p,0,N*sizeof(float)));
+            backward_target(n);
+            target_state<<<n*D/BS,BS>>>(records,weights.p+E,dx);
+            reconstruction_error<<<n*D/BS,BS>>>(other,dx,total,n);
+        }
+        for(int l=L-1;l>=0;--l)invert(x,projections.p+size_t(l)*D*n,l,n,false);
+        embed<false><<<n*D/BS,BS>>>(records,weights,dx,nullptr);
+        reconstruction_error<<<n*D/BS,BS>>>(x,dx,total,n);
+        float err;
+        GPU(cudaMemcpy(&err,total.p,sizeof(float),cudaMemcpyDeviceToHost));
+        cout<<"roundtrip_rmse="<<sqrtf(err)<<endl;
+        if(!isfinite(err) || err>1.e-6f)throw runtime_error("reconstruction drift");
     }
     void collide(int n){
         size_t h=size_t(n)*H;
@@ -623,6 +649,7 @@ int main(int argc,char **argv)try {
         if(steps<1)throw runtime_error("invalid steps");
         GPU(cudaMemGetInfo(&free_bytes,&all_bytes));
         cout<<"used_mib="<<((all_bytes-free_bytes)>>20)<<" midpoint="<<net.midpoint<<endl;
+        net.verify_inverse(corpus.data(),batch_size(corpus,0,batch));
         auto start=Clock::now();
         for(int i=0;i<steps+2;i++){
             if(pos>=corpus.size())throw runtime_error("insufficient data");
@@ -635,6 +662,17 @@ int main(int argc,char **argv)try {
         }
         GPU(cudaDeviceSynchronize());
         cout<<"measured="<<measured<<" tok_s="<<long(measured/elapsed(start))<<endl;
+        if(net.midpoint){
+            auto scratch=path+".benchmark";
+            if(filesystem::exists(scratch))throw runtime_error("benchmark output exists");
+            h.position=pos;h.tokens=corpus.size();
+            net.checkpoint(scratch,h,true);
+            Model::Header restored;
+            net.checkpoint(scratch,restored,false);
+            if(restored.step!=h.step || restored.position!=pos)throw runtime_error("cursor mismatch");
+            filesystem::remove(scratch);
+            cout<<"D02_reload_step="<<restored.step<<endl;
+        }
         return 0;
     }
     if(mode=="export"){

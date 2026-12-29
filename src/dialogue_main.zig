@@ -92,7 +92,7 @@ fn guidance(a: std.mem.Allocator, mgt: *MGT, pair: Pair, writer: anytype) !void 
     defer cp.deinit();
     try cp.attachGraph(&graph);
     if (pair.facts.len > 0) _ = try cp.processInferenceText(pair.facts);
-    if (!std.mem.endsWith(u8, std.mem.trim(u8, pair.question, " \n\t"), "?")) _ = try cp.processInferenceText(pair.question);
+    _ = try cp.processInferenceText(pair.question);
     var optimizer = ESSO.initWithSeed(a, 0.1, 0.92, 32, 42);
     defer optimizer.deinit();
     if (cp.getKnowledgeGraphSize() > 0) {
@@ -125,6 +125,21 @@ fn guidance(a: std.mem.Allocator, mgt: *MGT, pair: Pair, writer: anytype) !void 
         try mgt.encode(try std.fmt.allocPrint(a, " {s}", .{cue.text}), &tokens);
         if (tokens.items.len > 0) try hints.append(.{ .ids = tokens.items, .confidence = cue.confidence, .direct = cue.direct });
     }
-    try std.json.stringify(.{ .relations = cp.getKnowledgeGraphSize(), .iterations = optimizer.current_iteration, .hints = hints.items }, .{}, writer);
+    const Link = struct { source: []const u32, target: []const u32, relation: []const u8, weight: f64 };
+    var links = std.ArrayList(Link).init(a);
+    var edges = graph.edges.valueIterator();
+    while (edges.next()) |list| {
+        for (list.items) |edge| {
+            const relation = edge.metadata.get("crev_relation") orelse continue;
+            const subject = graph.decodeInformation(edge.source) orelse continue;
+            const object = graph.decodeInformation(edge.target) orelse continue;
+            var src = std.ArrayList(u32).init(a);
+            var dst = std.ArrayList(u32).init(a);
+            try mgt.encode(try std.fmt.allocPrint(a, " {s}", .{subject}), &src);
+            try mgt.encode(try std.fmt.allocPrint(a, " {s}", .{object}), &dst);
+            if (src.items.len != 0 and dst.items.len != 0) try links.append(.{ .source = src.items, .target = dst.items, .relation = relation, .weight = edge.weight });
+        }
+    }
+    try std.json.stringify(.{ .links = links.items, .relations = cp.getKnowledgeGraphSize(), .iterations = optimizer.current_iteration, .hints = hints.items }, .{}, writer);
     try writer.writeByte('\n');
 }

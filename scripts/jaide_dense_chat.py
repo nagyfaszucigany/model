@@ -86,16 +86,44 @@ def logits(server, encoded):
     return scores
 
 
-def feedback(scores, generated, hints):
-    for hint in hints:
+def feedback(scores, generated, context):
+    boosts = {}
+    for hint in context["hints"]:
         ids = hint["ids"]
         if len(generated) < len(ids) and generated == ids[:len(generated)]:
             nxt = ids[len(generated)]
-            if 4 <= nxt < len(scores):
-                scores[nxt] += (12 if hint["direct"] else 2) * hint["confidence"]
+            weight = (18 if hint["direct"] else 2) * hint["confidence"]
+            boosts[nxt] = max(weight, boosts.get(nxt, 0.0))
+    recent = generated[-64:]
+    active = {}
+    for edge in context["links"]:
+        src = edge["source"]
+        for end in range(len(recent), len(src)-1, -1):
+            if recent[end-len(src):end] == src:
+                active[tuple(src)] = 0.94 ** (len(recent)-end)
+                break
+    for _ in range(3):
+        propagated = {}
+        for edge in context["links"]:
+            strength = active.get(tuple(edge["source"]), 0.0)*edge["weight"]
+            ids = edge["target"]
+            if strength <= 0 or tuple(ids) in active:
+                continue
+            propagated[tuple(ids)] = max(propagated.get(tuple(ids), 0.0), 0.6*strength)
+            for size in range(min(len(ids)-1,len(recent)), -1, -1):
+                if size == 0 or recent[-size:] == ids[:size]:
+                    nxt = ids[size]
+                    boosts[nxt] = max(boosts.get(nxt, 0.0), 3.0*strength)
+                    break
+        if not propagated:
+            break
+        active.update(propagated)
+    for token, bonus in boosts.items():
+        if 4 <= token < len(scores):
+            scores[token] += bonus
 
 
-def generate(tokenizer, server, tokens, question, limit, temperature, seed, capacity, hints):
+def generate(tokenizer, server, tokens, question, limit, temperature, seed, capacity, context):
     import numpy as np
 
     rng = np.random.default_rng(seed)
@@ -104,7 +132,7 @@ def generate(tokenizer, server, tokens, question, limit, temperature, seed, capa
     for _ in range(limit):
         encoded = prefix(tokenizer, question, generated, capacity)
         scores = logits(server, encoded)
-        feedback(scores, generated, hints)
+        feedback(scores, generated, context)
         if temperature == 0:
             nxt = int(scores.argmax())
         else:
@@ -244,7 +272,7 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
             context=json.loads(graph.stdout.readline())
             report.setdefault("feedback",[]).append(context)
             for t in (0.0, 0.75) if test else (temperature,):
-                result = generate(tokenizer, server, tokens, q, limit, t, seed, capacity, context["hints"])
+                result = generate(tokenizer, server, tokens, q, limit, t, seed, capacity, context)
                 report["generations"].append(result)
                 if test:
                     print(
