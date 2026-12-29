@@ -1,0 +1,14 @@
+NVIDIA B200, 183359 MiB
+
+batch_cap 16384 fp8_adjoint False
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=25023 fp8_adjoint=0 compensated=0 midpoint=1
+step=0 loss=1.67854 midpoint_mse=8.48819 roundtrip_rmse=0.000661446 grad_norm=0.832163
+step=33 loss=1.85356 midpoint_mse=6.96433 roundtrip_rmse=0.000661419 grad_norm=0.70427
+measured=515254 tok_s=60243 max_rmse=0.000664831 compensated_end=0
+batch_cap 16384 fp8_adjoint True
+data=/data/dense-dialogue/train.bin pairs=600000 tokens=254907312 answer_tokens=191797555
+used_mib=25263 fp8_adjoint=1 compensated=0 midpoint=1
+step=0 loss=1.67854 midpoint_mse=8.48817 roundtrip_rmse=0.000661446 grad_norm=0.831862
+step=33 loss=1.85357 midpoint_mse=6.96598 roundtrip_rmse=0.00066048 grad_norm=0.703964
+measured=515254 tok_s=58810 max_rmse=0.000664974 compensated_end=0
