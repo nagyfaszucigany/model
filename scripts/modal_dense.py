@@ -155,3 +155,25 @@ def main(name: str = "dense-01", run: bool = False, resume: bool = False):
         train.remote(name, resume)
     else:
         build.remote()
+
+
+@app.function(image=image, gpu="B200:1", cpu=4, memory=49152, volumes=mounts, timeout=900, scaledown_window=2)
+def benchmark(steps: int = 32):
+    import os
+
+    if not 1 <= steps <= 500:
+        raise ValueError("Expected 1 to 500 measured updates")
+    exe = data / ("rsf-" + digest("/code/rsf_dialogue.cu")[:16])
+    parent = data / "dense-chat-01"
+    checkpoint = Path("/root/parent.ckpt")
+    shutil.copyfile(parent / "dense.ckpt", checkpoint)
+    subprocess.run([exe, "eval", "8192", parent / "model.bf16", data / "test.bin", "/root/replay"], check=True)
+    if Path("/root/replay").read_bytes() != (parent / "pred.bin").read_bytes():
+        raise ValueError("Inference regression")
+    print("All held-out predictions match", flush=True)
+    for collision in (False, True):
+        env = os.environ.copy()
+        env.pop("JAIDE_CE_ONLY", None)
+        if not collision:
+            env["JAIDE_CE_ONLY"] = "1"
+        subprocess.run([exe, "bench", "16384", checkpoint, data / "train.bin", str(steps)], env=env, check=True)

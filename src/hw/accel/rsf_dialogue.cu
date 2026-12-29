@@ -149,7 +149,7 @@ __global__ void oftb(const float *b,float *u,const BF *translation,const BF *bia
         #pragma unroll
         for(int j=tid;j<H;j+=BS){
             int i=t*H+j;
-            float a=u[i], v=b[i]+T*(float(translation[i])+float(bias[j]));
+            float a=u[i], v=b[i]+(translation?T*(float(translation[i])+float(bias[j])):0.f);
             data[j]=(a-v)*c;
             data[j+H]=(a+v)*c;
         }
@@ -194,7 +194,7 @@ __global__ void oftb(const float *b,float *u,const BF *translation,const BF *bia
             float a=data[j],v1=data[j+H];
             u[i]=(a+v1)*c;
             db[i]=(v1-a)*c;
-            dt[i]=BF(db[i]*T);
+            if(dt)dt[i]=BF(db[i]*T);
         }
     } else {
         #pragma unroll
@@ -249,34 +249,82 @@ __global__ void grad_norm(const float *g,float *total) {
     norm=add(norm);
     if(!threadIdx.x)atomicAdd(total,norm);
 }
-__global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float rate,float mc,float fc,float clip){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
+__global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float *cross,float rate,float mc,float fc,float clip){
+    int i=2*(blockIdx.x*blockDim.x+threadIdx.x);
     if(i>=N)return;
-    float v=g[i]*clip;
-    float mom=0.9f*m[i]+0.1f*v;
-    float fisher=0.98f*f[i]+0.02f*v*v;
-    m[i]=mom;f[i]=fisher;
-    float lr=i<E?rate*10.f:rate;
-    float step=(mom*mc)/(sqrtf(fisher*fc)+1.e-8f);
-    float a=w[i]*(1.f-rate*0.05f)-lr*step;
-    w[i]=a; b[i]=BF(a);
+    float x=g[i]*clip,y=g[i+1]*clip;
+    float u=.9f*m[i]+.1f*x,v=.9f*m[i+1]+.1f*y;
+    float a=.98f*f[i]+.02f*x*x,d=.98f*f[i+1]+.02f*y*y;
+    float c=.98f*cross[i/2]+.02f*x*y;
+    m[i]=u;m[i+1]=v;f[i]=a;f[i+1]=d;cross[i/2]=c;
+    float damping=1.e-16f+1.e-4f*(a+d);
+    a+=damping;d+=damping;
+    float det=sqrtf(fmaxf(damping*damping,fmaf(a,d,-c*c)));
+    float scale=mc/(sqrtf(fc)*det*sqrtf(a+d+2*det));
+    float lr=(i<E?10.f:1.f)*rate*scale;
+    float decay=1.f-rate*.05f;
+    float wa=w[i]*decay-lr*((d+det)*u-c*v);
+    float wb=w[i+1]*decay-lr*((a+det)*v-c*u);
+    w[i]=wa;w[i+1]=wb;b[i]=BF(wa);b[i+1]=BF(wb);
+}
+__global__ void undo_translation(float *b,const BF *t,const BF *bias){
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    b[i]-=T*(float(t[i])+float(bias[i%H]));
+}
+__global__ void undo_scale(float *x,const float *a,const float *b,const BF *s,const BF *bias,float *gate){
+    int i=blockDim.x*blockIdx.x+threadIdx.x,j=i/H*D+i%H;
+    float g=tanhf(float(s[i])+float(bias[i%H]));
+    gate[i]=g;x[j]=a[i]*expf(-S*g);x[j+H]=b[i];
+}
+__global__ void target_state(const Record *r,const BF *head,float *x){
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    x[i]=float(head[r[i/D].target*D+i%D])*sqrtf(float(D));
+}
+__global__ void collision(float *grad,const float *left,const float *right,float *value,int n){
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    float diff=left[i]-right[i];
+    grad[i]=0.02f*diff/(n*D);
+    float sum=add(diff*diff);
+    if(!threadIdx.x)atomicAdd(value,sum/(n*D));
+}
+__global__ void combine(float *dx,float *other){
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    dx[i]+=other[i];other[i]=-other[i];
+}
+__global__ void inverse_scale_adj(const float *x,const float *gate,const float *dx,float *du,float *db,BF *ds){
+    int i=blockDim.x*blockIdx.x+threadIdx.x,j=i/H*D+i%H;
+    float g=gate[i];
+    du[i]=dx[j]*expf(-S*g);
+    db[i]=dx[j+H];
+    ds[i]=BF(-dx[j]*x[j]*S*(1-g*g));
+}
+__global__ void inverse_shift_adj(const float *db,BF *dt){
+    int i=blockDim.x*blockIdx.x+threadIdx.x;
+    dt[i]=BF(-T*db[i]);
 }
 struct Model {
     int cap;
     bool training;
+    bool midpoint;
+    Buffer<float> cross,other,midgrad;
+    Buffer<BF> projections;
+    float midpoint_mse=0;
     cublasHandle_t handle;
     Buffer<float> w,g,m,f,x,u,gate,inv,dx,du,b,db,total;
     Buffer<BF> weights,z,dz,aux,output,final_z;
     Buffer<Stats> stats;
     Buffer<Record> records;
     Buffer<int> best;
-    Model(int batch,bool train):cap(batch),training(train),
+    Model(int batch,bool train):cap(batch),training(train),midpoint(train && !getenv("JAIDE_CE_ONLY")),
+        cross(train?N/2:0),other(midpoint?batch*D:0),midgrad(midpoint?batch*D:0),
+        projections(train?size_t(batch)*D*(L+(midpoint?L/2:0)):0),
         w(train?N:0),g(train?N:0),m(train?N:0),f(train?N:0),
-        x(size_t(batch)*D*(train?L+1:2)),u(size_t(batch)*H*(train?L:1)),
-        gate(size_t(batch)*H*(train?L:1)),inv(batch*(train?2*L+1:3)),
+        x(size_t(batch)*D*2),u(size_t(batch)*H),
+        gate(size_t(batch)*H),inv(batch*3),
         dx(train?batch*D:0),du(train?batch*H:0),b(batch*H),db(train?batch*H:0),total(train?1:0),weights(N),
-        z(size_t(batch)*H*2*(train?L:1)),dz(train?batch*D:0),aux(batch*H),output(batch*V),
+        z(size_t(batch)*H*2),dz(train?batch*D:0),aux(batch*H),output(batch*V),
         final_z(batch*D),stats(1),records(batch),best(batch) {
+        if(train)GPU(cudaMemset(cross.p,0,N/2*sizeof(float)));
         BLAS(cublasCreate(&handle));
     }
     ~Model(){cublasDestroy(handle);}
@@ -289,15 +337,56 @@ struct Model {
         BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,o,n,k,&a,matrix,CUDA_R_16BF,k,
             input,CUDA_R_16BF,k,&beta,out,CUDA_R_16BF,o,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
-    void backward(BF *input,BF *dy,int offset,int n,int k,int o) {
+    void backward(BF *input,BF *dy,int offset,int n,int k,int o,bool accumulate=false) {
         float a=1,beta=0;
         BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
             dy,CUDA_R_16BF,o,&beta,dz.p,CUDA_R_16BF,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        if(accumulate)beta=1;
         BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,k,o,n,&a,input,CUDA_R_16BF,k,
             dy,CUDA_R_16BF,o,&beta,g.p+offset,CUDA_R_32F,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
         if(o==H) {
-            GPU(cudaMemsetAsync(g.p+offset+P,0,H*sizeof(float)));
+            if(!accumulate)GPU(cudaMemsetAsync(g.p+offset+P,0,H*sizeof(float)));
             bias_grad<<<dim3(H/BS,32),BS>>>(dy,g.p+offset+P,n);
+        }
+    }
+    void invert(float *state,BF *cache,int l,int n,bool compute){
+        int h=n*H,blocks=h/BS,off=2*E+2*l*M;
+        oftb<true><<<n,BS>>>(nullptr,u,nullptr,nullptr,state,b,nullptr);
+        norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l);
+        if(compute)linear(z.p+h,weights.p+off+M,cache+h,n,H,H);
+        undo_translation<<<blocks,BS>>>(b,cache+h,weights.p+off+M+P);
+        norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
+        if(compute)linear(z,weights.p+off,cache,n,H,H);
+        undo_scale<<<blocks,BS>>>(state,u,b,cache,weights.p+off+P,gate);
+    }
+    void collide(int n){
+        size_t h=size_t(n)*H;
+        target_state<<<2*h/BS,BS>>>(records,weights.p+E,other);
+        for(int l=L-1;l>=L/2;--l)
+            invert(other,projections.p+2*(l+L/2)*h,l,n,true);
+        GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
+        collision<<<2*h/BS,BS>>>(midgrad,x,other,total,n);
+        GPU(cudaMemcpy(&midpoint_mse,total.p,sizeof(float),cudaMemcpyDeviceToHost));
+        if(!isfinite(midpoint_mse))throw runtime_error("invalid collision");
+    }
+    void backward_target(int n){
+        size_t h=size_t(n)*H;
+        int blocks=int(h)/BS;
+        for(int l=L/2;l<L;l++){
+            BF *cache=projections.p+2*(l+L/2)*h;
+            int off=2*E+2*l*M;
+            split<<<blocks,BS>>>(other,b);
+            norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
+            dilate<<<blocks,BS>>>(other,cache,weights.p+off+P,u,gate);
+            norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l);
+            inverse_scale_adj<<<blocks,BS>>>(other,gate,midgrad,du,db,aux);
+            backward(z,aux,off,n,H,H,true);
+            norm<H,true><<<n,BS>>>(records,nullptr,z,inv,dz,db,n,l);
+            inverse_shift_adj<<<blocks,BS>>>(db,aux);
+            backward(z.p+h,aux,off+M,n,H,H,true);
+            norm<H,true><<<n,BS>>>(records,nullptr,z.p+h,inv.p+n,dz,du,n,l);
+            oftb<false><<<n,BS>>>(db,du,nullptr,nullptr,midgrad,nullptr,nullptr);
+            oftb<false><<<n,BS>>>(b,u,cache+h,weights.p+off+M+P,other,nullptr,nullptr);
         }
     }
     void forward(const Record *src, int n) {
@@ -308,19 +397,18 @@ struct Model {
         int blocks=int(h)/BS;
         for(int l=0;l<L;l++) {
             int offset=2*E+2*l*M;
-            int slot=training?l:0;
-            float *cur=x.p+2*(training?l:l%2)*h,*next=x.p+2*(training?l+1:(l+1)%2)*h;
-            float *a=u.p+slot*h,*iv=inv.p+2*slot*n;
-            BF *key=z.p+2*slot*h;
-            split<<<blocks,BS>>>(cur,b);
-            norm<H,false><<<n,BS>>>(records,b,key,iv,nullptr,nullptr,n,l);
-            linear(key,weights.p+offset,aux,n,H,H);
-            dilate<<<blocks,BS>>>(cur,aux,weights.p+offset+P,a,gate.p+slot*h);
-            norm<H,false><<<n,BS>>>(records,a,key+h,iv+n,nullptr,nullptr,n,l);
-            linear(key+h,weights.p+offset+M,aux,n,H,H);
-            oftb<false><<<n,BS>>>(b,a,aux,weights.p+offset+M+P,next,nullptr,nullptr);
+            BF *cache=training?projections.p+2*l*h:nullptr;
+            BF *sc=training?cache:aux.p,*tr=training?cache+h:aux.p;
+            split<<<blocks,BS>>>(x,b);
+            norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
+            linear(z,weights.p+offset,sc,n,H,H);
+            dilate<<<blocks,BS>>>(x,sc,weights.p+offset+P,u,gate);
+            norm<H,false><<<n,BS>>>(records,u,z,inv,nullptr,nullptr,n,l);
+            linear(z,weights.p+offset+M,tr,n,H,H);
+            oftb<false><<<n,BS>>>(b,u,tr,weights.p+offset+M+P,x,nullptr,nullptr);
+            if(midpoint && l+1==L/2)collide(n);
         }
-        norm<D,false><<<n,BS>>>(records,x.p+2*(training?L:L%2)*h,final_z,inv.p+2*(training?L:1)*n,nullptr,nullptr,n,0);
+        norm<D,false><<<n,BS>>>(records,x,final_z,inv.p+2*n,nullptr,nullptr,n,0);
         linear(final_z,weights.p+E,output,n,D,V);
         GPU(cudaGetLastError());
     }
@@ -334,19 +422,22 @@ struct Model {
             const size_t h=size_t(n)*H;
             const int blocks=int(h)/BS;
             backward(final_z,output,E,n,D,V);
-            norm<D,true><<<n,BS>>>(records,nullptr,final_z,inv.p+2*L*n,dz,dx,n,0);
+            norm<D,true><<<n,BS>>>(records,nullptr,final_z,inv.p+2*n,dz,dx,n,0);
             for(int l=L-1;l>=0;l--) {
                 int offset=2*E+2*l*M;
-                float *iv=inv.p+2*l*n;
-                BF *key=z.p+2*l*h;
+                if(midpoint && l+1==L/2)combine<<<2*blocks,BS>>>(dx,midgrad);
+                invert(x,projections.p+2*l*h,l,n,false);
+                float *iv=inv.p;
+                BF *key=z.p;
                 oftb<true><<<n,BS>>>(nullptr,du,nullptr,nullptr,dx,db,aux);
                 backward(key+h,aux,offset+M,n,H,H);
                 norm<H,true><<<n,BS>>>(records,nullptr,key+h,iv+n,dz,du,n,l);
-                dilate_back<<<blocks,BS>>>(u.p+l*h,gate.p+l*h,du,dx,aux);
+                dilate_back<<<blocks,BS>>>(u,gate,du,dx,aux);
                 backward(key,aux,offset,n,H,H);
                 norm<H,true><<<n,BS>>>(records,nullptr,key,iv,dz,db,n,l);
                 join<<<blocks,BS>>>(dx,db);
             }
+            if(midpoint)backward_target(n);
             GPU(cudaMemsetAsync(g.p,0,E*sizeof(float)));
             embed<true><<<n*D/BS,BS>>>(records,nullptr,dx,g);
             GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
@@ -355,7 +446,7 @@ struct Model {
             GPU(cudaMemcpy(&norm2,total.p,sizeof(float),cudaMemcpyDeviceToHost));
             if(!isfinite(norm2) || norm2<=0) throw runtime_error("invalid gradient norm");
             last_norm=sqrtf(norm2);
-            optimize<<<(N+BS-1)/BS,BS>>>(w,weights,g,m,f,lr,1.f/(1.f-powf(.9f,step)),1.f/(1.f-powf(.98f,step)),min(1.f,1.f/last_norm));
+            optimize<<<N/2/BS,BS>>>(w,weights,g,m,f,cross,lr,1.f/(1.f-powf(.9f,step)),1.f/(1.f-powf(.98f,step)),min(1.f,1.f/last_norm));
         } else GPU(cudaMemcpy(pred,best.p,n*sizeof(int),cudaMemcpyDeviceToHost));
         Stats result;
         GPU(cudaMemcpy(&result,stats.p,sizeof(result),cudaMemcpyDeviceToHost));
@@ -375,8 +466,9 @@ struct Model {
         input.exceptions(ios::badbit|ios::failbit);
         input.read((char*)&header,sizeof(Header));
         bool packed=memcmp(header.magic,"JAIDEB01",8)==0;
-        size_t bytes=sizeof(Header)+size_t(N)*(packed?sizeof(BF):3*sizeof(float));
-        if((!packed && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D ||
+        bool block=memcmp(header.magic,"JAIDED02",8)==0;
+        size_t bytes=sizeof(Header)+size_t(N)*(packed?sizeof(BF):block?14:12);
+        if((!packed && !block && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D ||
            header.layers!=L || header.vocab!=V || header.parameters!=N || filesystem::file_size(path)!=bytes)
             throw runtime_error("invalid inference weights");
         ofstream out;
@@ -419,16 +511,22 @@ struct Model {
         fstream file;
         file.exceptions(ios::badbit|ios::failbit);
         file.open(temp,ios::binary|(save?ios::out|ios::trunc:ios::in));
-        if(save)file.write((char*)&header,sizeof(Header));
+        bool block=save;
+        if(save){
+            memcpy(header.magic,"JAIDED02",8);
+            file.write((char*)&header,sizeof(Header));
+        }
         else {
             file.read((char*)&header,sizeof(Header));
-            if(memcmp(header.magic,"JAIDED01",8)!=0 || header.width!=D || header.layers!=L || header.vocab!=V ||
-               header.parameters!=N || filesystem::file_size(path)!=sizeof(Header)+3ull*N*sizeof(float))
+            block=memcmp(header.magic,"JAIDED02",8)==0;
+            if((!block && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D || header.layers!=L || header.vocab!=V ||
+               header.parameters!=N || filesystem::file_size(path)!=sizeof(Header)+size_t(N)*(block?14:12))
                 throw runtime_error("incompatible dense checkpoint");
         }
         vector<float> host(1<<24);
-        for(float *param:{w.p,m.p,f.p})for(size_t i=0;i<N;i+=host.size()) {
-            size_t bytes=min(size_t(N)-i,host.size())*sizeof(float);
+        for(float *param:{w.p,m.p,f.p,cross.p})for(size_t i=0;i<(param==cross.p?N/2:N);i+=host.size()) {
+            if(param==cross.p && !block)break;
+            size_t bytes=min(size_t(param==cross.p?N/2:N)-i,host.size())*sizeof(float);
             if(save){
                 GPU(cudaMemcpy(host.data(),param+i,bytes,cudaMemcpyDeviceToHost));
                 file.write((char*)host.data(),bytes);
@@ -512,9 +610,33 @@ int main(int argc,char **argv)try {
     string mode=argv[1],path=argv[3];
     int batch=stoi(argv[2]);
     if(batch<1 || batch>32768)throw runtime_error("invalid batch");
+    const bool bench=mode=="bench";
     const bool adapt=mode=="adapt";
-    Model net(batch,mode=="train" || mode=="resume" || adapt);
+    Model net(batch,mode=="train" || mode=="resume" || adapt || bench);
     Model::Header h;
+    if(bench){
+        if(argc!=6)throw runtime_error("bench needs corpus and steps");
+        net.checkpoint(path,h,false);
+        auto corpus=dataset(argv[4]);
+        size_t pos=0, measured=0,free_bytes,all_bytes;
+        int steps=stoi(argv[5]);
+        if(steps<1)throw runtime_error("invalid steps");
+        GPU(cudaMemGetInfo(&free_bytes,&all_bytes));
+        cout<<"used_mib="<<((all_bytes-free_bytes)>>20)<<" midpoint="<<net.midpoint<<endl;
+        auto start=Clock::now();
+        for(int i=0;i<steps+2;i++){
+            if(pos>=corpus.size())throw runtime_error("insufficient data");
+            int count=batch_size(corpus,pos,batch);
+            auto result=net.batch(corpus.data()+pos,count,++h.step,1.e-5f);
+            pos+=count;
+            if(i==1)start=Clock::now();
+            if(i>=2)measured+=count;
+            cout<<"step="<<i<<" loss="<<result.loss/count<<" midpoint_mse="<<net.midpoint_mse<<" grad_norm="<<net.last_norm<<endl;
+        }
+        GPU(cudaDeviceSynchronize());
+        cout<<"measured="<<measured<<" tok_s="<<long(measured/elapsed(start))<<endl;
+        return 0;
+    }
     if(mode=="export"){
         if(argc!=5)throw runtime_error("export requires output file");
         net.load_inference(path,h,argv[4]);
@@ -562,7 +684,7 @@ int main(int argc,char **argv)try {
         sum+=s.loss;hits+=s.correct;answers+=s.answers;nll+=s.answer_loss;tokens+=n;
         if(h.step<=5 || h.step%50==0 || h.position==data.size()){
             double dt=elapsed(last);
-            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" grad_norm="<<net.last_norm<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
+            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" midpoint_mse="<<net.midpoint_mse<<" grad_norm="<<net.last_norm<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
             tokens=0;sum=hits=answers=nll=0;last=Clock::now();
         }
         if((interval>0 && h.step%interval==0) || h.position==h.tokens){

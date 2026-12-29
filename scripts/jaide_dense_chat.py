@@ -184,7 +184,7 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
         magic, width, layers, vocab, params, step, seen, total = struct.unpack(
             "<8sIIIIQQQ", f.read(48)
         )
-    if magic != (b"JAIDEB01" if packed else b"JAIDED01") or (test and seen != total):
+    if magic not in ((b"JAIDEB01",) if packed else (b"JAIDED01", b"JAIDED02")) or (test and seen != total):
         raise ValueError("Unexpected checkpoint format or incomplete evaluation run")
     report = {
         "run": name,
