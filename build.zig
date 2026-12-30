@@ -26,6 +26,7 @@ fn generateFuthark(
     command.addArgs(&.{ backend, output });
     command.addFileArg(source);
     command.addFileInput(b.path("src/hw/accel/graph_encoding.fut"));
+    command.addFileInput(b.path("src/hw/accel/sfd_common.fut"));
     command.addFileInput(b.path("src/hw/accel/futhark.pkg"));
     command.step.dependOn(&sync.step);
     return directory;
@@ -106,7 +107,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const futhark_lint_step = b.step("futhark-check", "Type check every Futhark source");
-    for ([_]std.Build.LazyPath{ main_fut, kernels_fut }) |source| {
+    for ([_]std.Build.LazyPath{ main_fut, kernels_fut, b.path(accel_dir ++ "/dense_sfd.fut") }) |source| {
         const check = b.addSystemCommand(&.{ "futhark", "check" });
         check.addFileArg(source);
         check.step.dependOn(&futhark_sync_step.step);
@@ -269,6 +270,15 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Semantically analyse every Zig module without linking");
     check_step.dependOn(&semantic_check_obj.step);
     check_step.dependOn(&distributed_check_obj.step);
+
+    const tensor_tests = b.addTest(.{
+        .name = "dense-tensor-tests",
+        .root_source_file = b.path("src/dense_tensor.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    tensor_tests.linkLibC();
+    b.step("test-dense-tensor", "Test the dense SFD Tensor bridge").dependOn(&b.addRunArtifact(tensor_tests).step);
 
     const crev_tests = b.addTest(.{
         .name = "crev-tests",

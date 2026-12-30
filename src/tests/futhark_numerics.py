@@ -48,6 +48,17 @@ class AcceleratedNumerics(unittest.TestCase):
             self.assertTrue(math.isclose(value, expected, abs_tol=tolerance, rel_tol=tolerance),
                             f"{value} != {expected}")
 
+    def test_dense_sfd(self):
+        binary = Path(self.work.name) / "dense_sfd"
+        source = Path(__file__).resolve().parents[1] / "hw" / "accel" / "dense_sfd.fut"
+        subprocess.run(["futhark", "c", str(source), "-o", str(binary)], check=True)
+        arrays = ([1., -1.], [3., 4.], [0., 0.], [0., 0.])
+        params = (0.01, 0., 0., 1, 1., 1., 0.001, 0.5)
+        block = self.invoke("dense_blocks", *arrays, [0.], *params, binary=binary)
+        diagonal = self.invoke("dense_diagonal", *arrays, *params, binary=binary)
+        self.close(block, [[1-.015/7.25, -1-.02/7.25], [1.5, 2.], [2.25, 4.], [3.]])
+        self.close(diagonal, [[1-.015/2.5, -1-.02/3], [1.5, 2.], [2.25, 4.]])
+
     def test_seeded_graph_encoding(self):
         other = Path(self.work.name) / "kernels"
         source = Path(__file__).resolve().parents[1] / "hw" / "accel" / "futhark_kernels.fut"

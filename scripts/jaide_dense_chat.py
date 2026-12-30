@@ -154,7 +154,7 @@ def prefix_checks(tokenizer, server, capacity):
     scaledown_window=2,
     max_containers=1,
 )
-def run(name: str, question: str, test: bool, limit: int, temperature: float, seed: int):
+def run(name: str, question: str, test: bool, limit: int, temperature: float, seed: int, sha: str):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name):
         raise ValueError("Invalid run name")
     if not test and not (0 < len(question.strip()) <= 3000):
@@ -163,7 +163,6 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
         raise ValueError("Invalid decoding options")
     folder = data / name
     config = json.loads((folder / "config.json").read_text())
-    sha = hashlib.sha256(Path("/code/rsf_dialogue.cu").read_bytes()).hexdigest()
     model = folder / "model.bf16"
     packed = not test and model.is_file()
     exe = data / ("rsf-" + sha[:16] if test or packed else config["executable"])
@@ -174,7 +173,9 @@ def run(name: str, question: str, test: bool, limit: int, temperature: float, se
         magic, width, layers, vocab, params, step, seen, total = struct.unpack(
             "<8sIIIIQQQ", f.read(48)
         )
-    if magic != (b"JAIDEB01" if packed else b"JAIDED01") or (test and seen != total):
+    if magic not in ((b"JAIDEB01",) if packed else (b"JAIDED01", b"JAIDES01")) or (
+        test and seen != total
+    ):
         raise ValueError("Unexpected checkpoint format or incomplete evaluation run")
     report = {
         "run": name,
@@ -265,7 +266,9 @@ def main(
 ):
     if not question.strip() and not test:
         raise ValueError("Use --question or --test")
-    report = run.remote(name, question, test, limit, temperature, seed)
+    from dense_build import source_id
+
+    report = run.remote(name, question, test, limit, temperature, seed, source_id())
     if test:
         Path(output).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     else:

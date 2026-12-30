@@ -86,7 +86,7 @@ __device__ int lag(int j,int layer) {
     if(group==6)return 4;
     return 1<<(3+(layer/2)%4);
 }
-template<int width,bool reverse>
+template<int width,bool reverse,bool interleaved=false>
 __global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,float *dx,int rows,int layer) {
     int t=blockIdx.x;
     constexpr int size=width/BS;
@@ -99,7 +99,7 @@ __global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,floa
             sum+=values[i]*float(dz[a]);
         } else {
             int l=width==H?lag(j,layer):0;
-            float v=l<=t && l<=r[t].position?x[(t-l)*width+j]:0;
+            float v=l<=t && l<=r[t].position?x[(t-l)*(interleaved?D:width)+j]:0;
             values[i]=v; sum+=v*v;
         }
     }
@@ -113,14 +113,14 @@ __global__ void norm(const Record *r,float *x,BF *z,float *inv,const BF *dz,floa
         else if(width==D) dx[a]=(float(dz[a])-sum*values[i])*s;
         else {
             int l=lag(j,layer);
-            if(l<=t && l<=r[t].position)dx[(t-l)*H+j]+=(float(dz[a])-sum*values[i])*s;
+            if(l<=t && l<=r[t].position)dx[(t-l)*(interleaved?D:H)+j]+=(float(dz[a])-sum*values[i])*s;
         }
     }
 }
 __global__ void dilate(const float *x,const BF *s,const BF *bias,float *u,float *gate){
     int i=blockIdx.x*blockDim.x+threadIdx.x,row=i/H,j=i%H;
     float g=tanhf(float(s[i])+float(bias[j]));
-    gate[i]=g;
+    if(gate)gate[i]=g;
     u[i]=x[row*D+j]*expf(S*g);
 }
 __global__ void dilate_back(const float *u,const float *gate,const float *du,float *dx,BF *ds) {
@@ -129,15 +129,18 @@ __global__ void dilate_back(const float *u,const float *gate,const float *du,flo
     ds[i]=BF(du[i]*u[i]*S*(1-g*g));
     dx[row*D+j]=du[i]*expf(S*g);
 }
-__global__ void split(const float *x,float *b) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    b[i]=x[(i/H)*D+H+i%H];
+__global__ void undo_translation(float *b,const BF *translation,const BF *bias) {
+    int i=blockIdx.x*BS+threadIdx.x;
+    b[i]-=T*(float(translation[i])+float(bias[i%H]));
 }
-__global__ void join(float *x,const float *b) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    x[(i/H)*D+H+i%H]=b[i];
+__global__ void undo_scale(float *x,const float *u,const float *b,const BF *scale,const BF *bias,float *gate){
+    int i=blockIdx.x*BS+threadIdx.x,j=i%H,t=i/H;
+    float g=tanhf(float(scale[i])+float(bias[j]));
+    gate[i]=g;
+    x[t*D+j]=u[i]*expf(-S*g);
+    x[t*D+H+j]=b[i];
 }
-template<bool reverse>
+template<bool reverse,bool interleaved=false>
 __global__ void oftb(const float *b,float *u,const BF *translation,const BF *bias,float *x,float *db,BF *dt) {
     __shared__ float data[D];
     constexpr float c=0.7071067811865475f;
@@ -149,7 +152,7 @@ __global__ void oftb(const float *b,float *u,const BF *translation,const BF *bia
         #pragma unroll
         for(int j=tid;j<H;j+=BS){
             int i=t*H+j;
-            float a=u[i], v=b[i]+T*(float(translation[i])+float(bias[j]));
+            float a=u[i], v=b[interleaved?t*D+j:i]+T*(float(translation[i])+float(bias[j]));
             data[j]=(a-v)*c;
             data[j+H]=(a+v)*c;
         }
@@ -193,8 +196,9 @@ __global__ void oftb(const float *b,float *u,const BF *translation,const BF *bia
             int i=t*H+j;
             float a=data[j],v1=data[j+H];
             u[i]=(a+v1)*c;
-            db[i]=(v1-a)*c;
-            dt[i]=BF(db[i]*T);
+            float grad=(v1-a)*c;
+            db[interleaved?t*D+j:i]=grad;
+            if(dt)dt[i]=BF(grad*T);
         }
     } else {
         #pragma unroll
@@ -243,12 +247,36 @@ __global__ void objective(const Record *r,BF *logits,Stats *stats,int rows,int *
             p[i]=BF(i<3?0.f:(expf(float(p[i])-mx)/den-float(i==y))*weight);
     }
 }
+__global__ void inverse_error(const Record *r,const BF *table,const float *recovered,float *error,int count){
+    float sum=0.f,energy=0.f;
+    for(int i=blockIdx.x*BS+threadIdx.x;i<count;i+=gridDim.x*BS){
+        int row=i/D,j=i%D,k=j/(D/4);
+        float expected=float(table[r[row].ids[0]*D+j]);
+        if(k)expected+=0.35f*float(table[r[row].ids[k]*D+j]);
+        float delta=expected-recovered[i];
+        sum+=delta*delta;
+        energy+=expected*expected;
+    }
+    sum=add(sum);
+    energy=add(energy);
+    if(!threadIdx.x){
+        atomicAdd(error,sum);
+        atomicAdd(error+1,energy);
+    }
+}
 __global__ void grad_norm(const float *g,float *total) {
     float norm=0;
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<N;i+=blockDim.x*gridDim.x)norm+=g[i]*g[i];
     norm=add(norm);
+#ifdef JAIDE_GRADIENT_CHECK
     if(!threadIdx.x)atomicAdd(total,norm);
+#else
+    if(!threadIdx.x)total[blockIdx.x]=sqrtf(norm);
+#endif
 }
+constexpr int cross_count=(N-2*E)/2;
+constexpr int partial_count=8192;
+#ifdef JAIDE_GRADIENT_CHECK
 __global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float rate,float mc,float fc,float clip){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=N)return;
@@ -261,40 +289,77 @@ __global__ void optimize(float *w,BF *b,const float *g,float *m,float *f,float r
     float a=w[i]*(1.f-rate*0.05f)-lr*step;
     w[i]=a; b[i]=BF(a);
 }
+#include "../../tests/dense_fp8.cuh"
+#else
+#include "dense_sfd.cuh"
+#endif
 struct Model {
     int cap;
     bool training;
+#ifdef JAIDE_GRADIENT_CHECK
+    unique_ptr<Fp8Gemm> fp8;
+    bool reference=false;
+    int slots() const { return reference?L:1; }
+#else
+    unique_ptr<SfdEngine> sfd;
+    static constexpr int slots() { return 1; }
+#endif
+    int states() const { return slots()==1?1:L+1; }
     cublasHandle_t handle;
-    Buffer<float> w,g,m,f,x,u,gate,inv,dx,du,b,db,total;
+    Buffer<float> w,g,m,f,x,u,gate,inv,dx,du,b,total;
     Buffer<BF> weights,z,dz,aux,output,final_z;
     Buffer<Stats> stats;
     Buffer<Record> records;
     Buffer<int> best;
-    Model(int batch,bool train):cap(batch),training(train),
+    Model(int batch,bool train
+#ifdef JAIDE_GRADIENT_CHECK
+          ,bool baseline=false
+#endif
+    ):cap(batch),training(train),
+#ifdef JAIDE_GRADIENT_CHECK
+        reference(baseline),
+#endif
         w(train?N:0),g(train?N:0),m(train?N:0),f(train?N:0),
-        x(size_t(batch)*D*(train?L+1:2)),u(size_t(batch)*H*(train?L:1)),
-        gate(size_t(batch)*H*(train?L:1)),inv(batch*(train?2*L+1:3)),
-        dx(train?batch*D:0),du(train?batch*H:0),b(batch*H),db(train?batch*H:0),total(train?1:0),weights(N),
-        z(size_t(batch)*H*2*(train?L:1)),dz(train?batch*D:0),aux(batch*H),output(batch*V),
+        x(size_t(batch)*D*states()),u(size_t(batch)*H*slots()),
+        gate(train?size_t(batch)*H*slots():0),inv(batch*(2*slots()+1)),
+        dx(train?batch*D:0),du(train?batch*H:0),b(train?batch*H:0),total(train?partial_count+2:0),weights(N),
+        z(size_t(batch)*H*2*slots()),dz(train?max(batch*D,((batch+127)/128*128)*H):0),aux(((batch+127)/128*128)*H),output(batch*V),
         final_z(batch*D),stats(1),records(batch),best(batch) {
+#ifndef JAIDE_GRADIENT_CHECK
+        if(train)sfd=make_unique<SfdEngine>();
+#endif
         BLAS(cublasCreate(&handle));
     }
+#ifdef JAIDE_GRADIENT_CHECK
+    void enable_fp8(){fp8=make_unique<Fp8Gemm>((cap+127)/128*128);}
+#endif
     ~Model(){cublasDestroy(handle);}
     void start(){
         init<<<(N+BS-1)/BS,BS>>>(w,weights,m,f,42);
         GPU(cudaDeviceSynchronize());
     }
     void linear(BF *input,BF *matrix,BF *out,int n,int k,int o) {
+#ifdef JAIDE_GRADIENT_CHECK
+        if(fp8 && o==H && k==H){fp8->multiply(matrix,input,out,n,0);return;}
+#endif
         float a=1,beta=0;
         BLAS(cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,o,n,k,&a,matrix,CUDA_R_16BF,k,
             input,CUDA_R_16BF,k,&beta,out,CUDA_R_16BF,o,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     void backward(BF *input,BF *dy,int offset,int n,int k,int o) {
         float a=1,beta=0;
-        BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
-            dy,CUDA_R_16BF,o,&beta,dz.p,CUDA_R_16BF,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,k,o,n,&a,input,CUDA_R_16BF,k,
-            dy,CUDA_R_16BF,o,&beta,g.p+offset,CUDA_R_32F,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+#ifdef JAIDE_GRADIENT_CHECK
+        if(fp8 && o==H && k==H){
+            fp8->multiply(weights.p+offset,dy,dz.p,n,1);
+            fp8->multiply(input,dy,g.p+offset,n,2);
+        } else
+#endif
+        {
+            BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,k,n,o,&a,weights.p+offset,CUDA_R_16BF,k,
+                dy,CUDA_R_16BF,o,&beta,dz.p,CUDA_R_16BF,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            BLAS(cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_T,k,o,n,&a,input,CUDA_R_16BF,k,
+                dy,CUDA_R_16BF,o,&beta,g.p+offset,CUDA_R_32F,k,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
         if(o==H) {
             GPU(cudaMemsetAsync(g.p+offset+P,0,H*sizeof(float)));
             bias_grad<<<dim3(H/BS,32),BS>>>(dy,g.p+offset+P,n);
@@ -308,21 +373,31 @@ struct Model {
         int blocks=int(h)/BS;
         for(int l=0;l<L;l++) {
             int offset=2*E+2*l*M;
-            int slot=training?l:0;
-            float *cur=x.p+2*(training?l:l%2)*h,*next=x.p+2*(training?l+1:(l+1)%2)*h;
+            int slot=l%slots();
+            float *cur=x.p+2*(l%states())*h,*next=x.p+2*((l+1)%states())*h;
             float *a=u.p+slot*h,*iv=inv.p+2*slot*n;
             BF *key=z.p+2*slot*h;
-            split<<<blocks,BS>>>(cur,b);
-            norm<H,false><<<n,BS>>>(records,b,key,iv,nullptr,nullptr,n,l);
+            norm<H,false,true><<<n,BS>>>(records,cur+H,key,iv,nullptr,nullptr,n,l);
             linear(key,weights.p+offset,aux,n,H,H);
-            dilate<<<blocks,BS>>>(cur,aux,weights.p+offset+P,a,gate.p+slot*h);
+            dilate<<<blocks,BS>>>(cur,aux,weights.p+offset+P,a,slots()>1?gate.p+slot*h:nullptr);
             norm<H,false><<<n,BS>>>(records,a,key+h,iv+n,nullptr,nullptr,n,l);
             linear(key+h,weights.p+offset+M,aux,n,H,H);
-            oftb<false><<<n,BS>>>(b,a,aux,weights.p+offset+M+P,next,nullptr,nullptr);
+            oftb<false,true><<<n,BS>>>(cur+H,a,aux,weights.p+offset+M+P,next,nullptr,nullptr);
         }
-        norm<D,false><<<n,BS>>>(records,x.p+2*(training?L:L%2)*h,final_z,inv.p+2*(training?L:1)*n,nullptr,nullptr,n,0);
+        norm<D,false><<<n,BS>>>(records,x.p+2*(L%states())*h,final_z,inv.p+2*slots()*n,nullptr,nullptr,n,0);
         linear(final_z,weights.p+E,output,n,D,V);
         GPU(cudaGetLastError());
+    }
+    void reconstruct(int n,int l,float *state,float *previous) {
+        size_t h=size_t(n)*H;
+        int offset=2*E+2*l*M;
+        oftb<true><<<n,BS>>>(nullptr,u,nullptr,nullptr,state,b,nullptr);
+        norm<H,false><<<n,BS>>>(records,u,z.p+h,inv.p+n,nullptr,nullptr,n,l);
+        linear(z.p+h,weights.p+offset+M,aux,n,H,H);
+        undo_translation<<<h/BS,BS>>>(b,aux,weights.p+offset+M+P);
+        norm<H,false><<<n,BS>>>(records,b,z,inv,nullptr,nullptr,n,l);
+        linear(z,weights.p+offset,aux,n,H,H);
+        undo_scale<<<h/BS,BS>>>(previous,u,b,aux,weights.p+offset+P,gate);
     }
     Stats batch(const Record *src,int n,int step,float lr,int *pred=nullptr,float *losses=nullptr) {
         if(!training && !pred)throw runtime_error("training buffers unavailable");
@@ -334,35 +409,50 @@ struct Model {
             const size_t h=size_t(n)*H;
             const int blocks=int(h)/BS;
             backward(final_z,output,E,n,D,V);
-            norm<D,true><<<n,BS>>>(records,nullptr,final_z,inv.p+2*L*n,dz,dx,n,0);
+            norm<D,true><<<n,BS>>>(records,nullptr,final_z,inv.p+2*slots()*n,dz,dx,n,0);
             for(int l=L-1;l>=0;l--) {
                 int offset=2*E+2*l*M;
-                float *iv=inv.p+2*l*n;
-                BF *key=z.p+2*l*h;
-                oftb<true><<<n,BS>>>(nullptr,du,nullptr,nullptr,dx,db,aux);
+                const int slot=l%slots();
+                if(slots()==1)reconstruct(n,l,x.p,x.p);
+                float *iv=inv.p+2*slot*n;
+                BF *key=z.p+2*slot*h;
+                oftb<true,true><<<n,BS>>>(nullptr,du,nullptr,nullptr,dx,dx.p+H,aux);
                 backward(key+h,aux,offset+M,n,H,H);
                 norm<H,true><<<n,BS>>>(records,nullptr,key+h,iv+n,dz,du,n,l);
-                dilate_back<<<blocks,BS>>>(u.p+l*h,gate.p+l*h,du,dx,aux);
+                dilate_back<<<blocks,BS>>>(u.p+slot*h,gate.p+slot*h,du,dx,aux);
                 backward(key,aux,offset,n,H,H);
-                norm<H,true><<<n,BS>>>(records,nullptr,key,iv,dz,db,n,l);
-                join<<<blocks,BS>>>(dx,db);
+                norm<H,true,true><<<n,BS>>>(records,nullptr,key,iv,dz,dx.p+H,n,l);
             }
             GPU(cudaMemsetAsync(g.p,0,E*sizeof(float)));
             embed<true><<<n*D/BS,BS>>>(records,nullptr,dx,g);
+            bool inspect=step<=5 || step%50==0;
+            if(inspect){
+                GPU(cudaMemsetAsync(total.p+partial_count,0,2*sizeof(float)));
+                inverse_error<<<partial_count,BS>>>(records,weights,x,total.p+partial_count,n*D);
+                float metrics[2];
+                GPU(cudaMemcpy(metrics,total.p+partial_count,sizeof(metrics),cudaMemcpyDeviceToHost));
+                last_error=sqrtf(metrics[0]/metrics[1]);
+                if(!isfinite(last_error))throw runtime_error("invalid reconstruction");
+            }
+#ifdef JAIDE_GRADIENT_CHECK
             GPU(cudaMemsetAsync(total.p,0,sizeof(float)));
-            grad_norm<<<8192,BS>>>(g,total);
+            grad_norm<<<partial_count,BS>>>(g,total);
             float norm2;
             GPU(cudaMemcpy(&norm2,total.p,sizeof(float),cudaMemcpyDeviceToHost));
             if(!isfinite(norm2) || norm2<=0) throw runtime_error("invalid gradient norm");
             last_norm=sqrtf(norm2);
-            optimize<<<(N+BS-1)/BS,BS>>>(w,weights,g,m,f,lr,1.f/(1.f-powf(.9f,step)),1.f/(1.f-powf(.98f,step)),min(1.f,1.f/last_norm));
+            if(lr>0)optimize<<<(N+BS-1)/BS,BS>>>(w,weights,g,m,f,lr,1.f/(1.f-powf(.9f,step)),1.f/(1.f-powf(.98f,step)),min(1.f,1.f/last_norm));
+#else
+            grad_norm<<<partial_count,BS>>>(g,total);
+            last_norm=sfd->step(total,w,g,m,f,weights,lr,step);
+#endif
         } else GPU(cudaMemcpy(pred,best.p,n*sizeof(int),cudaMemcpyDeviceToHost));
         Stats result;
         GPU(cudaMemcpy(&result,stats.p,sizeof(result),cudaMemcpyDeviceToHost));
         if(!isfinite(result.loss))throw runtime_error("nonfinite cross entropy");
         return result;
     }
-    float last_norm=0;
+    float last_norm=0,last_error=0;
     struct Header {
         char magic[8]={'J','A','I','D','E','D','0','1'};
         uint32_t width=D,layers=L,vocab=V,parameters=N;
@@ -376,7 +466,9 @@ struct Model {
         input.read((char*)&header,sizeof(Header));
         bool packed=memcmp(header.magic,"JAIDEB01",8)==0;
         size_t bytes=sizeof(Header)+size_t(N)*(packed?sizeof(BF):3*sizeof(float));
-        if((!packed && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D ||
+        bool block=memcmp(header.magic,"JAIDES01",8)==0;
+        if(block)bytes+=size_t(cross_count)*sizeof(float);
+        if((!packed && !block && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D ||
            header.layers!=L || header.vocab!=V || header.parameters!=N || filesystem::file_size(path)!=bytes)
             throw runtime_error("invalid inference weights");
         ofstream out;
@@ -419,24 +511,37 @@ struct Model {
         fstream file;
         file.exceptions(ios::badbit|ios::failbit);
         file.open(temp,ios::binary|(save?ios::out|ios::trunc:ios::in));
-        if(save)file.write((char*)&header,sizeof(Header));
-        else {
-            file.read((char*)&header,sizeof(Header));
-            if(memcmp(header.magic,"JAIDED01",8)!=0 || header.width!=D || header.layers!=L || header.vocab!=V ||
-               header.parameters!=N || filesystem::file_size(path)!=sizeof(Header)+3ull*N*sizeof(float))
+        if(save){
+#ifndef JAIDE_GRADIENT_CHECK
+            memcpy(header.magic,"JAIDES01",8);
+#endif
+            file.write((char*)&header,sizeof(Header));
+        }else file.read((char*)&header,sizeof(Header));
+        bool block=memcmp(header.magic,"JAIDES01",8)==0;
+        if(!save){
+            size_t bytes=sizeof(Header)+(3ull*N+(block?cross_count:0))*sizeof(float);
+            if((!block && memcmp(header.magic,"JAIDED01",8)!=0) || header.width!=D ||
+               header.layers!=L || header.vocab!=V || header.parameters!=N || filesystem::file_size(path)!=bytes)
                 throw runtime_error("incompatible dense checkpoint");
         }
         vector<float> host(1<<24);
-        for(float *param:{w.p,m.p,f.p})for(size_t i=0;i<N;i+=host.size()) {
-            size_t bytes=min(size_t(N)-i,host.size())*sizeof(float);
-            if(save){
-                GPU(cudaMemcpy(host.data(),param+i,bytes,cudaMemcpyDeviceToHost));
-                file.write((char*)host.data(),bytes);
-            } else {
-                file.read((char*)host.data(),bytes);
-                GPU(cudaMemcpy(param+i,host.data(),bytes,cudaMemcpyHostToDevice));
+        auto transfer=[&](float *param,size_t count){
+            for(size_t i=0;i<count;i+=host.size()){
+                size_t bytes=min(count-i,host.size())*sizeof(float);
+                if(save){
+                    GPU(cudaMemcpy(host.data(),param+i,bytes,cudaMemcpyDeviceToHost));
+                    file.write((char*)host.data(),bytes);
+                } else {
+                    file.read((char*)host.data(),bytes);
+                    GPU(cudaMemcpy(param+i,host.data(),bytes,cudaMemcpyHostToDevice));
+                }
             }
-        }
+        };
+        for(float *param:{w.p,m.p,f.p})transfer(param,N);
+#ifndef JAIDE_GRADIENT_CHECK
+        if(block)transfer(sfd->cross,cross_count);
+        else GPU(cudaMemset(sfd->cross.p,0,size_t(cross_count)*sizeof(float)));
+#endif
         file.close();
         if(save)filesystem::rename(temp,path);
         else castw<<<(N+BS-1)/BS,BS>>>(w,weights,N);
@@ -511,7 +616,7 @@ int main(int argc,char **argv)try {
     if(argc<4)throw runtime_error("expected mode, capacity, checkpoint");
     string mode=argv[1],path=argv[3];
     int batch=stoi(argv[2]);
-    if(batch<1 || batch>32768)throw runtime_error("invalid batch");
+    if(batch<1 || batch>65536)throw runtime_error("invalid batch");
     const bool adapt=mode=="adapt";
     Model net(batch,mode=="train" || mode=="resume" || adapt);
     Model::Header h;
@@ -550,6 +655,9 @@ int main(int argc,char **argv)try {
         h.tokens=data.size();
     }
     cout<<"JAIDE dense_affine parameters="<<N<<" RSF="<<2*L*M<<" vocab="<<V<<" width="<<D<<" layers="<<L<<" batch_cap="<<batch<<endl;
+#ifndef JAIDE_GRADIENT_CHECK
+    cout<<"optimizer=SFD block_pairs="<<cross_count<<" gradient_norm=Zig.Tensor backend=Futhark.CUDA activation_slots=1"<<endl;
+#endif
     auto start=Clock::now(),last=start;
     double sum=0,hits=0,answers=0,nll=0;
     size_t tokens=0;
@@ -562,7 +670,7 @@ int main(int argc,char **argv)try {
         sum+=s.loss;hits+=s.correct;answers+=s.answers;nll+=s.answer_loss;tokens+=n;
         if(h.step<=5 || h.step%50==0 || h.position==data.size()){
             double dt=elapsed(last);
-            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" grad_norm="<<net.last_norm<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
+            cout<<"step="<<h.step<<" tokens="<<h.position<<" fraction="<<double(h.position)/h.tokens<<" loss="<<sum/tokens<<" answer_nll="<<nll/max(1.,answers)<<" answer_top1="<<hits/max(1.,answers)<<" grad_norm="<<net.last_norm<<" last_input_rel_l2="<<net.last_error<<" lr="<<lr<<" tok_s="<<long(tokens/dt)<<" seconds="<<elapsed(start)<<endl;
             tokens=0;sum=hits=answers=nll=0;last=Clock::now();
         }
         if((interval>0 && h.step%interval==0) || h.position==h.tokens){

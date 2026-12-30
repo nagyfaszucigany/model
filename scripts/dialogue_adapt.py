@@ -175,10 +175,9 @@ def main(folder: str = "results"):
     timeout=1800,
     scaledown_window=2,
 )
-def train():
+def train(sha: str):
     import shutil
 
-    sha = hashlib.sha256(Path("/code/rsf_dialogue.cu").read_bytes()).hexdigest()
     exe = data / ("rsf-" + sha[:16])
     parent = data / "dense-01"
     folder = data / "dense-chat-01"
@@ -238,4 +237,6 @@ def train():
 
 @app.local_entrypoint()
 def fit():
-    train.remote()
+    from dense_build import source_id
+
+    train.remote(source_id())

@@ -36,9 +36,24 @@ Each of the 22 RSF layers maps an 8,192-dimensional state through two 4,096 by 4
 | Vocabulary projection | 134,217,728 |
 | Total | 1,006,813,184 |
 
-The model predicts the next token using a 16,384-entry vocabulary with three reserved outputs masked. Gradient weights are 0.35 on prompts and 1 on assistant positions including EOS. The log reports unweighted cross-entropy and separate assistant statistics. Training uses BF16 matrix operands, FP32 accumulation, saved activations, global gradient clipping at 1, and bias-corrected first and diagonal second moments with decoupled weight decay. This training mode uses a vocabulary projection and stores intermediate activations for backpropagation. It has different compute and memory costs from the earlier reversible training mode.
+The model predicts the next token using a 16,384-entry vocabulary with three reserved outputs masked. Gradient weights are 0.35 on prompts and 1 on assistant positions including EOS. The log reports unweighted cross-entropy and separate assistant statistics. The published dense-01 and dense-chat-01 runs used BF16 matrix operands, FP32 accumulation, saved activations, global gradient clipping at 1, and bias-corrected first and diagonal second moments with decoupled weight decay.
 
-## Reproduce the training run
+## Reversible SFD training
+
+Build with Zig 0.14.1 and Futhark 0.30.1 on PATH. The Modal build links their outputs with CUDA 12.8. The training binary retains one RSF state and reuses layer scratch during inversion. Activation storage is independent of layer count at fixed batch and width. Weights, gradients, Fisher statistics, vocabulary logits and workspace still consume memory. BF16 reconstruction is approximate.
+
+The CUDA reduction sends 8,192 partial norms to Zig Tensor.normL2 for global clipping. Futhark CUDA updates adjacent pairs within each dense matrix row and within each bias vector using the shared 2 by 2 SFD Fisher inverse. The block learning rate is scaled by the square root of damping. Embeddings and the output projection use diagonal updates. Matrix products use BF16 cuBLAS. The new JAIDES01 checkpoint adds 369,188,864 FP32 cross terms. JAIDED01 initialization starts with zero cross terms. BF16 exports retain JAIDEB01. Resuming a run uses its recorded executable and batch capacity.
+
+Run these checks in the original Modal workspace after building the executable. The first uses the dense-01 checkpoint and compares gradients against a test-only implementation retaining all layers. FP8 is experimental and confined to this comparison. The second runs the new and original trainers on the same prefix of train.bin with a 16,384-position cap. It interrupts the new run after step 50, checks the checkpoint, resumes, evaluates both runs and verifies the two published BF16 exports against their stored predictions. Temporary checkpoints stay inside the container.
+
+```sh
+zig build test-dense-tensor -Doptimize=ReleaseSafe
+python src/tests/futhark_numerics.py
+python -m modal run scripts/modal_reversible_test.py
+python -m modal run scripts/modal_dense_smoke.py
+```
+
+## Train a new model
 
 The first two commands below provision an empty dialogue directory once. Skip them on a volume with prepared data. The selection uses the first user and assistant turns from [SmolTalk](https://huggingface.co/datasets/HuggingFaceTB/smoltalk/tree/5feaf2fd3ffca7c237fc38d1861bc30365d48ffa), drops system messages and deduplicates normalized questions with priority given to the official test split. Length filters keep 6–950 question characters and 2–2,200 answer characters. The shuffle seed is 351. The vocabulary uses up to 32 MiB of training records. Tokenization keeps questions and answers separate at the response boundary. Each training batch contains complete dialogues up to 16,384 positions.
 
