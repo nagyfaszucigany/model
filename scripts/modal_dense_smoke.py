@@ -32,6 +32,13 @@ def verify(executable):
     corpus.write_bytes(raw[:n])
     import struct
 
+    def report(line):
+        print(line, end="", flush=True)
+        if line.startswith("step=50 "):
+            subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv"], check=True
+            )
+
     path = Path("/root/sample.ckpt")
     for binary in [exe, data / "rsf-5c1c2eae3420035b"]:
         print(binary, flush=True)
@@ -41,7 +48,7 @@ def verify(executable):
                 args[:-1] + ["50"], stdout=subprocess.PIPE, text=True
             ) as proc:
                 for line in proc.stdout:
-                    print(line, end="", flush=True)
+                    report(line)
                     if line.startswith("saved=50 "):
                         proc.terminate()
                         break
@@ -65,7 +72,11 @@ def verify(executable):
                 if not any(ck.read(65536)):
                     raise ValueError("empty cross terms")
             args[1] = "resume"
-        subprocess.run(args, check=True)
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as proc:
+            for line in proc.stdout:
+                report(line)
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, args)
         subprocess.run(
             [binary, "eval", "8192", path, data / "test.bin", pred], check=True
         )

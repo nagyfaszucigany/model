@@ -10,6 +10,7 @@ Build the encoder for the container CPU. Use the same Modal workspace that owns 
 uv sync --extra evaluation
 . .venv/bin/activate
 zig build dialogue vocab-train -Dcpu=x86_64_v3 -Doptimize=ReleaseSafe
+python -m modal run scripts/modal_dense.py
 python -m modal run scripts/jaide_dense_chat.py --name dense-01 --question "What is the capital of France?" --temperature 0 --limit 96
 ```
 
@@ -42,16 +43,31 @@ The model predicts the next token using a 16,384-entry vocabulary with three res
 
 Build with Zig 0.14.1 and Futhark 0.30.1 on PATH. The Modal build links their outputs with CUDA 12.8. The training binary retains one RSF state and reuses layer scratch during inversion. Activation storage is independent of layer count at fixed batch and width. Weights, gradients, Fisher statistics, vocabulary logits and workspace still consume memory. BF16 reconstruction is approximate.
 
-The CUDA reduction sends 8,192 partial norms to Zig Tensor.normL2 for global clipping. Futhark CUDA updates adjacent pairs within each dense matrix row and within each bias vector using the shared 2 by 2 SFD Fisher inverse. The block learning rate is scaled by the square root of damping. Embeddings and the output projection use diagonal updates. Matrix products use BF16 cuBLAS. The new JAIDES01 checkpoint adds 369,188,864 FP32 cross terms. JAIDED01 initialization starts with zero cross terms. BF16 exports retain JAIDEB01. Resuming a run uses its recorded executable and batch capacity.
+The CUDA reduction sends 8,192 partial norms to Zig Tensor.normL2 for global clipping. Futhark CUDA updates adjacent pairs within each dense matrix row and within each bias vector using the shared 2 by 2 SFD Fisher inverse. The block learning rate is scaled by eight times the square root of damping. Embeddings and the output projection use diagonal updates. Matrix products use BF16 cuBLAS. The new JAIDES01 checkpoint adds 369,188,864 FP32 cross terms. JAIDED01 initialization starts with zero cross terms. BF16 exports retain JAIDEB01. Resuming a run uses its recorded executable and batch capacity.
 
 Run these checks in the original Modal workspace after building the executable. The first uses the dense-01 checkpoint and compares gradients against a test-only implementation retaining all layers. FP8 is experimental and confined to this comparison. The second runs the new and original trainers on the same prefix of train.bin with a 16,384-position cap. It interrupts the new run after step 50, checks the checkpoint, resumes, evaluates both runs and verifies the two published BF16 exports against their stored predictions. Temporary checkpoints stay inside the container.
 
 ```sh
 zig build test-dense-tensor -Doptimize=ReleaseSafe
-python src/tests/futhark_numerics.py
+zig build test-futhark-numerics
 python -m modal run scripts/modal_reversible_test.py
 python -m modal run scripts/modal_dense_smoke.py
 ```
+
+### Reversible gradient check
+
+With the dense-01 weights on three SmolTalk batches, the BF16 full-gradient relative L2 errors were 0.2381%, 0.2453% and 0.2792%. Minimum gradient cosine similarity was 0.9999964. Reconstructed input errors ranged from 1.05% to 1.06%. The experimental FP8 path gave 2.89–3.29% gradient error. At 16,384 positions, the isolated comparison allocated 50.55 GB with saved states and 21.82 GB with reconstruction. These allocation figures exclude the new SFD cross terms and Futhark temporaries.
+
+### Short B200 comparison
+
+Both 1,006,813,184-parameter runs started from seed 42 and used 2,475 dialogues (1,048,538 positions, 66 steps). The table shows throughput over steps 6–50, device memory sampled with nvidia-smi at step 50, and next-token scores over 309,947 held-out assistant positions after step 66. The reversible run resumed from step 50. Its first step took 15.72 seconds including startup. The original took 0.70 seconds.
+
+| Executable | Positions/s | Device MiB | Assistant NLL | Top 1 | Top 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original 5c1c2eae3420035b | 134,993 | 49,204 | 5.28147 | 28.6162% | 45.0064% |
+| Reversible SFD 701b7977c274650e | 93,481 | 28,738 | 5.30355 | 27.8444% | 44.3515% |
+
+The initial block scale of one times the square root of damping gave 22.9407% top 1. The factor of eight was selected after inspecting that result, so this split served as validation. Performance across a full run remains unmeasured. Both published BF16 exports reproduced all 415,140 stored predictions each.
 
 ## Train a new model
 

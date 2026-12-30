@@ -425,7 +425,7 @@ struct Model {
             }
             GPU(cudaMemsetAsync(g.p,0,E*sizeof(float)));
             embed<true><<<n*D/BS,BS>>>(records,nullptr,dx,g);
-            bool inspect=step<=5 || step%50==0;
+            bool inspect=step<=5 || step%50==0 || last_error==0;
             if(inspect){
                 GPU(cudaMemsetAsync(total.p+partial_count,0,2*sizeof(float)));
                 inverse_error<<<partial_count,BS>>>(records,weights,x,total.p+partial_count,n*D);

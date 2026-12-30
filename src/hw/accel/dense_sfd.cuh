@@ -86,7 +86,7 @@ struct SfdEngine {
             update(w,g,mom,diag,nullptr,E,rate*10,index,p);
             update(w+E,g+E,mom+E,diag+E,nullptr,E,rate,index,p);
             for(int i=2*E;i<N;i+=8*M){
-                update(w+i,g+i,mom+i,diag+i,cross.p+(i-2*E)/2,min(8*M,N-i),rate*sqrtf(p.damping),index,p);
+                update(w+i,g+i,mom+i,diag+i,cross.p+(i-2*E)/2,min(8*M,N-i),rate*8.f*sqrtf(p.damping),index,p);
             }
             castw<<<(N+BS-1)/BS,BS>>>(w,weights,N);
             GPU(cudaGetLastError());
