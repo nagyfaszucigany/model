@@ -19,3 +19,10 @@ The batch 4 and 32 trials used a spectral normalization interval of 10. The larg
 - [Batch 4 and 32 logs](https://modal.com/apps/kollarsandor04/main/ap-SNdgY2XyGkydc9u4KefOuN)
 - [Batch 64, 96 and 128 logs](https://modal.com/apps/kollarsandor04/main/ap-fN0j2I9lpA9ICzMcxWqeK3)
 - [Original Futhark run](https://modal.com/apps/kollarsandor04/main/ap-YpbTm6qWrzZo79KUVjsxp2)
+
+## Embedding SFD and kernel variants
+
+Generating the FP16 embedding weights in the same Futhark kernel as the FP32 SFD update brought batch 128 to 59,081 tokens/s over the same 691,874 active tokens. The revised OFTB kernel reached about 103,800 tokens/s in an isolated kernel trial. Its relative gradient error against the Futhark reference was at most 1.23e-6 in the parity test. Combining both changes measured 54,243 tokens/s over the training window. Median step time was 768 ms, compared with 777 ms for the SFD-only change. The isolated kernel speed does not describe full training throughput.
+
+- [Combined Futhark embedding update](https://modal.com/apps/kollarsandor04/main/ap-IkvaY6QdmrQcZ3xPA5rGv1)
+- [Combined end-to-end measurement](https://modal.com/apps/kollarsandor04/main/ap-QrbdP4VYS7yrayJhIJgKXp)
