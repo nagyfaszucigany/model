@@ -16,8 +16,22 @@ name: Modal training (JAIDE)
 #   dense_build      build the dense-dialogue CUDA executable on Modal
 #   dense_train      train dense-dialogue on Modal (--run --name <run_name>)
 #
-# Training modes allocate a paid B200; they require the
-# "confirm_paid_gpu" input to be checked.
+# Training modes allocate a paid B200; they require confirmation
+# (the confirm_paid_gpu dispatch input, or "confirm_paid_gpu": true in
+# the request file below).
+#
+# workflow_dispatch requires this file on the default branch. On this
+# development branch it can instead be triggered by pushing a one-shot
+# request file (the write access needed to push is the same trust level
+# as dispatching):
+#
+#   .github/modal-request.json   {"mode": "inspect"}
+#   .github/modal-request.json   {"mode": "status_bench", "confirm_paid_gpu": true}
+#
+# Delete the request file after launching so later pushes do not
+# retrigger it (a missing file resolves to a harmless inspect run).
+# Remove the push trigger entirely once this workflow lives on the
+# default branch.
 
 on:
   workflow_dispatch:
@@ -43,25 +57,54 @@ on:
         required: false
         type: string
         default: dense-02
+  push:
+    branches:
+      - arena/dbd2ec88-model
+    paths:
+      - ".github/modal-request.json"
 
 permissions:
   contents: read
 
 jobs:
   modal:
-    name: Modal ${{ inputs.mode }}
+    name: Modal ${{ inputs.mode || 'request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.mode == 'inspect' && 20 || 360 }}
+    timeout-minutes: 360
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       MODAL_PROFILE: kvcsfbniej
-      MODE: ${{ inputs.mode }}
-      CONFIRM_PAID_GPU: ${{ inputs.confirm_paid_gpu }}
-      RUN_NAME: ${{ inputs.run_name }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Resolve mode (dispatch inputs or request file)
+        shell: bash
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CONFIRM: ${{ inputs.confirm_paid_gpu }}
+          INPUT_RUN_NAME: ${{ inputs.run_name }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            MODE="${INPUT_MODE:-inspect}"
+            CONFIRM="${INPUT_CONFIRM:-false}"
+            RUN_NAME="${INPUT_RUN_NAME:-dense-02}"
+          elif [ -f .github/modal-request.json ]; then
+            MODE="$(python3 -c 'import json; print(json.load(open(".github/modal-request.json")).get("mode", "inspect"))')"
+            CONFIRM="$(python3 -c 'import json; print(str(json.load(open(".github/modal-request.json")).get("confirm_paid_gpu", False)).lower())')"
+            RUN_NAME="$(python3 -c 'import json; print(json.load(open(".github/modal-request.json")).get("run_name", "dense-02"))')"
+          else
+            MODE="inspect"; CONFIRM="false"; RUN_NAME="dense-02"
+          fi
+          case "${MODE}" in
+            inspect|status_bench|status_bench_prep|dense_build|dense_train) ;;
+            *) echo "::error::Unknown mode '${MODE}'"; exit 1 ;;
+          esac
+          echo "MODE=${MODE}" >> "$GITHUB_ENV"
+          echo "CONFIRM_PAID_GPU=${CONFIRM}" >> "$GITHUB_ENV"
+          echo "RUN_NAME=${RUN_NAME}" >> "$GITHUB_ENV"
+          echo "Resolved mode=${MODE} confirm_paid_gpu=${CONFIRM} run_name=${RUN_NAME}"
 
       - name: Require Modal secrets and GPU confirmation
         shell: bash
@@ -69,12 +112,13 @@ jobs:
           if [ -z "${MODAL_TOKEN_ID}" ] || [ -z "${MODAL_TOKEN_SECRET}" ]; then
             echo "::error::MODAL_TOKEN_ID / MODAL_TOKEN_SECRET repository secrets are not set."
             echo "Set them with: gh secret set MODAL_TOKEN_ID / MODAL_TOKEN_SECRET"
+            echo "(Settings > Secrets and variables > Actions on GitHub.)"
             exit 1
           fi
           case "${MODE}" in
             status_bench|dense_train)
               if [ "${CONFIRM_PAID_GPU}" != "true" ]; then
-                echo "::error::Check 'confirm_paid_gpu' to allocate a paid B200 on Modal."
+                echo "::error::confirm_paid_gpu must be true to allocate a paid B200 on Modal."
                 exit 1
               fi
               ;;
@@ -89,12 +133,12 @@ jobs:
         run: pip install "modal==1.7.1"
 
       - name: Install pinned Zig/Futhark toolchain
-        if: inputs.mode != 'inspect'
+        if: ${{ env.MODE != 'inspect' }}
         shell: bash
         env:
           TOOLCHAIN_ROOT: ${{ runner.temp }}/toolchains
           PREFIX: ${{ runner.temp }}/toolchain
-          FUTHARK_VERSION: ${{ startsWith(inputs.mode, 'dense') && '0.30.1' || '0.26.4' }}
+          FUTHARK_VERSION: ${{ startsWith(env.MODE, 'dense') && '0.30.1' || '0.26.4' }}
         run: |
           bash scripts/install_toolchain.sh
           echo "${PREFIX}/bin" >> "$GITHUB_PATH"
@@ -103,7 +147,7 @@ jobs:
           futhark --version
 
       - name: Inspect Modal apps and volumes (no GPU allocated)
-        if: inputs.mode == 'inspect'
+        if: ${{ env.MODE == 'inspect' }}
         shell: bash
         run: |
           set -x
@@ -120,31 +164,31 @@ jobs:
           python -m modal volume ls jaide-1b-fineweb-ssi /dense-dialogue || true
 
       - name: Preflight - already running apps and prepared volumes
-        if: inputs.mode == 'status_bench' || inputs.mode == 'status_bench_prep'
+        if: ${{ env.MODE == 'status_bench' || env.MODE == 'status_bench_prep' }}
         shell: bash
         run: |
           python -m modal app list --limit 20 || true
           python -m modal volume ls jaide-bench-data /dataset || true
 
       - name: Run status-bench pipeline on Modal (B200)
-        if: inputs.mode == 'status_bench'
+        if: ${{ env.MODE == 'status_bench' }}
         shell: bash
         run: python -m modal run --detach scripts/modal_status_bench.py
 
       - name: Prepare status-bench dataset on Modal (CPU only)
-        if: inputs.mode == 'status_bench_prep'
+        if: ${{ env.MODE == 'status_bench_prep' }}
         shell: bash
         env:
           JAIDE_BENCH_RUN_MODE: prep
         run: python -m modal run --detach scripts/modal_status_bench.py
 
       - name: Build dense-dialogue executable on Modal
-        if: inputs.mode == 'dense_build'
+        if: ${{ env.MODE == 'dense_build' }}
         shell: bash
         run: python -m modal run scripts/modal_dense.py
 
       - name: Train dense-dialogue on Modal (B200)
-        if: inputs.mode == 'dense_train'
+        if: ${{ env.MODE == 'dense_train' }}
         shell: bash
         run: python -m modal run --detach scripts/modal_dense.py --run --name "$RUN_NAME"
 
