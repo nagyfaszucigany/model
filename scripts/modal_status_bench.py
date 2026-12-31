@@ -62,6 +62,7 @@ TOKENIZER_SOURCE_PATH = Path(
 )
 TRIPLE_WIDE = _setting("JAIDE_TRIPLE_WIDE", "0")
 GPU_SPEC = _setting("JAIDE_BENCH_GPU", "B200:1")
+CUDA_SM = _setting("JAIDE_BENCH_CUDA_SM", "")
 
 
 def _gpu_count_from_spec(spec: str) -> int:
@@ -222,6 +223,8 @@ def _safe_unlink(path: Path) -> None:
 def _source_fingerprint(root: Path = LOCAL_PROJECT_DIR) -> str:
     digest = hashlib.sha256()
     digest.update(b"zig-0.14.1;futhark-0.26.4;cuda-12.8.1;ReleaseSafe\n")
+    if CUDA_SM:
+        digest.update(f"cuda-sm={int(CUDA_SM)}\n".encode("ascii"))
     sources = [root / "build.zig", root / "build.zig.zon"]
     sources.extend(
         path for path in (root / "src").rglob("*")
@@ -1257,6 +1260,7 @@ def _build_gpu_binaries(project_dir: str, env: Dict[str, str]) -> Tuple[int, str
             "inference-server",
             "-Dgpu=true",
             "-Doptimize=ReleaseSafe",
+            *([f"-Dcuda-sm={int(CUDA_SM)}"] if CUDA_SM else []),
         ],
         cwd=project_dir,
         env=env,

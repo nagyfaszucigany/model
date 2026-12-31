@@ -6,6 +6,7 @@ const AccelConfig = struct {
     abi_check_c: std.Build.LazyPath,
     cflags: []const []const u8,
     cuda_prefix: []const u8,
+    cuda_sm: ?u16,
     gpu: bool,
     options: *std.Build.Step.Options,
     jaide: *std.Build.Module,
@@ -59,6 +60,9 @@ fn applyAccel(artifact: *std.Build.Step.Compile, cfg: AccelConfig, with_nccl: bo
         linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
         const b = artifact.step.owner;
         const compile = b.addSystemCommand(&.{ b.pathJoin(&.{ cfg.cuda_prefix, "bin", "nvcc" }), "-std=c++17", "-O3", "-arch=compute_80", "-code=compute_80", "-Xcompiler=-fPIC", "-Xcompiler=-fno-exceptions", "-c" });
+        if (cfg.cuda_sm) |sm| {
+            compile.addArgs(&.{ "-gencode", b.fmt("arch=compute_{d},code=sm_{d}", .{ sm, sm }) });
+        }
         compile.addPrefixedDirectoryArg("-I", cfg.include);
         compile.addFileArg(b.path("src/hw/accel/causal_wide.cu"));
         compile.addFileInput(b.path("src/hw/accel/triple_wide.cuh"));
@@ -75,6 +79,7 @@ pub fn build(b: *std.Build) void {
 
     const gpu_enabled = b.option(bool, "gpu", "Enable GPU/CUDA via the Futhark CUDA backend") orelse false;
     const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA toolkit installation prefix") orelse "/usr/local/cuda";
+    const cuda_sm = b.option(u16, "cuda-sm", "Also compile the CUDA kernels for this SM");
     const rtl_enabled = b.option(bool, "rtl", "Compile the Clash RTL modules and link the RTL simulator") orelse false;
     const skip_futhark = b.option(bool, "skip-futhark", "Use pre-generated Futhark libraries") orelse false;
     const futhark_dir = b.option([]const u8, "futhark-dir", "Directory containing pre-generated Futhark libraries") orelse b.getInstallPath(.prefix, "futhark");
@@ -142,6 +147,7 @@ pub fn build(b: *std.Build) void {
         .abi_check_c = b.path(accel_dir ++ "/futhark_abi_check.c"),
         .cflags = if (gpu_enabled) &gpu_cflags else &cpu_cflags,
         .cuda_prefix = cuda_prefix,
+        .cuda_sm = cuda_sm,
         .gpu = gpu_enabled,
         .options = build_options,
         .jaide = jaide_mod,
