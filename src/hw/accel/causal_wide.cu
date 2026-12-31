@@ -349,3 +349,4 @@ extern "C" int jaide_train_causal_wide(futhark_context *ctx, Result **out, futha
     return futhark_new_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(ctx,out,ds.value,dt.value,dx.value,
         float(result.loss),float(result.drift),float(result.ld/rows));
 }
+#include "triple_wide.cuh"

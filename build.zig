@@ -61,6 +61,7 @@ fn applyAccel(artifact: *std.Build.Step.Compile, cfg: AccelConfig, with_nccl: bo
         const compile = b.addSystemCommand(&.{ b.pathJoin(&.{ cfg.cuda_prefix, "bin", "nvcc" }), "-std=c++17", "-O3", "-arch=compute_80", "-code=compute_80", "-Xcompiler=-fPIC", "-Xcompiler=-fno-exceptions", "-c" });
         compile.addPrefixedDirectoryArg("-I", cfg.include);
         compile.addFileArg(b.path("src/hw/accel/causal_wide.cu"));
+        compile.addFileInput(b.path("src/hw/accel/triple_wide.cuh"));
         compile.addArg("-o");
         artifact.addObjectFile(compile.addOutputFileArg("causal_wide.o"));
     }

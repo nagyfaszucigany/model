@@ -2815,7 +2815,16 @@ pub const RSFAccelerator = struct {
             inputs.dim0 <= 64 and self.num_layers <= 1024 and self.diffusion_enabled and self.diffusion_radix == 1 and
             self.diffusion_stages == 15 and self.diffusion_block == self.model_dim and logdet_weight == 0 and
             reconstruction_alpha == 0 and grad_mean and std.mem.allEqual(usize, sequence_lengths, inputs.dim1);
-        const kernel = if (fast)
+        const triple = gpu_enabled and !self.causal_training and self.model_dim == 32768 and
+            inputs.dim0 <= 128 and inputs.dim1 <= 8192 and inputs.dim0 * inputs.dim1 <= 65536 and
+            self.num_layers % 2 == 0 and self.num_layers >= 2 and self.num_layers <= 1024 and
+            self.diffusion_enabled and self.diffusion_radix == 1 and self.diffusion_stages == 15 and
+            self.diffusion_block == self.model_dim and grad_mean and reconstruction_alpha > 0 and
+            std.mem.indexOfNone(usize, sequence_lengths, &.{0}) != null and
+            std.mem.eql(u8, std.posix.getenv("JAIDE_TRIPLE_WIDE") orelse "0", "1");
+        const kernel = if (triple)
+            @extern(@TypeOf(&futhark.futhark_entry_rsf_train_prediction), .{ .name = "jaide_triple_wide" })
+        else if (fast)
             @extern(@TypeOf(&futhark.futhark_entry_rsf_train_causal), .{ .name = "jaide_train_causal_wide" })
         else if (self.causal_training)
             &futhark.futhark_entry_rsf_train_causal
