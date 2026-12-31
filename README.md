@@ -131,6 +131,12 @@ gh workflow run modal-train.yml -f mode=inspect
 gh workflow run modal-train.yml -f mode=status_bench -f confirm_paid_gpu=true
 ```
 
+On a development branch, where `workflow_dispatch` is not available yet,
+pushing `.github/modal-request.json` triggers the same workflow on that
+branch, e.g. `{"mode": "inspect"}` or
+`{"mode": "status_bench", "confirm_paid_gpu": true}`. Delete that file
+after launching so later pushes do not retrigger it.
+
 The pinned local toolchain (Zig 0.14.1, Futhark 0.26.4 by default, or
 0.30.1 for the dense-dialogue bridge) can be installed with
 `bash scripts/install_toolchain.sh`; do not resolve the newest Futhark
