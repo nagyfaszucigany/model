@@ -1,0 +1,162 @@
+name: Modal training (JAIDE)
+
+# Launches the training on Modal from GitHub Actions. Use this when the
+# machine running the agent/CLI cannot reach api.modal.com directly
+# (the training itself always runs on Modal; this workflow is only the
+# launcher and streams the logs while the local entrypoint waits).
+#
+# Required repository secrets (never commit them):
+#   MODAL_TOKEN_ID, MODAL_TOKEN_SECRET
+#
+# Modes:
+#   inspect          list Modal apps/volumes only (no GPU is allocated)
+#   status_bench     full pipeline in scripts/modal_status_bench.py
+#                    (CPU prep on Modal, then B200 training + inference)
+#   status_bench_prep  CPU prep only (JAIDE_BENCH_RUN_MODE=prep)
+#   dense_build      build the dense-dialogue CUDA executable on Modal
+#   dense_train      train dense-dialogue on Modal (--run --name <run_name>)
+#
+# Training modes allocate a paid B200; they require the
+# "confirm_paid_gpu" input to be checked.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run on Modal"
+        required: true
+        type: choice
+        default: inspect
+        options:
+          - inspect
+          - status_bench
+          - status_bench_prep
+          - dense_build
+          - dense_train
+      confirm_paid_gpu:
+        description: "I understand this mode allocates a paid B200 GPU on Modal"
+        required: true
+        type: boolean
+        default: false
+      run_name:
+        description: "Run name for dense_train (ignored otherwise)"
+        required: false
+        type: string
+        default: dense-02
+
+permissions:
+  contents: read
+
+jobs:
+  modal:
+    name: Modal ${{ inputs.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.mode == 'inspect' && 20 || 360 }}
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      MODAL_PROFILE: kvcsfbniej
+      MODE: ${{ inputs.mode }}
+      CONFIRM_PAID_GPU: ${{ inputs.confirm_paid_gpu }}
+      RUN_NAME: ${{ inputs.run_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Require Modal secrets and GPU confirmation
+        shell: bash
+        run: |
+          if [ -z "${MODAL_TOKEN_ID}" ] || [ -z "${MODAL_TOKEN_SECRET}" ]; then
+            echo "::error::MODAL_TOKEN_ID / MODAL_TOKEN_SECRET repository secrets are not set."
+            echo "Set them with: gh secret set MODAL_TOKEN_ID / MODAL_TOKEN_SECRET"
+            exit 1
+          fi
+          case "${MODE}" in
+            status_bench|dense_train)
+              if [ "${CONFIRM_PAID_GPU}" != "true" ]; then
+                echo "::error::Check 'confirm_paid_gpu' to allocate a paid B200 on Modal."
+                exit 1
+              fi
+              ;;
+          esac
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Modal CLI
+        run: pip install "modal==1.7.1"
+
+      - name: Install pinned Zig/Futhark toolchain
+        if: inputs.mode != 'inspect'
+        shell: bash
+        env:
+          TOOLCHAIN_ROOT: ${{ runner.temp }}/toolchains
+          PREFIX: ${{ runner.temp }}/toolchain
+          FUTHARK_VERSION: ${{ startsWith(inputs.mode, 'dense') && '0.30.1' || '0.26.4' }}
+        run: |
+          bash scripts/install_toolchain.sh
+          echo "${PREFIX}/bin" >> "$GITHUB_PATH"
+          export PATH="${PREFIX}/bin:$PATH"
+          zig version
+          futhark --version
+
+      - name: Inspect Modal apps and volumes (no GPU allocated)
+        if: inputs.mode == 'inspect'
+        shell: bash
+        run: |
+          set -x
+          python -m modal token info || true
+          python -m modal app list --limit 20 || true
+          python -m modal volume list || true
+          for vol in jaide-bench-data jaide-bench-checkpoints jaide-bench-build jaide-bench-reports jaide-1b-fineweb-ssi; do
+            echo "=== ${vol} / ==="
+            python -m modal volume ls "$vol" / || true
+          done
+          echo "=== jaide-bench-data /dataset ==="
+          python -m modal volume ls jaide-bench-data /dataset || true
+          echo "=== jaide-1b-fineweb-ssi /dense-dialogue ==="
+          python -m modal volume ls jaide-1b-fineweb-ssi /dense-dialogue || true
+
+      - name: Preflight - already running apps and prepared volumes
+        if: inputs.mode == 'status_bench' || inputs.mode == 'status_bench_prep'
+        shell: bash
+        run: |
+          python -m modal app list --limit 20 || true
+          python -m modal volume ls jaide-bench-data /dataset || true
+
+      - name: Run status-bench pipeline on Modal (B200)
+        if: inputs.mode == 'status_bench'
+        shell: bash
+        run: python -m modal run --detach scripts/modal_status_bench.py
+
+      - name: Prepare status-bench dataset on Modal (CPU only)
+        if: inputs.mode == 'status_bench_prep'
+        shell: bash
+        env:
+          JAIDE_BENCH_RUN_MODE: prep
+        run: python -m modal run --detach scripts/modal_status_bench.py
+
+      - name: Build dense-dialogue executable on Modal
+        if: inputs.mode == 'dense_build'
+        shell: bash
+        run: python -m modal run scripts/modal_dense.py
+
+      - name: Train dense-dialogue on Modal (B200)
+        if: inputs.mode == 'dense_train'
+        shell: bash
+        run: python -m modal run --detach scripts/modal_dense.py --run --name "$RUN_NAME"
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Modal mode: ${MODE}"
+            echo ""
+            echo "Track the app with:"
+            echo '  modal app list --limit 20'
+            echo '  modal app logs jaide-status-bench -f        # status_bench'
+            echo '  modal app logs jaide-dense-dialogue -f      # dense modes'
+          } >> "$GITHUB_STEP_SUMMARY"

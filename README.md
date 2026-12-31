@@ -107,6 +107,35 @@ uv sync --locked
 uv run --locked modal run scripts/modal_status_bench.py
 ```
 
+For a long run started from a terminal that may close, detach the local
+entrypoint (the Modal app keeps running; follow it with
+`modal app logs jaide-status-bench -f`):
+
+```sh
+uv run --locked modal run --detach scripts/modal_status_bench.py
+```
+
+The Modal CLI is authenticated with `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET`
+environment variables (or a profile in `~/.modal.toml`); never commit those
+values. When the launching machine cannot reach `api.modal.com` directly,
+`.github/workflows/modal-train.yml` is the launcher instead: it runs the
+same entrypoint from a GitHub Actions runner. Add the two token values as
+repository secrets, then dispatch it (`mode=inspect` only lists apps and
+volumes and allocates no GPU; `mode=status_bench` starts the pipeline
+above on a B200):
+
+```sh
+gh secret set MODAL_TOKEN_ID
+gh secret set MODAL_TOKEN_SECRET
+gh workflow run modal-train.yml -f mode=inspect
+gh workflow run modal-train.yml -f mode=status_bench -f confirm_paid_gpu=true
+```
+
+The pinned local toolchain (Zig 0.14.1, Futhark 0.26.4 by default, or
+0.30.1 for the dense-dialogue bridge) can be installed with
+`bash scripts/install_toolchain.sh`; do not resolve the newest Futhark
+release, because the trainers pin the versions above.
+
 The CPU phase (`prepare_cpu`) is responsible for everything that does not need a
 GPU: it builds the vocabulary when the checkpoint volume does not have one,
 imports or reformats an existing vocabulary, reuses a token dataset only when it
