@@ -2205,6 +2205,21 @@ pub const FusedStepResult = struct {
         owner.release();
     }
 
+    pub fn gradientFactorDevice(self: *Self, embedding: *EmbeddingAccelerator, limit: f32) AccelError!FutharkArray1DF32 {
+        const owner = self.owner orelse return AccelError.InvalidResourceState;
+        if (embedding.owner != owner) return AccelError.ContextMismatch;
+        owner.lock();
+        defer owner.unlock();
+        const handle = try owner.requireHandleUnlocked();
+        var out: ?*futhark.struct_futhark_f32_1d = null;
+        errdefer if (out) |array| {
+            _ = futhark.futhark_free_f32_1d(handle, array);
+        };
+        if (futhark.futhark_entry_gradient_factor_device(handle, &out, self.stack_gradient_s.arr, self.stack_gradient_t.arr, embedding.grad_weight.arr, limit) != 0 or out == null)
+            return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
+        return FutharkArray1DF32.adoptUnlocked(owner, out.?, 1);
+    }
+
     pub fn clipGlobal(self: *Self, embedding: *EmbeddingAccelerator, limit: f32) AccelError!void {
         const owner = self.owner orelse return AccelError.InvalidResourceState;
         if (embedding.owner != owner) return AccelError.ContextMismatch;
@@ -3038,7 +3053,24 @@ pub const RSFAccelerator = struct {
         trust_ratio: f32,
         weight_floor: f32,
     ) AccelError!void {
+        return self.stageUpdateWithFactor(previous, gradient_s, gradient_t, learning_rate, momentum_beta, fisher_gamma, epsilon, trust_ratio, weight_floor, null);
+    }
+
+    pub fn stageUpdateWithFactor(
+        self: *Self,
+        previous: *?Previous,
+        gradient_s: *FutharkArray3DF32,
+        gradient_t: *FutharkArray3DF32,
+        learning_rate: f32,
+        momentum_beta: f32,
+        fisher_gamma: f32,
+        epsilon: f32,
+        trust_ratio: f32,
+        weight_floor: f32,
+        factor: ?*const FutharkArray1DF32,
+    ) AccelError!void {
         const owner = try self.requireOwnerLive();
+        if (factor) |value| if (value.owner != owner or value.len != 1 or value.arr == null) return AccelError.ContextMismatch;
         try gradient_s.requireSameContext(&self.ctx);
         try gradient_t.requireSameContext(&self.ctx);
         if (!validateSFDHyperparameters(learning_rate, momentum_beta, fisher_gamma, epsilon, trust_ratio, weight_floor)) {
@@ -3073,41 +3105,77 @@ pub const RSFAccelerator = struct {
         const handle = try owner.requireHandleUnlocked();
 
         var tuple_s: ?*futhark.struct_futhark_opaque_tup3_stack_sfd = null;
-        const rc_s = futhark.futhark_entry_stack_update_sfd_block2x2_master(
-            handle,
-            &tuple_s,
-            master_s.arr,
-            gradient_s.arr,
-            momentum_s.arr,
-            fisher_s.arr,
-            learning_rate,
-            momentum_beta,
-            fisher_gamma,
-            next_step,
-            epsilon,
-            trust_ratio,
-            weight_floor,
-        );
+        const rc_s = if (factor) |value|
+            futhark.futhark_entry_stack_update_sfd_block2x2_device(
+                handle,
+                &tuple_s,
+                master_s.arr,
+                gradient_s.arr,
+                momentum_s.arr,
+                fisher_s.arr,
+                value.arr,
+                learning_rate,
+                momentum_beta,
+                fisher_gamma,
+                next_step,
+                epsilon,
+                trust_ratio,
+                weight_floor,
+            )
+        else
+            futhark.futhark_entry_stack_update_sfd_block2x2_master(
+                handle,
+                &tuple_s,
+                master_s.arr,
+                gradient_s.arr,
+                momentum_s.arr,
+                fisher_s.arr,
+                learning_rate,
+                momentum_beta,
+                fisher_gamma,
+                next_step,
+                epsilon,
+                trust_ratio,
+                weight_floor,
+            );
         if (rc_s != 0 or tuple_s == null) {
             if (tuple_s) |produced| freeStackSfdTupleUnlocked(owner, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkSFDUpdateFailed);
         }
         var tuple_t: ?*futhark.struct_futhark_opaque_tup3_stack_sfd = null;
-        const rc_t = futhark.futhark_entry_stack_update_sfd_block2x2_master(
-            handle,
-            &tuple_t,
-            master_t.arr,
-            gradient_t.arr,
-            momentum_t.arr,
-            fisher_t.arr,
-            learning_rate,
-            momentum_beta,
-            fisher_gamma,
-            next_step,
-            epsilon,
-            trust_ratio,
-            weight_floor,
-        );
+        const rc_t = if (factor) |value|
+            futhark.futhark_entry_stack_update_sfd_block2x2_device(
+                handle,
+                &tuple_t,
+                master_t.arr,
+                gradient_t.arr,
+                momentum_t.arr,
+                fisher_t.arr,
+                value.arr,
+                learning_rate,
+                momentum_beta,
+                fisher_gamma,
+                next_step,
+                epsilon,
+                trust_ratio,
+                weight_floor,
+            )
+        else
+            futhark.futhark_entry_stack_update_sfd_block2x2_master(
+                handle,
+                &tuple_t,
+                master_t.arr,
+                gradient_t.arr,
+                momentum_t.arr,
+                fisher_t.arr,
+                learning_rate,
+                momentum_beta,
+                fisher_gamma,
+                next_step,
+                epsilon,
+                trust_ratio,
+                weight_floor,
+            );
         if (rc_t != 0 or tuple_t == null) {
             if (tuple_t) |produced| freeStackSfdTupleUnlocked(owner, produced);
             freeStackSfdTupleUnlocked(owner, tuple_s.?);
@@ -4164,29 +4232,35 @@ pub const EmbeddingAccelerator = struct {
         return self.scratch_positions_buf[0..count];
     }
 
+    pub fn prepareContextAddresses(tokens: []const u32, seq: usize, vocab: usize, streaming: bool, output: []i64) AccelError!usize {
+        const order = context_embedding.order;
+        if (seq == 0 or tokens.len % seq != 0 or output.len != try checkedElementCount2(tokens.len, order))
+            return AccelError.InvalidDimensions;
+        if (streaming) {
+            return @import("../../core/stream_context.zig").encodeBatch(tokens, seq, vocab, output) catch |err| {
+                std.log.err("SSI ranker failed: {s}", .{@errorName(err)});
+                return AccelError.RetrievalFailed;
+            };
+        }
+        for (tokens, 0..) |token, i| {
+            if (token >= vocab) return AccelError.InvalidToken;
+            const prefix = tokens[i - i % seq .. i + 1];
+            for (context_embedding.rows(prefix, vocab), 0..) |row, block| {
+                output[i * order + block] = try checkedSigned(row * order + block);
+            }
+        }
+        return 0;
+    }
+
     fn convertTokensUnlocked(self: *Self, tokens: []const u32, sequence_length: usize) AccelError![]i64 {
         if (self.contextual) {
             const order = context_embedding.order;
-            if (self.dim % order != 0 or sequence_length == 0) return AccelError.InvalidDimensions;
+            if (self.dim % order != 0) return AccelError.InvalidDimensions;
             const target = try self.ensureScratchTokensUnlocked(try checkedElementCount2(tokens.len, order));
-            if (self.streaming) {
-                if (tokens.len % sequence_length != 0) return error.InvalidDimensions;
-                const hits = @import("../../core/stream_context.zig").encodeBatch(tokens, sequence_length, self.vocab_size, target) catch |err| {
-                    std.log.err("SSI ranker failed: {s}", .{@errorName(err)});
-                    return error.RetrievalFailed;
-                };
-                if (!self.reported_stream) {
-                    std.debug.print("[SSI] ranked history matched {d}/{d} input positions, segment=32, k=6\n", .{ hits, tokens.len });
-                    self.reported_stream = true;
-                }
-                return target;
-            }
-            for (tokens, 0..) |token, i| {
-                if (token >= self.vocab_size) return AccelError.InvalidToken;
-                const prefix = tokens[i - i % sequence_length .. i + 1];
-                for (context_embedding.rows(prefix, self.vocab_size), 0..) |row, block| {
-                    target[i * order + block] = try checkedSigned(row * order + block);
-                }
+            const hits = try prepareContextAddresses(tokens, sequence_length, self.vocab_size, self.streaming, target);
+            if (self.streaming and !self.reported_stream) {
+                std.debug.print("[SSI] ranked history matched {d}/{d} input positions, segment=32, k=6\n", .{ hits, tokens.len });
+                self.reported_stream = true;
             }
             return target;
         }
@@ -4215,7 +4289,7 @@ pub const EmbeddingAccelerator = struct {
         return target;
     }
 
-    fn addressesUnlocked(self: *Self, owner: *ContextOwner, tokens: []const u32, lengths: []const usize, seq: usize) AccelError!AddressBatch {
+    fn addressesUnlocked(self: *Self, owner: *ContextOwner, tokens: []const u32, lengths: []const usize, seq: usize, prepared: ?[]const i64) AccelError!AddressBatch {
         if (self.addresses) |*cached| {
             if (cached.sequence == seq and cached.contextual == self.contextual and cached.streaming == self.streaming and
                 std.mem.eql(u32, self.address_tokens.items, tokens) and std.mem.eql(usize, self.address_lengths.items, lengths))
@@ -4226,7 +4300,11 @@ pub const EmbeddingAccelerator = struct {
         }
         self.address_tokens.ensureTotalCapacity(self.allocator, tokens.len) catch return AccelError.AllocationFailed;
         self.address_lengths.ensureTotalCapacity(self.allocator, lengths.len) catch return AccelError.AllocationFailed;
-        const token_i64s = try self.convertTokensUnlocked(tokens, seq);
+        const token_i64s = if (prepared) |indices| cached_indices: {
+            if (!self.contextual or indices.len != try checkedElementCount2(tokens.len, context_embedding.order))
+                return AccelError.InvalidDimensions;
+            break :cached_indices indices;
+        } else try self.convertTokensUnlocked(tokens, seq);
         const lengths_i64 = try self.convertLengthsUnlocked(lengths, seq);
         var token_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, token_i64s);
         errdefer token_array.deinitUnlocked();
@@ -4245,6 +4323,16 @@ pub const EmbeddingAccelerator = struct {
         sequence_lengths: []const usize,
         sequence_length: usize,
     ) AccelError!FutharkArray3DF16 {
+        return self.forwardPreparedPadded(tokens, sequence_lengths, sequence_length, null);
+    }
+
+    pub fn forwardPreparedPadded(
+        self: *Self,
+        tokens: []const u32,
+        sequence_lengths: []const usize,
+        sequence_length: usize,
+        prepared: ?[]const i64,
+    ) AccelError!FutharkArray3DF16 {
         const owner = try self.requireOwnerLive();
         if (sequence_lengths.len == 0 or sequence_length == 0) return AccelError.InvalidDimensions;
         const batch = sequence_lengths.len;
@@ -4254,7 +4342,7 @@ pub const EmbeddingAccelerator = struct {
         defer owner.unlock();
         try self.checkInvariantsWithOwnerUnlocked(owner);
 
-        const addresses = try self.addressesUnlocked(owner, tokens, sequence_lengths, sequence_length);
+        const addresses = try self.addressesUnlocked(owner, tokens, sequence_lengths, sequence_length, prepared);
         const handle = try owner.requireHandleUnlocked();
         var output: ?*futhark.struct_futhark_f16_3d = null;
         const rc = if (comptime gpu_enabled)
@@ -4300,7 +4388,7 @@ pub const EmbeddingAccelerator = struct {
         try self.checkInvariantsWithOwnerUnlocked(owner);
         try gradient_output.requireLiveUnlocked();
 
-        const addresses = try self.addressesUnlocked(owner, tokens, sequence_lengths, gradient_output.dim1);
+        const addresses = try self.addressesUnlocked(owner, tokens, sequence_lengths, gradient_output.dim1, null);
 
         const handle = try owner.requireHandleUnlocked();
         if (comptime gpu_enabled) {
@@ -4417,15 +4505,20 @@ pub const EmbeddingAccelerator = struct {
         master_weight: @FieldType(EmbeddingAccelerator, "master_weight"),
         momentum_state: @FieldType(EmbeddingAccelerator, "momentum_state"),
         fisher_state: @FieldType(EmbeddingAccelerator, "fisher_state"),
-        grad_weight: @FieldType(EmbeddingAccelerator, "grad_weight"),
+        grad_weight: ?FutharkArray2DF32,
         optimizer_step: u64,
         pub fn finish(previous: *?Previous, model: *Self, commit: bool) void {
             if (previous.*) |*old| {
                 inline for (std.meta.fields(Previous)) |field| {
+                    if (comptime std.mem.eql(u8, field.name, "grad_weight")) continue;
                     if (!commit) std.mem.swap(field.type, &@field(old, field.name), &@field(model, field.name));
                     if (comptime field.type != u64) {
                         if (comptime @typeInfo(field.type) == .optional) @field(old, field.name).?.deinit() else @field(old, field.name).deinit();
                     }
+                }
+                if (old.grad_weight) |*gradient| {
+                    if (!commit) std.mem.swap(FutharkArray2DF32, gradient, &model.grad_weight);
+                    gradient.deinit();
                 }
                 previous.* = null;
             }
@@ -4455,7 +4548,23 @@ pub const EmbeddingAccelerator = struct {
         trust_ratio: f32,
         weight_floor: f32,
     ) AccelError!void {
+        return self.stageUpdateWithFactor(previous, learning_rate, momentum_beta, fisher_gamma, epsilon, trust_ratio, weight_floor, null, false);
+    }
+
+    pub fn stageUpdateWithFactor(
+        self: *Self,
+        previous: *?Previous,
+        learning_rate: f32,
+        momentum_beta: f32,
+        fisher_gamma: f32,
+        epsilon: f32,
+        trust_ratio: f32,
+        weight_floor: f32,
+        factor: ?*const FutharkArray1DF32,
+        reuse_gradient: bool,
+    ) AccelError!void {
         const owner = try self.requireOwnerLive();
+        if (factor) |value| if (value.owner != owner or value.len != 1 or value.arr == null) return AccelError.ContextMismatch;
         if (!validateSFDHyperparameters(learning_rate, momentum_beta, fisher_gamma, epsilon, trust_ratio, weight_floor)) {
             return AccelError.InvalidHyperparameter;
         }
@@ -4467,21 +4576,39 @@ pub const EmbeddingAccelerator = struct {
         const handle = try owner.requireHandleUnlocked();
 
         var tuple: ?*futhark.struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16 = null;
-        const rc = futhark.futhark_entry_embedding_update_sfd_with_shadow(
-            handle,
-            &tuple,
-            self.master_weight.arr,
-            self.grad_weight.arr,
-            self.momentum_state.arr,
-            self.fisher_state.arr,
-            learning_rate,
-            momentum_beta,
-            fisher_gamma,
-            next_step,
-            epsilon,
-            trust_ratio,
-            weight_floor,
-        );
+        const rc = if (factor) |value|
+            futhark.futhark_entry_embedding_update_sfd_device(
+                handle,
+                &tuple,
+                self.master_weight.arr,
+                self.grad_weight.arr,
+                self.momentum_state.arr,
+                self.fisher_state.arr,
+                value.arr,
+                learning_rate,
+                momentum_beta,
+                fisher_gamma,
+                next_step,
+                epsilon,
+                trust_ratio,
+                weight_floor,
+            )
+        else
+            futhark.futhark_entry_embedding_update_sfd_with_shadow(
+                handle,
+                &tuple,
+                self.master_weight.arr,
+                self.grad_weight.arr,
+                self.momentum_state.arr,
+                self.fisher_state.arr,
+                learning_rate,
+                momentum_beta,
+                fisher_gamma,
+                next_step,
+                epsilon,
+                trust_ratio,
+                weight_floor,
+            );
         if (rc != 0 or tuple == null) {
             if (tuple) |produced| _ = futhark.futhark_free_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16(handle, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkSFDUpdateFailed);
@@ -4510,28 +4637,35 @@ pub const EmbeddingAccelerator = struct {
         try validateShapeF32_2DUnlocked(owner, new_fisher.?, self.vocab_size, self.dim);
         try validateShapeF16_2DUnlocked(owner, shadow.?, self.vocab_size, self.dim);
         const new_shadow = FutharkArray2DF16.adoptUnlocked(owner, shadow.?, self.vocab_size, self.dim);
-        var new_grad = try FutharkArray2DF32.newZerosUnlocked(owner, self.allocator, self.vocab_size, self.dim);
-        var committed_grad = false;
-        defer if (!committed_grad) new_grad.deinitUnlocked();
+        const new_grad = if (reuse_gradient) null else try FutharkArray2DF32.newZerosUnlocked(owner, self.allocator, self.vocab_size, self.dim);
 
         previous.* = .{
             .weight = self.weight,
             .master_weight = self.master_weight,
             .momentum_state = self.momentum_state,
             .fisher_state = self.fisher_state,
-            .grad_weight = self.grad_weight,
+            .grad_weight = if (new_grad != null) self.grad_weight else null,
             .optimizer_step = self.optimizer_step,
         };
         self.weight = new_shadow;
         self.master_weight = FutharkArray2DF32.adoptUnlocked(owner, new_master.?, self.vocab_size, self.dim);
         self.momentum_state = FutharkArray2DF32.adoptUnlocked(owner, new_momentum.?, self.vocab_size, self.dim);
         self.fisher_state = FutharkArray2DF32.adoptUnlocked(owner, new_fisher.?, self.vocab_size, self.dim);
-        self.grad_weight = new_grad;
+        if (new_grad) |gradient| self.grad_weight = gradient;
         committed_weights = true;
-        committed_grad = true;
 
         self.optimizer_step += 1;
         try self.checkInvariantsWithOwnerUnlocked(owner);
+    }
+
+    pub fn clearCommittedGradient(self: *Self) AccelError!void {
+        if (comptime !gpu_enabled) return AccelError.InvalidResourceState;
+        const owner = try self.requireOwnerLive();
+        owner.lock();
+        defer owner.unlock();
+        const handle = try owner.requireHandleUnlocked();
+        if (futhark.jaide_clear_embedding_gradient(handle, self.grad_weight.arr.?) != 0)
+            return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
     }
 
     pub fn applyUpdateFusedSFD(

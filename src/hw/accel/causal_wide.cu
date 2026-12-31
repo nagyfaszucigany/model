@@ -57,7 +57,7 @@ __global__ void forward(const T *x, float *y, const half2 *ws, const half2 *wt, 
     double acc=0;
     #pragma unroll
     for (int k=0;k<W;++k) {
-        b[k]=float(x[bidx+k*D]);
+        b[k]=t0+k<lengths[batch]?float(x[bidx+k*D]):0.0f;
         acc+=b[k];
     }
     acc=prefix(acc);
@@ -65,6 +65,7 @@ __global__ void forward(const T *x, float *y, const half2 *ws, const half2 *wt, 
     double vol=0;
     #pragma unroll 4
     for(int k=0;k<W;++k) {
+        if(t0+k>=lengths[batch]) break;
         float key=float(acc)/sqrtf(float(max(1,t0+k)));
         acc+=b[k];
         float s=float(fmin(double(hi),fmax(double(lo),affine(srow,key))));
@@ -74,7 +75,7 @@ __global__ void forward(const T *x, float *y, const half2 *ws, const half2 *wt, 
         float v=checked(double(b[k])+affine(trow,u),bad);
         y[row+k*D+j]=u;
         y[row+k*D+j+H]=v;
-        if(t0+k<lengths[batch])vol+=s;
+        vol+=s;
     }
     double v=sum_block(vol);
     if(threadIdx.x==0) atomicAdd(ld,v);
@@ -144,6 +145,10 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
     #pragma unroll
     for(int k=0;k<W;++k) {
         size_t idx=row+k*D+j;
+        if(t0+k>=lengths[batch]){
+            b[k]=0.0f;
+            continue;
+        }
         b[k]=checked(double(y[idx+H])-affine(trow,y[idx]),bad);
         previous[bidx+k*D]=b[k];
         acc+=b[k];
@@ -153,6 +158,7 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
     double running=0;
     #pragma unroll 4
     for(int k=0;k<W;++k) {
+        if(t0+k>=lengths[batch]) break;
         size_t idx=row+k*D+j;
         float key=float(acc)/sqrtf(float(max(1,t0+k)));
         acc+=b[k];
@@ -162,9 +168,8 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
         float a=checked(double(u)*exp(-double(s)),bad);
         if(u!=0 && a==0) atomicExch(bad,1);
         previous[aidx+k*D]=a;
-        const bool active=t0+k<lengths[batch];
-        double db=active?g[idx+H]:0.0;
-        double mixed=active?double(g[idx])+double(__low2float(trow))*db:0.0;
+        const double db=g[idx+H];
+        const double mixed=double(g[idx])+double(__low2float(trow))*db;
         double ds=(pre>lo && pre<hi) ? mixed*u : 0;
         key_delta[k]=checked(ds*double(__low2float(srow))/sqrt(double(max(1,t0+k))),bad);
         db_out[k]=float(db);
@@ -182,6 +187,7 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
     for(int w=15;w>warp;--w) running+=reverse_partial[w][lane];
     #pragma unroll
     for(int k=W-1;k>=0;--k){
+        if(t0+k>=lengths[batch]) continue;
         dx[bidx+size_t(k)*D]=checked(db_out[k]+float(running),bad);
         running+=key_delta[k];
     }
@@ -211,9 +217,10 @@ __global__ void moments(const double4 *terms, int batch, const int64_t *lengths,
     }
 }
 
-__global__ void reconstruction(const float *x, const half *input, int rows, double *drift) {
+__global__ void reconstruction(const float *x, const half *input, int rows, const int *active, double *drift) {
     double sum=0;
-    for(size_t i=size_t(blockIdx.x)*D+threadIdx.x;i<(size_t(blockIdx.x)+1)*D;i+=blockDim.x)
+    const size_t row=active[blockIdx.x];
+    for(size_t i=row*D+threadIdx.x;i<(row+1)*D;i+=blockDim.x)
         sum+=huber(double(x[i])-__half2float(input[i]));
     double e=sum_block(sum);
     if(threadIdx.x==0) atomicAdd(drift,e/(rows*double(D)));
@@ -248,10 +255,10 @@ extern "C" futhark_f32_3d *jaide_alloc_f32_3d(futhark_context *, int64_t, int64_
 #include "triple_wide.cuh"
 
 namespace {
-__global__ void diffuse_causal(float *rows) {
+__global__ void diffuse_causal(float *rows, const int *active) {
     extern __shared__ float scratch[];
     const bool second=(blockIdx.x&1)!=0;
-    const size_t offset=size_t(blockIdx.x/2)*D+(second?H:0);
+    const size_t offset=size_t(active[blockIdx.x/2])*D+(second?H:0);
     triple::Vec values;
     #pragma unroll
     for(int i=0;i<triple::R;i++) values.x[i]=rows[offset+threadIdx.x+i*triple::T];
@@ -265,8 +272,9 @@ __global__ void diffuse_causal(float *rows) {
     for(int i=0;i<triple::R;i++) rows[offset+threadIdx.x+i*triple::T]=scratch[threadIdx.x+i*triple::T];
 }
 
-int diffuse_rows(float *rows,int count,cudaStream_t stream) {
-    diffuse_causal<<<count*2,triple::T,H*sizeof(float),stream>>>(rows);
+int diffuse_rows(float *rows,int count,const int *active,cudaStream_t stream) {
+    if(count==0)return 0;
+    diffuse_causal<<<count*2,triple::T,H*sizeof(float),stream>>>(rows,active);
     CHECK_GPU(cudaGetLastError());
     return 0;
 }
@@ -318,20 +326,23 @@ extern "C" int jaide_train_causal_wide_ex(futhark_context *ctx,Result **out,
     for(int l=0;l<layers;l++){
         if(l==0) forward<<<grid,512,0,stream>>>(input,y,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,metrics+2,bad);
         else forward<<<grid,512,0,stream>>>(x,y,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,metrics+2,bad);
-        if(diffuse_rows(y,rows,stream))return 1;
+        if(diffuse_rows(y,active,ids_device,stream))return 1;
         auto swap=x;x=y;y=swap;
     }
     auto grad=layers%2?alternate:delta, next=layers%2?delta:alternate;
-    if(active<rows)CHECK_GPU(cudaMemsetAsync(grad,0,elements*sizeof(float),stream));
+    for(int b=0;b<batch;b++){
+        if(lengths[b]<N) CHECK_GPU(cudaMemsetAsync(delta+(size_t(b)*N+lengths[b])*D,0,
+            size_t(N-lengths[b])*D*sizeof(float),stream));
+    }
     if(active)objective<<<active,256,0,stream>>>(x,target,grad,active,scale,metrics,bad,ids_device,false);
     for(int l=layers-1;l>=0;l--){
-        if(diffuse_rows(x,rows,stream)||diffuse_rows(grad,rows,stream))return 1;
+        if(diffuse_rows(x,active,ids_device,stream)||diffuse_rows(grad,active,ids_device,stream))return 1;
         adjoint<<<grid,512,0,stream>>>(x,grad,y,next,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,terms,bad);
         moments<<<H/128,128,0,stream>>>(terms,batch,lengths_device,active,gs+size_t(l)*H*5,gt+size_t(l)*H*5,factor,bad);
         auto swap=x;x=y;y=swap;
         swap=grad;grad=next;next=swap;
     }
-    reconstruction<<<rows,256,0,stream>>>(x,input,rows,metrics+1);
+    if(active)reconstruction<<<active,256,0,stream>>>(x,input,active,ids_device,metrics+1);
     CHECK_GPU(cudaGetLastError());
     auto result=static_cast<triple::Metrics *>(workspace->metrics_host);
     CHECK_GPU(cudaMemcpyAsync(result,metrics,sizeof(*result),cudaMemcpyDeviceToHost,stream));
@@ -435,5 +446,17 @@ extern "C" int jaide_embedding_forward(futhark_context *ctx, futhark_f16_3d **ou
         reinterpret_cast<const half *>(raw), reinterpret_cast<half *>(futhark_values_raw_f16_3d(ctx, *out)),
         sequence, size_t(shape[0]) * banks, width, banks);
     CHECK_GPU(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int jaide_clear_embedding_gradient(futhark_context *ctx, futhark_f32_2d *gradient) {
+    const auto shape = futhark_shape_f32_2d(ctx, gradient);
+    const auto raw = futhark_values_raw_f32_2d(ctx, gradient);
+    Context device;
+    if (cuPointerGetAttribute(&device.ctx, CU_POINTER_ATTRIBUTE_CONTEXT, raw) != CUDA_SUCCESS ||
+        cuCtxPushCurrent(device.ctx) != CUDA_SUCCESS) return 1;
+    device.active = true;
+    CHECK_GPU(cudaMemsetAsync(reinterpret_cast<void *>(raw), 0,
+        size_t(shape[0]) * size_t(shape[1]) * sizeof(float), jaide_futhark_stream(ctx)));
     return 0;
 }

@@ -6,6 +6,7 @@ const MGT = @import("../tokenizer/mgt.zig").MGT;
 const accel = @import("../hw/accel/accel_interface.zig");
 const gpu_memory = @import("../hw/accel/gpu_memory.zig");
 const compact_batch = @import("../hw/accel/compact_batch.zig");
+const context_order = @import("../core/context_embedding.zig").order;
 const RSFAccelerator = accel.RSFAccelerator;
 const FutharkArray3DF16 = accel.FutharkArray3DF16;
 const core_relational = @import("../core_relational/mod.zig");
@@ -196,6 +197,7 @@ const BatchBufferPool = struct {
     inputs: []u32,
     targets: []u32,
     lengths: []usize,
+    context_indices: []i64 = &.{},
     fn init(allocator: std.mem.Allocator, batch_size: usize, sequence_length: usize) !BatchBufferPool {
         if (batch_size == 0 or sequence_length == 0) return TrainerError.InvalidBatchSize;
         const token_capacity = try std.math.mul(usize, batch_size, sequence_length);
@@ -216,6 +218,7 @@ const BatchBufferPool = struct {
         self.allocator.free(self.inputs);
         self.allocator.free(self.targets);
         self.allocator.free(self.lengths);
+        if (self.context_indices.len != 0) self.allocator.free(self.context_indices);
         self.* = undefined;
     }
 };
@@ -545,8 +548,18 @@ const StepSynchronizer = struct {
         var committed = false;
         defer accel.RSFAccelerator.Previous.finish(&stack_previous, trainer.accelerator, committed);
         defer accel.EmbeddingAccelerator.Previous.finish(&embedding_previous, trainable, committed);
-        if (trainer.config.use_normalized_gradient_flow) _ = captureFailure(&failure, job.fused.clipGlobal(trainable, trainer.config.gradient_clip_norm));
-        if (failure == null) _ = captureFailure(&failure, trainer.accelerator.stageUpdate(
+        var factor: ?accel.FutharkArray1DF32 = null;
+        defer if (factor) |*value| value.deinit();
+        if (trainer.config.use_normalized_gradient_flow) {
+            if (comptime accel.gpu_enabled) {
+                factor = captureFailure(&failure, job.fused.gradientFactorDevice(trainable, trainer.config.gradient_clip_norm));
+            } else {
+                _ = captureFailure(&failure, job.fused.clipGlobal(trainable, trainer.config.gradient_clip_norm));
+            }
+        }
+        const gradient_factor = if (factor) |*value| value else null;
+        const reuse_gradient = accel.gpu_enabled and trainer.coordinator.world_size == 1;
+        if (failure == null) _ = captureFailure(&failure, trainer.accelerator.stageUpdateWithFactor(
             &stack_previous,
             &job.fused.stack_gradient_s,
             &job.fused.stack_gradient_t,
@@ -556,8 +569,9 @@ const StepSynchronizer = struct {
             job.fisher_epsilon,
             trainer.config.trust_ratio,
             trainer.config.weight_floor,
+            gradient_factor,
         ));
-        if (failure == null) _ = captureFailure(&failure, trainable.stageUpdate(&embedding_previous, job.learning_rate * trainer.config.embedding_lr_scale, job.momentum_beta, job.fisher_gamma, trainer.config.embedding_damping, trainer.config.embedding_trust_ratio, trainer.config.weight_floor));
+        if (failure == null) _ = captureFailure(&failure, trainable.stageUpdateWithFactor(&embedding_previous, job.learning_rate * trainer.config.embedding_lr_scale, job.momentum_beta, job.fisher_gamma, trainer.config.embedding_damping, trainer.config.embedding_trust_ratio, trainer.config.weight_floor, gradient_factor, reuse_gradient));
         if (failure == null and job.apply_spectral) {
             _ = captureFailure(&failure, trainer.accelerator.spectralNormalizeLayers(trainer.config.spectral_target_norm));
             if (failure == null and trainer.coordinator.isRoot()) std.debug.print("[Rank 0] step={d} rsf_sigma_before={d} rsf_sigma_after={d}\n", .{ job.step, trainer.accelerator.spectralBefore(), trainer.accelerator.spectralAfter() });
@@ -630,6 +644,7 @@ const StepSynchronizer = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const next_pending = try std.math.add(u64, self.pending_step_increments, step_increment);
+        if (reuse_gradient) try trainable.clearCommittedGradient();
         self.telemetry = .{
             .step = job.step,
             .loss = reduced_loss,
@@ -1383,6 +1398,7 @@ pub const DistributedTrainerFuthark = struct {
         local_active_samples: u64,
         local_token_count: u64,
         pooled: bool = false,
+        context_indices: ?[]const i64 = null,
         fn deinit(self: *PreparedBatch) void {
             if (self.pooled) {
                 self.* = undefined;
@@ -1566,6 +1582,17 @@ pub const DistributedTrainerFuthark = struct {
             var random = std.Random.DefaultPrng.init(splitMix64(permutation_key ^ splitMix64(batch_index) ^ self.coordinator.rank));
             try self.shuffleValidTargets(targets, lengths, sequence_length, random.random());
         }
+        const version = self.config.checkpoint_version;
+        const streaming = version == STREAM_VERSION or version == CAUSAL_VERSION;
+        const context_indices = if (streaming or version == CONTEXT_VERSION) addresses: {
+            if (pool.context_indices.len == 0) {
+                const capacity = try std.math.mul(usize, pool.inputs.len, context_order);
+                pool.context_indices = try pool.allocator.alloc(i64, capacity);
+            }
+            const result = pool.context_indices[0 .. token_count * context_order];
+            _ = try accel.EmbeddingAccelerator.prepareContextAddresses(inputs, sequence_length, self.vocab_size, streaming, result);
+            break :addresses result;
+        } else null;
         return PreparedBatch{
             .allocator = self.allocator,
             .token_lists = std.ArrayList(std.ArrayList(u32)).init(self.allocator),
@@ -1577,6 +1604,7 @@ pub const DistributedTrainerFuthark = struct {
             .sequence_length = sequence_length,
             .local_active_samples = active_rows,
             .local_token_count = valid_tokens,
+            .context_indices = context_indices,
             .pooled = true,
         };
     }
@@ -2032,7 +2060,12 @@ pub const DistributedTrainerFuthark = struct {
             const context = &self.accelerator.ctx;
             context.mutex.lock();
             defer context.mutex.unlock();
-            const forward_inputs = captureFailure(&local_failure, embedding.forwardPadded(prepared.flat_input_tokens, prepared.real_sequence_lengths, prepared.sequence_length));
+            const forward_inputs = captureFailure(&local_failure, embedding.forwardPreparedPadded(
+                prepared.flat_input_tokens,
+                prepared.real_sequence_lengths,
+                prepared.sequence_length,
+                prepared.context_indices,
+            ));
             if (forward_inputs) |input_value| {
                 var input_handle = input_value;
                 const direct_target = self.target_source != null and self.config.checkpoint_version != STREAM_VERSION and

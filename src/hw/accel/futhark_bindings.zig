@@ -90,6 +90,8 @@ pub extern "c" fn jaide_embedding_forward(
     contextual: bool,
 ) c_int;
 
+pub extern "c" fn jaide_clear_embedding_gradient(ctx: *struct_futhark_context, gradient: *struct_futhark_f32_2d) c_int;
+
 pub extern "c" fn jaide_embedding_backward(
     ctx: *struct_futhark_context,
     tokens: *struct_futhark_i64_1d,
@@ -207,6 +209,7 @@ pub extern "c" fn futhark_entry_zeros_matrix_f32(
 ) c_int;
 
 pub extern "c" fn futhark_entry_gradient_factor(ctx: ?*struct_futhark_context, out: *f32, s: ?*const struct_futhark_f32_3d, t: ?*const struct_futhark_f32_3d, e: ?*const struct_futhark_f32_2d, limit: f32) c_int;
+pub extern "c" fn futhark_entry_gradient_factor_device(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_1d, s: ?*const struct_futhark_f32_3d, t: ?*const struct_futhark_f32_3d, e: ?*const struct_futhark_f32_2d, limit: f32) c_int;
 pub extern "c" fn futhark_entry_scale_stack_f32(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_3d, s: ?*const struct_futhark_f32_3d, factor: f32) c_int;
 
 pub extern "c" fn futhark_entry_scale_matrix_f32(
@@ -275,6 +278,22 @@ pub extern "c" fn futhark_entry_embedding_update_sfd_with_shadow(
     grad_weight: ?*const struct_futhark_f32_2d,
     momentum_state: ?*const struct_futhark_f32_2d,
     fisher_state: ?*const struct_futhark_f32_2d,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    optimizer_step: i64,
+    epsilon: f32,
+    trust_ratio: f32,
+    weight_floor: f32,
+) c_int;
+pub extern "c" fn futhark_entry_embedding_update_sfd_device(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16,
+    master_weight: ?*const struct_futhark_f32_2d,
+    grad_weight: ?*const struct_futhark_f32_2d,
+    momentum_state: ?*const struct_futhark_f32_2d,
+    fisher_state: ?*const struct_futhark_f32_2d,
+    factor: ?*const struct_futhark_f32_1d,
     learning_rate: f32,
     momentum_beta: f32,
     fisher_gamma: f32,
@@ -449,6 +468,22 @@ pub extern "c" fn futhark_entry_stack_update_sfd_block2x2_master(
     gradients: ?*const struct_futhark_f32_3d,
     momentum_state: ?*const struct_futhark_f32_3d,
     fisher_blocks: ?*const struct_futhark_f32_3d,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    optimizer_step: i64,
+    epsilon: f32,
+    trust_ratio: f32,
+    weight_floor: f32,
+) c_int;
+pub extern "c" fn futhark_entry_stack_update_sfd_block2x2_device(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup3_stack_sfd,
+    master_weights: ?*const struct_futhark_f32_3d,
+    gradients: ?*const struct_futhark_f32_3d,
+    momentum_state: ?*const struct_futhark_f32_3d,
+    fisher_blocks: ?*const struct_futhark_f32_3d,
+    factor: ?*const struct_futhark_f32_1d,
     learning_rate: f32,
     momentum_beta: f32,
     fisher_gamma: f32,

@@ -128,13 +128,46 @@ entry embedding_update_sfd_with_shadow [vocab_size][dim]
 entry zeros_matrix_f32 (rows: i64) (cols: i64) : *[rows][cols]f32 =
   replicate rows (replicate cols 0f32)
 
-entry gradient_factor [l][h][v][d][w] (s:[l][h][w]f32) (t:[l][h][w]f32) (e:[v][d]f32) (limit:f32) : f32 =
+let gradient_factor_value [l][h][v][d][w] (s:[l][h][w]f32) (t:[l][h][w]f32) (e:[v][d]f32) (limit:f32) : f32 =
   let ss = flatten (map (\row -> row[:2]) (flatten s))
   let tt = flatten (map (\row -> row[:2]) (flatten t))
   let ee = flatten e
   let norm = f64.sqrt (dot64 ss ss + dot64 tt tt + dot64 ee ee)
   in assert (!f64.isnan norm && !f64.isinf norm && limit > 0)
      (if norm > f64.f32 limit then f32.f64 (f64.f32 limit/norm) else 1)
+
+entry gradient_factor [l][h][v][d][w]
+  (s: [l][h][w]f32) (t: [l][h][w]f32) (e: [v][d]f32) (limit: f32) : f32 =
+  gradient_factor_value s t e limit
+
+entry gradient_factor_device [l][h][v][d][w]
+  (s: [l][h][w]f32) (t: [l][h][w]f32) (e: [v][d]f32) (limit: f32) : *[1]f32 =
+  [gradient_factor_value s t e limit]
+
+entry stack_update_sfd_block2x2_device [layers][rows][width]
+  (master: [layers][rows][2]f32) (grad: [layers][rows][width]f32)
+  (momentum: [layers][rows][2]f32) (fisher: [layers][rows][3]f32) (factor: [1]f32)
+  (lr: f32) (beta1: f32) (beta2: f32) (step: i64) (eps: f32) (trust: f32) (floor: f32)
+  : (*[layers][rows][2]f32, *[layers][rows][2]f32, *[layers][rows][3]f32) =
+  let p = coefficients lr beta1 beta2 step eps trust floor
+  let scale = factor[0]
+  let updates = map4 (map4 (\w g m f ->
+    let clipped = tabulate width (\j -> sanitize_f32 (g[j]*scale*(if j < 2 then 1 else scale)))
+    in sfd_block_2x2_update p w clipped m f)) master grad momentum fisher
+  in (map (map (\(w,_,_) -> w)) updates,
+      map (map (\(_,m,_) -> m)) updates,
+      map (map (\(_,_,f) -> f)) updates)
+
+entry embedding_update_sfd_device [vocab][dim]
+  (master: [vocab][dim]f32) (grad: [vocab][dim]f32)
+  (momentum: [vocab][dim]f32) (fisher: [vocab][dim]f32) (factor: [1]f32)
+  (lr: f32) (beta1: f32) (beta2: f32) (step: i64) (eps: f32) (trust: f32) (floor: f32)
+  : ([vocab][dim]f32, [vocab][dim]f32, [vocab][dim]f32, *[vocab][dim]f16) =
+  let p = coefficients lr beta1 beta2 step eps trust floor
+  let scale = wide factor[0]
+  let clipped = map (map (\g -> finite32 (wide g * scale))) grad
+  let (weights, next_momentum, next_fisher) = embedding_step p master clipped momentum fisher
+  in (weights, next_momentum, next_fisher, map (map to_half) weights)
 
 entry scale_stack_f32 [l][h][w] (s:[l][h][w]f32) (factor:f32) : *[l][h][w]f32 =
   map (map (\row -> tabulate w (\j ->
@@ -782,7 +815,9 @@ entry rsf_train_causal [b][n][h][layers]
       let ds = map (\col -> sums (map2 (\len (a1,b1,_,_) -> moments len a1 b1) lengths col)) (transpose sample_sums)
       let dt = map (\col -> sums (map2 (\len (_,_,c1,d1) -> moments len c1 d1) lengths col)) (transpose sample_sums)
       in (sg with [l] = ds,tg with [l] = dt,dx,previous)
-  let (drift,_) = residual mean 0 (flatten reconstructed) (flatten start)
+  let actual = flatten reconstructed
+  let expected = flatten start
+  let (drift,_) = residual mean 0 (map (\i -> actual[i]) indices) (map (\i -> expected[i]) indices)
   let loss = (angular_loss+radial)*f64.f32 forward_weight+volume*total/2
   let scale = map (map (map (\x -> finite32 (f64.f32 factor*x))))
   in (scale gs,scale gt,copy delta,

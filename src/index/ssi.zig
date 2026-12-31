@@ -714,7 +714,7 @@ pub const SSI = struct {
         return @as(f32, @floatFromInt(intersection)) / denom;
     }
 
-    fn computeFusedSimilarity(query_hash: u64, query_signature: u64, segment_hash: u64, segment_signature: u64) f32 {
+    pub fn computeFusedSimilarity(query_hash: u64, query_signature: u64, segment_hash: u64, segment_signature: u64) f32 {
         const hash_cosine = computeSimilarity(query_hash, segment_hash);
         const jaccard_estimate = signatureSimilarity(query_signature, segment_signature);
         return 0.5 * hash_cosine + 0.5 * jaccard_estimate;
