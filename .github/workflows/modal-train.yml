@@ -153,6 +153,10 @@ jobs:
           set -x
           python -m modal token info || true
           python -m modal app list --limit 20 || true
+          echo "=== jaide-status-bench logs (last 80) ==="
+          python -m modal app logs jaide-status-bench --tail 80 || true
+          echo "=== jaide-dense-dialogue logs (last 80) ==="
+          python -m modal app logs jaide-dense-dialogue --tail 80 || true
           python -m modal volume list || true
           for vol in jaide-bench-data jaide-bench-checkpoints jaide-bench-build jaide-bench-reports jaide-1b-fineweb-ssi; do
             echo "=== ${vol} / ==="
