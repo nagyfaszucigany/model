@@ -1,0 +1,21 @@
+# Reversible triple-signal training on B200
+
+The wide CUDA kernels implement the prediction, inverse reconstruction and log-determinant gradients from `main.fut`. They keep layer state on chip and reconstruct it during the backward pass. The Futhark trainer still runs the SFD updates and applies global clipping. Set `JAIDE_TRIPLE_WIDE=1` when invoking `scripts/modal_status_bench.py` to enable the specialized path for the supported 32,768-dimensional configuration.
+
+## Throughput on SmolTalk
+
+The model used 24 RSF layers, a 30,720-entry vocabulary, a sequence cap of 512, reconstruction weight 0.3 and log-determinant weight 0.01. The denominator for each measurement was wall time across steps 4–18. Token counts exclude padding.
+
+| Batch | Active tokens counted | Tokens/s | GPU memory in MiB |
+| ---: | ---: | ---: | ---: |
+| 4 | 18,375 | 17,532 | 39,136 |
+| 32 | 173,807 | 48,567 | 46,816 |
+| 64 | 340,807 | 50,232 | 54,600 |
+| 96 | 518,540 | 57,195 | 65,864 |
+| 128 | 691,874 | 58,255 | 66,760 |
+
+The batch 4 and 32 trials used a spectral normalization interval of 10. The larger trials used the original run's interval of 100. The original Futhark kernel reached 2,038 tokens/s over its last ten logged steps with batch 4. Each throughput run ended after its short measurement window.
+
+- [Batch 4 and 32 logs](https://modal.com/apps/kollarsandor04/main/ap-SNdgY2XyGkydc9u4KefOuN)
+- [Batch 64, 96 and 128 logs](https://modal.com/apps/kollarsandor04/main/ap-fN0j2I9lpA9ICzMcxWqeK3)
+- [Original Futhark run](https://modal.com/apps/kollarsandor04/main/ap-YpbTm6qWrzZo79KUVjsxp2)
