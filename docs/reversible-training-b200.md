@@ -26,3 +26,5 @@ Generating the FP16 embedding weights in the same Futhark kernel as the FP32 SFD
 
 - [Combined Futhark embedding update](https://modal.com/apps/kollarsandor04/main/ap-IkvaY6QdmrQcZ3xPA5rGv1)
 - [Combined end-to-end measurement](https://modal.com/apps/kollarsandor04/main/ap-QrbdP4VYS7yrayJhIJgKXp)
+
+On a single B200, an A/B/A comparison used 1,247,290 active positions per run over steps 6–32. Both binaries used the fused Futhark SFD update. The original CUDA kernel runs reached 60,016 and 59,406 tokens/s. The revised CUDA kernel reached 60,811 tokens/s. [A/B/A logs](https://modal.com/apps/kollarsandor04/main/ap-UqecDsWP5culV3tGZw8cKz)
