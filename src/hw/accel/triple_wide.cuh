@@ -1,8 +1,8 @@
 namespace triple {
-constexpr int T=512, R=H/T;
+constexpr int T=1024, R=H/T;
 struct Vec { float x[R]; };
 __device__ __forceinline__ int trans(int j) {
-    return (j&0x201f)|((j&480)<<4)|((j&7680)>>4);
+    return (j&0x21f)|((j&480)<<5)|((j&15360)>>5);
 }
 template<int size>
 __device__ __forceinline__ void local(Vec &v) {
@@ -17,13 +17,13 @@ __device__ __forceinline__ void local(Vec &v) {
 }
 template<bool second>
 __device__ __forceinline__ void hadamard(Vec &v,float *tmp) {
-    local<32>(v);
+    local<16>(v);
     #pragma unroll
     for(int m=1;m<=16;m*=2) {
         #pragma unroll
         for(int i=0;i<R;i++){
             float a=v.x[i], b=__shfl_xor_sync(0xffffffff,a,m);
-            v.x[i]=b+((threadIdx.x&m)?-a:a);
+            v.x[i]=fmaf(((threadIdx.x&m)?-1.f:1.f),a,b);
         }
     }
     __syncthreads();
@@ -31,7 +31,11 @@ __device__ __forceinline__ void hadamard(Vec &v,float *tmp) {
     for(int i=0;i<R;i++)tmp[threadIdx.x+i*T]=v.x[i];
     __syncthreads();
     #pragma unroll
-    for(int i=0;i<R;i++)v.x[i]=tmp[trans(threadIdx.x+i*T)];
+    for(int i=0;i<R;i++){
+        int j=trans(threadIdx.x+i*T);
+        float a=tmp[j], b=tmp[j^512];
+        v.x[i]=b+((j&512)?-a:a);
+    }
     local<16>(v);
     #pragma unroll
     for(int i=0;i<R;i++)v.x[i]*=second?-1.f/128:1.f/128;
@@ -64,7 +68,7 @@ __global__ __launch_bounds__(T) void flow(const half *start,const int *index,flo
             float pre;
             if(inv)b.x[i]-=fmaf(t.x,a.x[i],t.y);
             float e=exponent(s,b.x[i],lo,hi,pre);
-            if(inv)a.x[i]/=e;
+            if(inv)a.x[i]*=__expf(-fminf(hi,fmaxf(lo,pre)));
             else{
                 a.x[i]*=e;
                 b.x[i]+=fmaf(t.x,a.x[i],t.y);
@@ -141,7 +145,8 @@ __global__ __launch_bounds__(T) void backward(const float *state,const float *gr
                 u=__half2float(orig[r]);x2=__half2float(orig[r+H]);
             }else if(!inv)x2-=fmaf(t.x,u,t.y);
             float e=exponent(s,x2,lo,hi,pre);
-            float x1=inv||l==0?u:u/e;
+            float inverse=__expf(-fminf(hi,fmaxf(lo,pre)));
+            float x1=inv||l==0?u:u*inverse;
             if(inv||l==0)u*=e;
             sa[j]=inv?u:x1;
             sb[j]=inv?x2+fmaf(t.x,u,t.y):x2;
@@ -149,7 +154,7 @@ __global__ __launch_bounds__(T) void backward(const float *state,const float *gr
             float du=inv?a:fmaf(t.x,b,a);
             float ds=pre>lo&&pre<hi?(inv?-a*x1:du*u-shift):0;
             float dx2=fmaf(ds,s.x,b),dt=inv?-dx2:b;
-            c.x[i]=inv?a/e-t.x*dx2:du*e;
+            c.x[i]=inv?fmaf(-t.x,dx2,a*inverse):du*e;
             d.x[i]=dx2;
             atomicAdd(gs+2*ix,ds*x2);
             atomicAdd(gs+2*ix+1,ds);
