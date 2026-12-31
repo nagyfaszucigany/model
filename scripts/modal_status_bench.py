@@ -26,7 +26,7 @@ CHECKPOINT_MOUNT_PATH = Path("/checkpoints")
 REPORT_MOUNT_PATH = Path("/reports")
 BUILD_MOUNT_PATH = Path("/build_artifacts")
 SOURCE_SUFFIXES = {".zig", ".fut", ".hs", ".cu", ".cuh"}
-SOURCE_FILENAMES = {"futhark.pkg", "futhark_abi_check.c", "jaide.h"}
+SOURCE_FILENAMES = {"futhark.pkg", "futhark_abi_check.c", "blackwell_futhark.c", "jaide.h"}
 
 
 def _is_build_source(path: Path) -> bool:
@@ -60,7 +60,7 @@ def _setting(name: str, default: str) -> str:
 TOKENIZER_SOURCE_PATH = Path(
     _setting("JAIDE_BENCH_TOKENIZER_SOURCE_PATH", "/workspace/jaide/tokenizer.vocab")
 )
-TRIPLE_WIDE = _setting("JAIDE_TRIPLE_WIDE", "0")
+TRIPLE_WIDE = _setting("JAIDE_TRIPLE_WIDE", "1")
 GPU_SPEC = _setting("JAIDE_BENCH_GPU", "B200:1")
 CUDA_SM = _setting("JAIDE_BENCH_CUDA_SM", "100" if GPU_SPEC.split(":", 1)[0] == "B200" else "")
 

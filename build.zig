@@ -59,9 +59,11 @@ fn applyAccel(artifact: *std.Build.Step.Compile, cfg: AccelConfig, with_nccl: bo
     if (cfg.gpu) {
         linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
         const b = artifact.step.owner;
-        const compile = b.addSystemCommand(&.{ b.pathJoin(&.{ cfg.cuda_prefix, "bin", "nvcc" }), "-std=c++17", "-O3", "-arch=compute_80", "-code=compute_80", "-Xcompiler=-fPIC", "-Xcompiler=-fno-exceptions", "-c" });
+        const compile = b.addSystemCommand(&.{ b.pathJoin(&.{ cfg.cuda_prefix, "bin", "nvcc" }), "-std=c++17", "-O3", "-Xcompiler=-fPIC", "-Xcompiler=-fno-exceptions", "-c" });
         if (cfg.cuda_sm) |sm| {
             compile.addArgs(&.{ "-gencode", b.fmt("arch=compute_{d},code=sm_{d}", .{ sm, sm }) });
+        } else {
+            compile.addArgs(&.{ "-arch=compute_100", "-code=sm_100" });
         }
         compile.addPrefixedDirectoryArg("-I", cfg.include);
         compile.addFileArg(b.path("src/hw/accel/causal_wide.cu"));
@@ -126,7 +128,7 @@ pub fn build(b: *std.Build) void {
     numerical_step.dependOn(&numerical_tests.step);
 
     const cpu_cflags = [_][]const u8{ "-O2", "-std=c11" };
-    const gpu_cflags = [_][]const u8{ "-O2", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
+    const gpu_cflags = [_][]const u8{ "-O3", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
 
     const jaide_mod = b.createModule(.{
         .root_source_file = b.path("src/lib_root.zig"),
@@ -143,7 +145,7 @@ pub fn build(b: *std.Build) void {
         main_cpu;
     const accel: AccelConfig = .{
         .include = generated_dir,
-        .kernels_c = generated_dir.path(b, if (gpu_enabled) "main_gpu.c" else "main_cpu.c"),
+        .kernels_c = if (gpu_enabled) b.path(accel_dir ++ "/blackwell_futhark.c") else generated_dir.path(b, "main_cpu.c"),
         .abi_check_c = b.path(accel_dir ++ "/futhark_abi_check.c"),
         .cflags = if (gpu_enabled) &gpu_cflags else &cpu_cflags,
         .cuda_prefix = cuda_prefix,

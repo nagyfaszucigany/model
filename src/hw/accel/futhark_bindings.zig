@@ -41,6 +41,67 @@ pub extern "c" fn futhark_context_config_set_debugging(cfg: ?*struct_futhark_con
 pub extern "c" fn futhark_context_config_set_profiling(cfg: ?*struct_futhark_context_config, flag: c_int) void;
 pub extern "c" fn futhark_context_config_set_unified_memory(cfg: ?*struct_futhark_context_config, flag: c_int) void;
 
+pub const TrainingWorkspace = opaque {};
+pub extern "c" fn jaide_workspace_create() ?*TrainingWorkspace;
+pub extern "c" fn jaide_workspace_destroy(workspace: *TrainingWorkspace) void;
+pub extern "c" fn jaide_train_causal_wide_ex(
+    ctx: *struct_futhark_context,
+    out: *?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    targets: ?*struct_futhark_f16_3d,
+    frozen_weights: ?*struct_futhark_f16_2d,
+    target_ids: ?[*]const u32,
+    inputs: *struct_futhark_f16_3d,
+    lengths: [*]const i64,
+    scales: *struct_futhark_f16_3d,
+    translations: *struct_futhark_f16_3d,
+    gradient_scale: f32,
+    clip_min: f32,
+    clip_max: f32,
+    prediction_weight: f32,
+    workspace: *TrainingWorkspace,
+) c_int;
+
+pub extern "c" fn jaide_triple_wide_ex(
+    ctx: *struct_futhark_context,
+    out: *?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    targets: ?*struct_futhark_f16_3d,
+    frozen_weights: ?*struct_futhark_f16_2d,
+    target_ids: ?[*]const u32,
+    inputs: *struct_futhark_f16_3d,
+    lengths: [*]const i64,
+    scales: *struct_futhark_f16_3d,
+    translations: *struct_futhark_f16_3d,
+    gradient_scale: f32,
+    clip_min: f32,
+    clip_max: f32,
+    reconstruction_weight: f32,
+    prediction_weight: f32,
+    logdet_weight: f32,
+    workspace: *TrainingWorkspace,
+) c_int;
+
+pub extern "c" fn jaide_embedding_forward(
+    ctx: *struct_futhark_context,
+    out: *?*struct_futhark_f16_3d,
+    tokens: *struct_futhark_i64_1d,
+    lengths: *struct_futhark_i64_1d,
+    weights: *struct_futhark_f16_2d,
+    sequence: i64,
+    contextual: bool,
+) c_int;
+
+pub extern "c" fn jaide_embedding_backward(
+    ctx: *struct_futhark_context,
+    tokens: *struct_futhark_i64_1d,
+    lengths: *struct_futhark_i64_1d,
+    delta: *struct_futhark_f32_3d,
+    weights: *struct_futhark_f32_2d,
+    contextual: bool,
+) c_int;
+
+const cuda_compute_capability_major: c_int = 75;
+extern "c" fn cudaDeviceGetAttribute(value: *c_int, attr: c_int, device: c_int) c_uint;
+
 pub fn configureGpuContext(
     cfg: ?*struct_futhark_context_config,
     cache_file: ?[*:0]const u8,
@@ -59,9 +120,14 @@ pub fn configureGpuContext(
         futhark_context_config_set_profiling(cfg, @intFromBool(prof_on or dbg_on));
         futhark_context_config_set_unified_memory(cfg, if (unified) 1 else 0);
         futhark_context_config_set_device(cfg, device_name);
-        futhark_context_config_set_default_group_size(cfg, gpu_default_group_size);
-        futhark_context_config_set_default_num_groups(cfg, gpu_default_num_groups);
-        futhark_context_config_set_default_tile_size(cfg, gpu_default_tile_size);
+        var major: c_int = 0;
+        if (cudaDeviceGetAttribute(&major, cuda_compute_capability_major, device) != cuda.cudaSuccess)
+            return error.DeviceQueryFailed;
+        if (major != 10) {
+            futhark_context_config_set_default_group_size(cfg, gpu_default_group_size);
+            futhark_context_config_set_default_num_groups(cfg, gpu_default_num_groups);
+            futhark_context_config_set_default_tile_size(cfg, gpu_default_tile_size);
+        }
         if (cache_file) |path| futhark_context_config_set_cache_file(cfg, path);
         return;
     }

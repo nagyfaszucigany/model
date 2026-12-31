@@ -1510,6 +1510,8 @@ pub const DistributedTrainerFuthark = struct {
         layout: TokenEpochLayout,
         batch_index: u64,
         permutation_key: u64,
+        pool: *BatchBufferPool,
+        include_relations: bool,
     ) !PreparedBatch {
         const batch_number = std.math.cast(usize, batch_index) orelse return TrainerError.ValueOverflow;
         const batch_offset = std.math.mul(usize, batch_number, self.local_batch_size) catch return TrainerError.ValueOverflow;
@@ -1517,16 +1519,16 @@ pub const DistributedTrainerFuthark = struct {
         const document_count = @min(self.local_batch_size, layout.rank_count - batch_offset);
         var relation = std.ArrayList(u32).init(self.allocator);
         defer relation.deinit();
-        try self.relationTokens(&relation);
+        if (include_relations) try self.relationTokens(&relation);
         const batch_size = document_count + @as(usize, @intFromBool(relation.items.len > 1));
         const sequence_length = self.runtime_max_seq_len;
         if (batch_size == 0 or sequence_length == 0) return TrainerError.InvalidBatchSize;
         const token_count = std.math.mul(usize, batch_size, sequence_length) catch return TrainerError.ValueOverflow;
-        if (token_count > self.batch_buffers.inputs.len or token_count > self.batch_buffers.targets.len or
-            batch_size > self.batch_buffers.lengths.len) return TrainerError.InvalidTrainingState;
-        const inputs = self.batch_buffers.inputs[0..token_count];
-        const targets = self.batch_buffers.targets[0..token_count];
-        const lengths = self.batch_buffers.lengths[0..batch_size];
+        if (token_count > pool.inputs.len or token_count > pool.targets.len or
+            batch_size > pool.lengths.len) return TrainerError.InvalidTrainingState;
+        const inputs = pool.inputs[0..token_count];
+        const targets = pool.targets[0..token_count];
+        const lengths = pool.lengths[0..batch_size];
         @memset(inputs, 0);
         @memset(targets, 0);
         var valid_tokens: u64 = 0;
@@ -1594,6 +1596,28 @@ pub const DistributedTrainerFuthark = struct {
     pub fn trainEpochTokens(self: *DistributedTrainerFuthark, dataset: *const mmap_dataset.MmapTokenDataset, epoch: u64) !f32 {
         return self.trainEpochTokensFrom(dataset, epoch, self.cursor.next_batch);
     }
+    const TokenPreparation = struct {
+        trainer: *DistributedTrainerFuthark,
+        payload: []const u32,
+        layout: TokenEpochLayout,
+        index: u64,
+        permutation_key: u64,
+        pool: *BatchBufferPool,
+        result: ?PreparedBatch = null,
+        failure: ?anyerror = null,
+
+        fn run(self: *TokenPreparation) void {
+            self.result = captureFailure(&self.failure, self.trainer.prepareTokenBatch(
+                self.payload,
+                self.layout,
+                self.index,
+                self.permutation_key,
+                self.pool,
+                false,
+            ));
+        }
+    };
+
     pub fn trainEpochTokensFrom(
         self: *DistributedTrainerFuthark,
         dataset: *const mmap_dataset.MmapTokenDataset,
@@ -1613,12 +1637,33 @@ pub const DistributedTrainerFuthark = struct {
         const permutation_key = windowPermutationKey(self.config.embedding_seed, epoch);
         var weighted_loss: f64 = self.cursor.weighted_loss;
         var weight: f64 = self.cursor.weight;
+        const can_prefetch = self.coordinator.world_size == 1 and self.knowledge_nsir_graph.edges.count() == 0;
+        var second_pool = if (can_prefetch)
+            try BatchBufferPool.init(self.allocator, self.batch_buffers.lengths.len, self.runtime_max_seq_len)
+        else
+            null;
+        defer if (second_pool) |*pool| pool.deinit();
+        var pending: ?PreparedBatch = null;
+        defer if (pending) |*batch| batch.deinit();
+        var pending_failure: ?anyerror = null;
         var index: u64 = first_batch;
         while (index < layout.global_batch_count) : (index += 1) {
             var prepare_failure: ?anyerror = null;
             var prepared_opt: ?PreparedBatch = null;
-            if (index < layout.local_batch_count) {
-                prepared_opt = captureFailure(&prepare_failure, self.prepareTokenBatch(dataset.payload, layout, index, permutation_key));
+            if (pending != null or pending_failure != null) {
+                prepared_opt = pending;
+                prepare_failure = pending_failure;
+                pending = null;
+                pending_failure = null;
+            } else if (index < layout.local_batch_count) {
+                prepared_opt = captureFailure(&prepare_failure, self.prepareTokenBatch(
+                    dataset.payload,
+                    layout,
+                    index,
+                    permutation_key,
+                    &self.batch_buffers,
+                    true,
+                ));
             } else {
                 const empty_batch: [][]const u8 = &.{};
                 prepared_opt = captureFailure(&prepare_failure, self.prepareBatch(empty_batch));
@@ -1626,8 +1671,31 @@ pub const DistributedTrainerFuthark = struct {
             try self.settlePreparedBatch(prepare_failure, &prepared_opt);
             var prepared = prepared_opt orelse return TrainerError.InvalidTrainingState;
             defer prepared.deinit();
+            var job = if (can_prefetch and index + 1 < layout.local_batch_count) TokenPreparation{
+                .trainer = self,
+                .payload = dataset.payload,
+                .layout = layout,
+                .index = index + 1,
+                .permutation_key = permutation_key,
+                .pool = if (index % 2 == first_batch % 2) &second_pool.? else &self.batch_buffers,
+            } else null;
             var no_next: ?PreparedBatch = null;
-            const result = try self.trainPreparedStepFuthark(&prepared, null, &no_next);
+            const result = result: {
+                var thread = if (job) |*task| std.Thread.spawn(.{}, TokenPreparation.run, .{task}) catch null else null;
+                defer if (thread) |worker| worker.join();
+                const current = try self.trainPreparedStepFuthark(&prepared, null, &no_next);
+                if (thread) |worker| {
+                    worker.join();
+                    thread = null;
+                    pending = job.?.result;
+                    pending_failure = job.?.failure;
+                } else if (job) |*task| {
+                    task.run();
+                    pending = task.result;
+                    pending_failure = task.failure;
+                }
+                break :result current;
+            };
             if (no_next) |*next| next.deinit();
             if (self.coordinator.isRoot() and (result.step <= 50 or result.step % 10 == 0)) {
                 std.debug.print("[Step {d}] Loss: {d:.10} | LogDet: {d:.6} | SourceRMS: {d:.9}\n", .{
@@ -1951,14 +2019,15 @@ pub const DistributedTrainerFuthark = struct {
         const clamped_reconstruction_alpha = @max(@as(f32, 0.0), @min(@as(f32, 1.0), effective_reconstruction_alpha));
         const BatchTensors = struct {
             inputs: FutharkArray3DF16,
-            targets: FutharkArray3DF16,
+            targets: ?FutharkArray3DF16,
         };
         var local_failure: ?anyerror = null;
         var tensors: ?BatchTensors = null;
         defer if (tensors) |*held| {
             held.inputs.free(&self.accelerator.ctx) catch |err| std.log.err("distributed trainer: releasing padded input embeddings failed: {s}", .{@errorName(err)});
-            held.targets.free(&self.accelerator.ctx) catch |err| std.log.err("distributed trainer: releasing padded target embeddings failed: {s}", .{@errorName(err)});
+            if (held.targets) |*target| target.free(&self.accelerator.ctx) catch |err| std.log.err("distributed trainer: releasing padded target embeddings failed: {s}", .{@errorName(err)});
         };
+        const embed_fwd_started = std.time.nanoTimestamp();
         if (self.gpu_embedding) |*embedding| {
             const context = &self.accelerator.ctx;
             context.mutex.lock();
@@ -1966,12 +2035,14 @@ pub const DistributedTrainerFuthark = struct {
             const forward_inputs = captureFailure(&local_failure, embedding.forwardPadded(prepared.flat_input_tokens, prepared.real_sequence_lengths, prepared.sequence_length));
             if (forward_inputs) |input_value| {
                 var input_handle = input_value;
-                const forward_targets = if (self.target_source) |*frozen_source|
+                const direct_target = self.target_source != null and self.config.checkpoint_version != STREAM_VERSION and
+                    self.accelerator.supportsFrozenTraining(prepared.sequence_length, prepared.real_sequence_lengths, self.config.grad_mean, clamped_reconstruction_alpha, self.config.logdet_weight);
+                const forward_targets = if (direct_target) null else if (self.target_source) |*frozen_source|
                     captureFailure(&local_failure, frozen_source.forwardPadded(prepared.flat_target_tokens, prepared.real_sequence_lengths, prepared.sequence_length))
                 else
                     captureFailure(&local_failure, embedding.forwardPadded(prepared.flat_target_tokens, prepared.real_sequence_lengths, prepared.sequence_length));
-                if (forward_targets) |target_value| {
-                    tensors = BatchTensors{ .inputs = input_handle, .targets = target_value };
+                if (direct_target or forward_targets != null) {
+                    tensors = BatchTensors{ .inputs = input_handle, .targets = forward_targets };
                 } else {
                     input_handle.free(context) catch |err| std.log.err("distributed trainer: releasing padded input embeddings failed: {s}", .{@errorName(err)});
                 }
@@ -1979,6 +2050,7 @@ pub const DistributedTrainerFuthark = struct {
         } else {
             local_failure = TrainerError.InvalidTrainingState;
         }
+        const embed_fwd_ns = std.time.nanoTimestamp() - embed_fwd_started;
         var preparation_task: ?BatchPreparationTask = if (next_batch) |batch|
             BatchPreparationTask{ .trainer = self, .batch = batch }
         else
@@ -1998,6 +2070,7 @@ pub const DistributedTrainerFuthark = struct {
                 };
             }
         }
+        const rsf_started = std.time.nanoTimestamp();
         var fused_result: ?accel.FusedStepResult = null;
         defer if (fused_result) |*value| value.deinit();
         if (local_failure == null) {
@@ -2006,15 +2079,18 @@ pub const DistributedTrainerFuthark = struct {
                     if (completed_step == 1 and self.coordinator.isRoot()) std.debug.print("[Training] checkpoint=v9 objective=midpoint context=SSI+Ranker\n", .{});
                     fused_result = captureFailure(&local_failure, self.accelerator.fusedMidpointTrainingStep(
                         &held.inputs,
-                        &held.targets,
+                        &held.targets.?,
                         prepared.real_sequence_lengths,
                         self.config.grad_mean,
                         if (self.config.grad_mean) local_fraction else 1.0,
                         self.config.logdet_weight,
                     ));
-                } else fused_result = captureFailure(&local_failure, self.accelerator.fusedTrainingStep(
+                } else fused_result = captureFailure(&local_failure, self.accelerator.fusedTrainingStepWithTargets(
                     &held.inputs,
-                    &held.targets,
+                    if (held.targets) |*target| .{ .materialized = target } else .{ .frozen = .{
+                        .embedding = &self.target_source.?,
+                        .tokens = prepared.flat_target_tokens,
+                    } },
                     prepared.real_sequence_lengths,
                     self.config.grad_mean,
                     if (self.config.grad_mean) local_fraction else 1.0,
@@ -2024,6 +2100,7 @@ pub const DistributedTrainerFuthark = struct {
                 ));
             }
         }
+        const rsf_ns = std.time.nanoTimestamp() - rsf_started;
         var next_prepare_error: ?anyerror = null;
         if (preparation_thread) |thread| {
             thread.join();
@@ -2036,6 +2113,7 @@ pub const DistributedTrainerFuthark = struct {
         }
         try self.settlePreparedBatch(next_prepare_error, next_prepared);
         errdefer self.training_failed = true;
+        const embed_bwd_started = std.time.nanoTimestamp();
         if (local_failure == null) {
             if (fused_result) |*value| {
                 _ = captureFailure(&local_failure, self.accumulateEmbeddingGradientsFromDelta(
@@ -2046,8 +2124,9 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
         if (try self.agreeOnStatus(local_failure != null)) return local_failure orelse TrainerError.PeerRankFailure;
+        const embed_bwd_ns = std.time.nanoTimestamp() - embed_bwd_started;
         const step_backward_ns = std.time.nanoTimestamp() - step_t0_ns;
-        if (report_progress) std.debug.print("[Rank 0] Step {d} RSF/OFTB reversible backward gradients computed dt={d}ms\n", .{ completed_step, @divTrunc(step_backward_ns, 1_000_000) });
+        if (report_progress) std.debug.print("[Rank 0] Step {d} RSF/OFTB reversible backward gradients computed dt={d}ms embed_fwd_ns={d} rsf_ns={d} embed_bwd_ns={d}\n", .{ completed_step, @divTrunc(step_backward_ns, 1_000_000), embed_fwd_ns, rsf_ns, embed_bwd_ns });
         const apply_spectral = self.config.rsf_spectral_enabled and completed_step % self.config.spectral_interval == 0;
         if (report_progress) std.debug.print("[Rank 0] Step {d} gradients accumulated, reducing current-step gradients\n", .{completed_step});
         const step_increment_value: u64 = 1;

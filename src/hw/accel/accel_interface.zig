@@ -2293,6 +2293,7 @@ fn checkStackArray3D(array: anytype, d0: usize, d1: usize, d2: usize, context_id
 
 pub const RSFAccelerator = struct {
     causal_training: bool = false,
+    workspace: ?*futhark.TrainingWorkspace = null,
     ctx: FutharkContext,
     owner: ?*ContextOwner,
     allocator: std.mem.Allocator,
@@ -2468,6 +2469,10 @@ pub const RSFAccelerator = struct {
 
     pub fn deinit(self: *Self) void {
         if (!self.initialized) return;
+        if (comptime gpu_enabled) {
+            if (self.workspace) |workspace| futhark.jaide_workspace_destroy(workspace);
+        }
+        self.workspace = null;
         self.freeStackArrays();
         if (self.scratch_lengths_buf.len > 0) {
             self.allocator.free(self.scratch_lengths_buf);
@@ -2762,6 +2767,36 @@ pub const RSFAccelerator = struct {
         return FutharkArray3DF16.adoptUnlocked(owner, out.?, outputs.dim0, outputs.dim1, outputs.dim2);
     }
 
+    pub const TrainingTargets = union(enum) {
+        materialized: *FutharkArray3DF16,
+        frozen: struct {
+            embedding: *FrozenEmbedding,
+            tokens: []const u32,
+        },
+    };
+
+    const TrainingBackend = enum { futhark, causal, triple };
+
+    fn trainingBackend(self: *const Self, seq: usize, lengths: []const usize, mean: bool, alpha: f32, volume: f32) TrainingBackend {
+        if (!gpu_enabled or self.model_dim != 32768 or !self.diffusion_enabled or self.diffusion_radix != 1 or
+            self.diffusion_stages != 15 or self.diffusion_block != self.model_dim or !mean or self.num_layers > 1024)
+            return .futhark;
+        if (self.causal_training) {
+            if (seq == 512 and lengths.len <= 256 and volume == 0 and alpha == 0) return .causal;
+        } else if (seq <= 8192 and lengths.len <= 128 and lengths.len * seq <= 65536 and
+            self.num_layers >= 2 and self.num_layers % 2 == 0 and alpha > 0 and
+            std.mem.indexOfNone(usize, lengths, &.{0}) != null and
+            std.mem.eql(u8, std.posix.getenv("JAIDE_TRIPLE_WIDE") orelse "1", "1"))
+        {
+            return .triple;
+        }
+        return .futhark;
+    }
+
+    pub fn supportsFrozenTraining(self: *const Self, seq: usize, lengths: []const usize, mean: bool, alpha: f32, volume: f32) bool {
+        return self.trainingBackend(seq, lengths, mean, alpha, volume) != .futhark;
+    }
+
     pub fn fusedTrainingStep(
         self: *Self,
         inputs: *FutharkArray3DF16,
@@ -2773,15 +2808,40 @@ pub const RSFAccelerator = struct {
         forward_scale: f32,
         logdet_weight: f32,
     ) AccelError!FusedStepResult {
+        return self.fusedTrainingStepWithTargets(inputs, .{ .materialized = targets }, sequence_lengths, grad_mean, gradient_scale, reconstruction_alpha, forward_scale, logdet_weight);
+    }
+
+    pub fn fusedTrainingStepWithTargets(
+        self: *Self,
+        inputs: *FutharkArray3DF16,
+        targets: TrainingTargets,
+        sequence_lengths: []const usize,
+        grad_mean: bool,
+        gradient_scale: f32,
+        reconstruction_alpha: f32,
+        forward_scale: f32,
+        logdet_weight: f32,
+    ) AccelError!FusedStepResult {
         const owner = try self.requireOwnerLive();
         try inputs.requireSameContext(&self.ctx);
-        try targets.requireSameContext(&self.ctx);
+        switch (targets) {
+            .materialized => |value| {
+                try value.requireSameContext(&self.ctx);
+                if (inputs.dim0 != value.dim0 or inputs.dim1 != value.dim1 or inputs.dim2 != value.dim2)
+                    return AccelError.InvalidDimensions;
+            },
+            .frozen => |value| {
+                if (value.embedding.owner != owner) return AccelError.ContextMismatch;
+                if (value.tokens.len != try checkedElementCount2(inputs.dim0, inputs.dim1) or value.embedding.dim != self.model_dim)
+                    return AccelError.InvalidDimensions;
+                for (value.tokens) |token| if (token >= value.embedding.vocab_size) return AccelError.InvalidToken;
+            },
+        }
         if (!std.math.isFinite(gradient_scale) or gradient_scale < 0.0 or gradient_scale > 1.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(reconstruction_alpha) or reconstruction_alpha < 0.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(forward_scale) or forward_scale < 0.0) return AccelError.InvalidHyperparameter;
         if (!std.math.isFinite(logdet_weight)) return AccelError.InvalidHyperparameter;
         if (inputs.dim0 == 0 or inputs.dim1 == 0 or inputs.dim2 == 0) return AccelError.InvalidDimensions;
-        if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
         if (sequence_lengths.len != inputs.dim0) return AccelError.InvalidDimensions;
 
@@ -2789,9 +2849,11 @@ pub const RSFAccelerator = struct {
         defer owner.unlock();
         try self.checkInvariantsUnlocked();
         try inputs.requireLiveUnlocked();
-        try targets.requireLiveUnlocked();
+        switch (targets) {
+            .materialized => |value| try value.requireLiveUnlocked(),
+            .frozen => |value| try value.embedding.checkInvariantsWithOwnerUnlocked(owner),
+        }
         if (inputs.dim0 == 0 or inputs.dim1 == 0 or inputs.dim2 == 0) return AccelError.InvalidDimensions;
-        if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim or sequence_lengths.len != inputs.dim0) return AccelError.InvalidDimensions;
 
         const lengths_i64 = try self.ensureScratchLengthsUnlocked(sequence_lengths.len);
@@ -2799,9 +2861,6 @@ pub const RSFAccelerator = struct {
             if (length > inputs.dim1) return AccelError.InvalidSequenceLength;
             target.* = try checkedSigned(length);
         }
-        var lengths_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, lengths_i64);
-        defer lengths_array.deinitUnlocked();
-
         const weights_s = self.stack_weights_s orelse return AccelError.InvalidResourceState;
         const weights_t = self.stack_weights_t orelse return AccelError.InvalidResourceState;
         try weights_s.requireLiveUnlocked();
@@ -2811,45 +2870,75 @@ pub const RSFAccelerator = struct {
         const clip_max_f32: f32 = self.clip_max;
 
         var tuple: ?*futhark.struct_futhark_opaque_tup6_fused_stack_gradients = null;
-        const fast = gpu_enabled and self.causal_training and self.model_dim == 32768 and inputs.dim1 == 512 and
-            inputs.dim0 <= 64 and self.num_layers <= 1024 and self.diffusion_enabled and self.diffusion_radix == 1 and
-            self.diffusion_stages == 15 and self.diffusion_block == self.model_dim and logdet_weight == 0 and
-            reconstruction_alpha == 0 and grad_mean and std.mem.allEqual(usize, sequence_lengths, inputs.dim1);
-        const triple = gpu_enabled and !self.causal_training and self.model_dim == 32768 and
-            inputs.dim0 <= 128 and inputs.dim1 <= 8192 and inputs.dim0 * inputs.dim1 <= 65536 and
-            self.num_layers % 2 == 0 and self.num_layers >= 2 and self.num_layers <= 1024 and
-            self.diffusion_enabled and self.diffusion_radix == 1 and self.diffusion_stages == 15 and
-            self.diffusion_block == self.model_dim and grad_mean and reconstruction_alpha > 0 and
-            std.mem.indexOfNone(usize, sequence_lengths, &.{0}) != null and
-            std.mem.eql(u8, std.posix.getenv("JAIDE_TRIPLE_WIDE") orelse "0", "1");
-        const kernel = if (triple)
-            @extern(@TypeOf(&futhark.futhark_entry_rsf_train_prediction), .{ .name = "jaide_triple_wide" })
-        else if (fast)
-            @extern(@TypeOf(&futhark.futhark_entry_rsf_train_causal), .{ .name = "jaide_train_causal_wide" })
-        else if (self.causal_training)
-            &futhark.futhark_entry_rsf_train_causal
-        else
-            &futhark.futhark_entry_rsf_train_prediction;
-        const backward_rc = kernel(
-            handle,
-            &tuple,
-            targets.arr,
-            inputs.arr,
-            lengths_array.arr,
-            weights_s.arr,
-            weights_t.arr,
-            grad_mean,
-            gradient_scale,
-            clip_min_f32,
-            clip_max_f32,
-            reconstruction_alpha,
-            forward_scale,
-            logdet_weight,
-            self.diffusion_enabled,
-            self.diffusion_radix,
-            self.diffusion_block,
-            self.diffusion_stages,
-        );
+        const backend = self.trainingBackend(inputs.dim1, sequence_lengths, grad_mean, reconstruction_alpha, logdet_weight);
+        const materialized = if (targets == .materialized) targets.materialized.arr else null;
+        const frozen_weights = if (targets == .frozen) targets.frozen.embedding.weight.arr else null;
+        const ids = if (targets == .frozen) targets.frozen.tokens.ptr else null;
+        const backward_rc = if (backend != .futhark) native: {
+            if (self.workspace == null) self.workspace = futhark.jaide_workspace_create() orelse return AccelError.AllocationFailed;
+            if (backend == .causal) break :native futhark.jaide_train_causal_wide_ex(
+                handle,
+                &tuple,
+                materialized,
+                frozen_weights,
+                ids,
+                inputs.arr.?,
+                lengths_i64.ptr,
+                weights_s.arr.?,
+                weights_t.arr.?,
+                gradient_scale,
+                clip_min_f32,
+                clip_max_f32,
+                forward_scale,
+                self.workspace.?,
+            );
+            break :native futhark.jaide_triple_wide_ex(
+                handle,
+                &tuple,
+                materialized,
+                frozen_weights,
+                ids,
+                inputs.arr.?,
+                lengths_i64.ptr,
+                weights_s.arr.?,
+                weights_t.arr.?,
+                gradient_scale,
+                clip_min_f32,
+                clip_max_f32,
+                reconstruction_alpha,
+                forward_scale,
+                logdet_weight,
+                self.workspace.?,
+            );
+        } else fallback: {
+            if (targets != .materialized) return AccelError.InvalidResourceState;
+            var lengths_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, lengths_i64);
+            defer lengths_array.deinitUnlocked();
+            const kernel = if (self.causal_training)
+                &futhark.futhark_entry_rsf_train_causal
+            else
+                &futhark.futhark_entry_rsf_train_prediction;
+            break :fallback kernel(
+                handle,
+                &tuple,
+                materialized,
+                inputs.arr,
+                lengths_array.arr,
+                weights_s.arr,
+                weights_t.arr,
+                grad_mean,
+                gradient_scale,
+                clip_min_f32,
+                clip_max_f32,
+                reconstruction_alpha,
+                forward_scale,
+                logdet_weight,
+                self.diffusion_enabled,
+                self.diffusion_radix,
+                self.diffusion_block,
+                self.diffusion_stages,
+            );
+        };
         if (backward_rc != 0 or tuple == null) {
             if (tuple) |produced| freeFusedTupleUnlocked(owner, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkTrainingStepFailed);
@@ -3777,6 +3866,10 @@ pub const EmbeddingAccelerator = struct {
     contextual: bool = false,
     streaming: bool = false,
     reported_stream: bool = false,
+    address_tokens: std.ArrayListUnmanaged(u32) = .empty,
+    address_lengths: std.ArrayListUnmanaged(usize) = .empty,
+    addresses: ?AddressBatch = null,
+
     owner: ?*ContextOwner,
     allocator: std.mem.Allocator,
     weight: FutharkArray2DF16,
@@ -3796,6 +3889,14 @@ pub const EmbeddingAccelerator = struct {
     scratch_positions_cap: usize,
     last_spectral_before: f32,
     last_spectral_after: f32,
+
+    const AddressBatch = struct {
+        tokens: FutharkArray1DI64,
+        lengths: FutharkArray1DI64,
+        sequence: usize,
+        contextual: bool,
+        streaming: bool,
+    };
 
     const Self = @This();
 
@@ -3921,6 +4022,13 @@ pub const EmbeddingAccelerator = struct {
 
     pub fn deinit(self: *Self) void {
         if (!self.initialized) return;
+        if (self.addresses) |*cached| {
+            cached.tokens.deinit();
+            cached.lengths.deinit();
+        }
+        self.addresses = null;
+        self.address_tokens.deinit(self.allocator);
+        self.address_lengths.deinit(self.allocator);
         self.fisher_state.deinit();
         self.momentum_state.deinit();
         self.grad_weight.deinit();
@@ -4063,14 +4171,10 @@ pub const EmbeddingAccelerator = struct {
             const target = try self.ensureScratchTokensUnlocked(try checkedElementCount2(tokens.len, order));
             if (self.streaming) {
                 if (tokens.len % sequence_length != 0) return error.InvalidDimensions;
-                var hits: usize = 0;
-                var start: usize = 0;
-                while (start < tokens.len) : (start += sequence_length) {
-                    hits += @import("../../core/stream_context.zig").encode(std.heap.c_allocator, tokens[start..][0..sequence_length], self.vocab_size, target[start * order ..][0 .. sequence_length * order]) catch |err| {
-                        std.log.err("SSI ranker failed: {s}", .{@errorName(err)});
-                        return error.RetrievalFailed;
-                    };
-                }
+                const hits = @import("../../core/stream_context.zig").encodeBatch(tokens, sequence_length, self.vocab_size, target) catch |err| {
+                    std.log.err("SSI ranker failed: {s}", .{@errorName(err)});
+                    return error.RetrievalFailed;
+                };
                 if (!self.reported_stream) {
                     std.debug.print("[SSI] ranked history matched {d}/{d} input positions, segment=32, k=6\n", .{ hits, tokens.len });
                     self.reported_stream = true;
@@ -4111,6 +4215,30 @@ pub const EmbeddingAccelerator = struct {
         return target;
     }
 
+    fn addressesUnlocked(self: *Self, owner: *ContextOwner, tokens: []const u32, lengths: []const usize, seq: usize) AccelError!AddressBatch {
+        if (self.addresses) |*cached| {
+            if (cached.sequence == seq and cached.contextual == self.contextual and cached.streaming == self.streaming and
+                std.mem.eql(u32, self.address_tokens.items, tokens) and std.mem.eql(usize, self.address_lengths.items, lengths))
+                return cached.*;
+            cached.tokens.deinitUnlocked();
+            cached.lengths.deinitUnlocked();
+            self.addresses = null;
+        }
+        self.address_tokens.ensureTotalCapacity(self.allocator, tokens.len) catch return AccelError.AllocationFailed;
+        self.address_lengths.ensureTotalCapacity(self.allocator, lengths.len) catch return AccelError.AllocationFailed;
+        const token_i64s = try self.convertTokensUnlocked(tokens, seq);
+        const lengths_i64 = try self.convertLengthsUnlocked(lengths, seq);
+        var token_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, token_i64s);
+        errdefer token_array.deinitUnlocked();
+        const length_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, lengths_i64);
+        self.address_tokens.clearRetainingCapacity();
+        self.address_tokens.appendSliceAssumeCapacity(tokens);
+        self.address_lengths.clearRetainingCapacity();
+        self.address_lengths.appendSliceAssumeCapacity(lengths);
+        self.addresses = .{ .tokens = token_array, .lengths = length_array, .sequence = seq, .contextual = self.contextual, .streaming = self.streaming };
+        return self.addresses.?;
+    }
+
     pub fn forwardPadded(
         self: *Self,
         tokens: []const u32,
@@ -4126,28 +4254,25 @@ pub const EmbeddingAccelerator = struct {
         defer owner.unlock();
         try self.checkInvariantsWithOwnerUnlocked(owner);
 
-        const token_i64s = try self.convertTokensUnlocked(tokens, sequence_length);
-        const lengths_i64 = try self.convertLengthsUnlocked(sequence_lengths, sequence_length);
-        const positions_i64 = try self.convertPositionsUnlocked(sequence_length);
-
-        var token_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, token_i64s);
-        defer token_array.deinitUnlocked();
-        var length_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, lengths_i64);
-        defer length_array.deinitUnlocked();
-        var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions_i64);
-        defer position_array.deinitUnlocked();
-
+        const addresses = try self.addressesUnlocked(owner, tokens, sequence_lengths, sequence_length);
         const handle = try owner.requireHandleUnlocked();
         var output: ?*futhark.struct_futhark_f16_3d = null;
-        const run = if (self.contextual) &futhark.futhark_entry_embedding_context_forward else &futhark.futhark_entry_embedding_forward_padded;
-        const rc = run(
-            handle,
-            &output,
-            token_array.arr,
-            length_array.arr,
-            position_array.arr,
-            self.weight.arr,
-        );
+        const rc = if (comptime gpu_enabled)
+            futhark.jaide_embedding_forward(handle, &output, addresses.tokens.arr.?, addresses.lengths.arr.?, self.weight.arr.?, try checkedSigned(sequence_length), self.contextual)
+        else fallback: {
+            const positions_i64 = try self.convertPositionsUnlocked(sequence_length);
+            var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions_i64);
+            defer position_array.deinitUnlocked();
+            const run = if (self.contextual) &futhark.futhark_entry_embedding_context_forward else &futhark.futhark_entry_embedding_forward_padded;
+            break :fallback run(
+                handle,
+                &output,
+                addresses.tokens.arr,
+                addresses.lengths.arr,
+                position_array.arr,
+                self.weight.arr,
+            );
+        };
         if (rc != 0 or output == null) {
             if (output) |produced| _ = futhark.futhark_free_f16_3d(handle, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkForwardFailed);
@@ -4175,15 +4300,15 @@ pub const EmbeddingAccelerator = struct {
         try self.checkInvariantsWithOwnerUnlocked(owner);
         try gradient_output.requireLiveUnlocked();
 
-        const token_i64s = try self.convertTokensUnlocked(tokens, gradient_output.dim1);
-        const lengths_i64 = try self.convertLengthsUnlocked(sequence_lengths, gradient_output.dim1);
-
-        var token_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, token_i64s);
-        defer token_array.deinitUnlocked();
-        var length_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, lengths_i64);
-        defer length_array.deinitUnlocked();
+        const addresses = try self.addressesUnlocked(owner, tokens, sequence_lengths, gradient_output.dim1);
 
         const handle = try owner.requireHandleUnlocked();
+        if (comptime gpu_enabled) {
+            if (futhark.jaide_embedding_backward(handle, addresses.tokens.arr.?, addresses.lengths.arr.?, gradient_output.arr.?, self.grad_weight.arr.?, self.contextual) != 0)
+                return owner.recordFailureUnlocked(AccelError.FutharkBackwardFailed);
+            return;
+        }
+
         const positions = try self.convertPositionsUnlocked(gradient_output.dim1);
         var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions);
         defer position_array.deinitUnlocked();
@@ -4192,8 +4317,8 @@ pub const EmbeddingAccelerator = struct {
         const rc = run(
             handle,
             &new_gradient,
-            token_array.arr,
-            length_array.arr,
+            addresses.tokens.arr,
+            addresses.lengths.arr,
             position_array.arr,
             gradient_output.arr,
             self.grad_weight.arr,
@@ -4998,28 +5123,30 @@ pub const FrozenEmbedding = struct {
             if (length > sequence_length) return AccelError.InvalidSequenceLength;
             slot.* = try checkedSigned(length);
         }
-        const positions_i64 = try self.ensureScratchPositionsUnlocked(sequence_length);
-        for (positions_i64, 0..) |*slot, index| {
-            slot.* = try checkedSigned(index);
-        }
-
         var token_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, token_i64s);
         defer token_array.deinitUnlocked();
         var length_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, lengths_i64);
         defer length_array.deinitUnlocked();
-        var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions_i64);
-        defer position_array.deinitUnlocked();
-
         const handle = try owner.requireHandleUnlocked();
         var output: ?*futhark.struct_futhark_f16_3d = null;
-        const rc = futhark.futhark_entry_embedding_forward_padded(
-            handle,
-            &output,
-            token_array.arr,
-            length_array.arr,
-            position_array.arr,
-            self.weight.arr,
-        );
+        const rc = if (comptime gpu_enabled)
+            futhark.jaide_embedding_forward(handle, &output, token_array.arr.?, length_array.arr.?, self.weight.arr.?, try checkedSigned(sequence_length), false)
+        else fallback: {
+            const positions_i64 = try self.ensureScratchPositionsUnlocked(sequence_length);
+            for (positions_i64, 0..) |*slot, index| {
+                slot.* = try checkedSigned(index);
+            }
+            var position_array = try FutharkArray1DI64.newFromSliceUnlocked(owner, positions_i64);
+            defer position_array.deinitUnlocked();
+            break :fallback futhark.futhark_entry_embedding_forward_padded(
+                handle,
+                &output,
+                token_array.arr,
+                length_array.arr,
+                position_array.arr,
+                self.weight.arr,
+            );
+        };
         if (rc != 0 or output == null) {
             if (output) |produced| _ = futhark.futhark_free_f16_3d(handle, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkForwardFailed);
