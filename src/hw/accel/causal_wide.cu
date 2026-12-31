@@ -6,7 +6,10 @@
 #include <cstdlib>
 
 namespace {
-constexpr int D = 32768, H = D/2, N = 512, W = 32;
+constexpr int D = 32768, H = D/2, N = 512;
+constexpr int causal_threads = 1024;
+constexpr int causal_warps = causal_threads / 32;
+constexpr int W = N / causal_warps;
 using Result = futhark_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32;
 
 __device__ inline float checked(double x, int *bad) {
@@ -31,13 +34,13 @@ __device__ inline double sum_block(double v) {
 }
 
 __device__ inline double prefix(double v) {
-    __shared__ double partial[16][32];
+    __shared__ double partial[causal_warps][32];
     int lane=threadIdx.x%32, warp=threadIdx.x/32;
     partial[warp][lane]=v;
     __syncthreads();
     double r=0;
     #pragma unroll
-    for(int k=0;k<16;++k) if (k<warp) r+=partial[k][lane];
+    for(int k=0;k<causal_warps;++k) if (k<warp) r+=partial[k][lane];
     return r;
 }
 
@@ -47,7 +50,7 @@ __device__ inline double affine(half2 w, float a) {
 }
 
 template<class T>
-__global__ void forward(const T *x, float *y, const half2 *ws, const half2 *wt, int shift,
+__global__ __launch_bounds__(causal_threads) void forward(const T *x, float *y, const half2 *ws, const half2 *wt, int shift,
                         float lo, float hi, const int64_t *lengths, double *ld, int *bad) {
     const int lane=threadIdx.x%32, t0=(threadIdx.x/32)*W;
     const int j=(blockIdx.x*32+lane)%H, batch=blockIdx.x/(H/32);
@@ -70,7 +73,7 @@ __global__ void forward(const T *x, float *y, const half2 *ws, const half2 *wt, 
         acc+=b[k];
         float s=float(fmin(double(hi),fmax(double(lo),affine(srow,key))));
         float a=float(x[aidx+k*D]);
-        float u=checked(double(a)*exp(double(s)),bad);
+        float u=checked(a*__expf(s),bad);
         if (a!=0 && u==0) atomicExch(bad,1);
         float v=checked(double(b[k])+affine(trow,u),bad);
         y[row+k*D+j]=u;
@@ -130,7 +133,7 @@ __global__ void objective(const float *y, TargetRows targets, float *grad, int r
     }
 }
 
-__global__ void adjoint(const float *y, const float *g, float *previous, float *dx,
+__global__ __launch_bounds__(causal_threads) void adjoint(const float *y, const float *g, float *previous, float *dx,
                         const half2 *ws, const half2 *wt, int shift, float lo, float hi,
                         const int64_t *lengths, double4 *terms, int *bad) {
     const int lane=threadIdx.x%32, warp=threadIdx.x/32, t0=warp*W;
@@ -138,9 +141,9 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
     const size_t row=(size_t(batch)*N+t0)*D;
     const size_t aidx=row+((j+shift)&(D-1)), bidx=row+((j+H+shift)&(D-1));
     const half2 srow=ws[j], trow=wt[j];
-    __shared__ double reverse_partial[16][32];
-    __shared__ double4 channel_moments[16][32];
-    float b[W], key_delta[W], db_out[W];
+    __shared__ double reverse_partial[causal_warps][32];
+    __shared__ double4 channel_moments[causal_warps][32];
+    float b[W], key_delta[W];
     double acc=0;
     #pragma unroll
     for(int k=0;k<W;++k) {
@@ -165,16 +168,16 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
         double pre=affine(srow,key);
         float s=float(fmin(double(hi),fmax(double(lo),pre)));
         float u=y[idx];
-        float a=checked(double(u)*exp(-double(s)),bad);
+        const float e=__expf(s);
+        float a=checked(u*__frcp_rn(e),bad);
         if(u!=0 && a==0) atomicExch(bad,1);
         previous[aidx+k*D]=a;
         const double db=g[idx+H];
         const double mixed=double(g[idx])+double(__low2float(trow))*db;
         double ds=(pre>lo && pre<hi) ? mixed*u : 0;
         key_delta[k]=checked(ds*double(__low2float(srow))/sqrt(double(max(1,t0+k))),bad);
-        db_out[k]=float(db);
         running+=key_delta[k];
-        dx[aidx+k*D]=checked(mixed*exp(double(s)),bad);
+        dx[aidx+k*D]=checked(mixed*e,bad);
         m.x+=ds*key;
         m.y+=ds;
         m.z+=db*u;
@@ -184,17 +187,17 @@ __global__ void adjoint(const float *y, const float *g, float *previous, float *
     channel_moments[warp][lane]=m;
     __syncthreads();
     running=0;
-    for(int w=15;w>warp;--w) running+=reverse_partial[w][lane];
+    for(int w=causal_warps-1;w>warp;--w) running+=reverse_partial[w][lane];
     #pragma unroll
     for(int k=W-1;k>=0;--k){
         if(t0+k>=lengths[batch]) continue;
-        dx[bidx+size_t(k)*D]=checked(db_out[k]+float(running),bad);
+        dx[bidx+size_t(k)*D]=checked(g[row+size_t(k)*D+j+H]+float(running),bad);
         running+=key_delta[k];
     }
     if(warp==0){
         double4 total=make_double4(0,0,0,0);
         #pragma unroll
-        for(int w=0;w<16;w++){
+        for(int w=0;w<causal_warps;w++){
             const double4 v=channel_moments[w][lane];
             total.x+=v.x;total.y+=v.y;total.z+=v.z;total.w+=v.w;
         }
@@ -264,12 +267,9 @@ __global__ void diffuse_causal(float *rows, const int *active) {
     for(int i=0;i<triple::R;i++) values.x[i]=rows[offset+threadIdx.x+i*triple::T];
     if(second)triple::hadamard<true>(values,scratch);
     else triple::hadamard<false>(values,scratch);
-    __syncthreads();
     #pragma unroll
-    for(int i=0;i<triple::R;i++) scratch[triple::trans(threadIdx.x+i*triple::T)]=values.x[i];
-    __syncthreads();
-    #pragma unroll
-    for(int i=0;i<triple::R;i++) rows[offset+threadIdx.x+i*triple::T]=scratch[threadIdx.x+i*triple::T];
+    for(int i=0;i<triple::R;i++)
+        rows[offset+triple::trans(threadIdx.x+i*triple::T)]=values.x[i];
 }
 
 int diffuse_rows(float *rows,int count,const int *active,cudaStream_t stream) {
@@ -324,8 +324,8 @@ extern "C" int jaide_train_causal_wide_ex(futhark_context *ctx,Result **out,
     auto gs=ds.raw(),gt=dt.raw(),delta=dx.raw();
     const int grid=batch*(H/32);
     for(int l=0;l<layers;l++){
-        if(l==0) forward<<<grid,512,0,stream>>>(input,y,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,metrics+2,bad);
-        else forward<<<grid,512,0,stream>>>(x,y,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,metrics+2,bad);
+        if(l==0) forward<<<grid,causal_threads,0,stream>>>(input,y,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,metrics+2,bad);
+        else forward<<<grid,causal_threads,0,stream>>>(x,y,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,metrics+2,bad);
         if(diffuse_rows(y,active,ids_device,stream))return 1;
         auto swap=x;x=y;y=swap;
     }
@@ -337,7 +337,7 @@ extern "C" int jaide_train_causal_wide_ex(futhark_context *ctx,Result **out,
     if(active)objective<<<active,256,0,stream>>>(x,target,grad,active,scale,metrics,bad,ids_device,false);
     for(int l=layers-1;l>=0;l--){
         if(diffuse_rows(x,active,ids_device,stream)||diffuse_rows(grad,active,ids_device,stream))return 1;
-        adjoint<<<grid,512,0,stream>>>(x,grad,y,next,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,terms,bad);
+        adjoint<<<grid,causal_threads,0,stream>>>(x,grad,y,next,ws+l*H,wt+l*H,l+1,lo,hi,lengths_device,terms,bad);
         moments<<<H/128,128,0,stream>>>(terms,batch,lengths_device,active,gs+size_t(l)*H*5,gt+size_t(l)*H*5,factor,bad);
         auto swap=x;x=y;y=swap;
         swap=grad;grad=next;next=swap;
@@ -372,6 +372,39 @@ __global__ void scatter_embedding_delta(const int64_t *ids, const int64_t *lengt
         if (value != 0.0f) atomicAdd(weight_gradient + size_t(row) * width + column, value);
     }
 }
+
+constexpr size_t scatter_tokens=8;
+constexpr size_t scatter_threads=256;
+constexpr size_t scatter_columns=scatter_threads*4;
+
+__global__ void scatter_embedding_vectors(const int64_t *ids,const int64_t *lengths,const float4 *delta,
+    float4 *gradient,size_t sequence,size_t width,size_t rows,size_t banks) {
+    const size_t batch=blockIdx.z;
+    const size_t bank=blockIdx.x%banks;
+    const size_t first=(blockIdx.x/banks)*scatter_tokens;
+    const size_t limit=min(first+scatter_tokens,size_t(lengths[batch]));
+    const size_t column=size_t(blockIdx.y)*blockDim.x+threadIdx.x;
+    if(column>=width)return;
+    for(size_t token=first;token<limit;token++){
+        const size_t occurrence=(batch*sequence+token)*banks+bank;
+        const int64_t row=ids[occurrence];
+        if(row<0||size_t(row)>=rows)continue;
+        const float4 value=delta[occurrence*width+column];
+        float4 *destination=gradient+size_t(row)*width+column;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if(value.x!=0.0f && value.y!=0.0f && value.z!=0.0f && value.w!=0.0f){
+            atomicAdd(destination,value);
+            continue;
+        }
+#endif
+        float *components=reinterpret_cast<float *>(destination);
+        if(value.x!=0.0f)atomicAdd(components,value.x);
+        if(value.y!=0.0f)atomicAdd(components+1,value.y);
+        if(value.z!=0.0f)atomicAdd(components+2,value.z);
+        if(value.w!=0.0f)atomicAdd(components+3,value.w);
+    }
+}
+
 }
 
 extern "C" int jaide_embedding_backward(futhark_context *ctx, futhark_i64_1d *tokens,
@@ -393,11 +426,20 @@ extern "C" int jaide_embedding_backward(futhark_context *ctx, futhark_i64_1d *to
         cuCtxPushCurrent(device.ctx) != CUDA_SUCCESS) return 1;
     device.active = true;
     const auto stream = jaide_futhark_stream(ctx);
-    scatter_embedding_delta<<<dim3(count, (width + 255) / 256), 256, 0, stream>>>(
-        reinterpret_cast<const int64_t *>(futhark_values_raw_i64_1d(ctx, tokens)),
-        reinterpret_cast<const int64_t *>(futhark_values_raw_i64_1d(ctx, lengths)),
-        reinterpret_cast<const float *>(futhark_values_raw_f32_3d(ctx, delta)),
-        reinterpret_cast<float *>(raw), sequence, width, size_t(weights[0]) * banks, banks);
+    const auto ids=reinterpret_cast<const int64_t *>(futhark_values_raw_i64_1d(ctx,tokens));
+    const auto valid=reinterpret_cast<const int64_t *>(futhark_values_raw_i64_1d(ctx,lengths));
+    const auto delta_raw=futhark_values_raw_f32_3d(ctx,delta);
+    if(shape[0]<=65535 && width%4==0 && raw%alignof(float4)==0 && delta_raw%alignof(float4)==0){
+        const dim3 grid(((sequence+scatter_tokens-1)/scatter_tokens)*banks,
+                        (width+scatter_columns-1)/scatter_columns,shape[0]);
+        scatter_embedding_vectors<<<grid,scatter_threads,0,stream>>>(ids,valid,
+            reinterpret_cast<const float4 *>(delta_raw),reinterpret_cast<float4 *>(raw),
+            sequence,width/4,size_t(weights[0])*banks,banks);
+    }else{
+        scatter_embedding_delta<<<dim3(count,(width+255)/256),256,0,stream>>>(ids,valid,
+            reinterpret_cast<const float *>(delta_raw),reinterpret_cast<float *>(raw),
+            sequence,width,size_t(weights[0])*banks,banks);
+    }
     CHECK_GPU(cudaGetLastError());
     return 0;
 }
