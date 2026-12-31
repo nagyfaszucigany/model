@@ -28,3 +28,5 @@ Generating the FP16 embedding weights in the same Futhark kernel as the FP32 SFD
 - [Combined end-to-end measurement](https://modal.com/apps/kollarsandor04/main/ap-QrbdP4VYS7yrayJhIJgKXp)
 
 On a single B200, an A/B/A comparison used 1,247,290 active positions per run over steps 6–32. Both binaries used the fused Futhark SFD update. The original CUDA kernel runs reached 60,016 and 59,406 tokens/s. The revised CUDA kernel reached 60,811 tokens/s. [A/B/A logs](https://modal.com/apps/kollarsandor04/main/ap-UqecDsWP5culV3tGZw8cKz)
+
+The same-device comparison of the portable and native SM100 builds reached 62,075 and 73,434 tokens/s respectively, using 1,247,290 active positions in each run. Both used the same revised CUDA OFTB kernel and fused Futhark SFD update. GPU memory was 66,760 MiB with either build. The Modal launcher defaults to SM100 on B200 and includes this setting in the binary cache fingerprint. The 150,000 tokens/s target remains open. [Portable and native logs](https://modal.com/apps/kollarsandor04/main/ap-JrEtXsLZbRX7lFOOVHUt7h)

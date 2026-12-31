@@ -62,7 +62,7 @@ TOKENIZER_SOURCE_PATH = Path(
 )
 TRIPLE_WIDE = _setting("JAIDE_TRIPLE_WIDE", "0")
 GPU_SPEC = _setting("JAIDE_BENCH_GPU", "B200:1")
-CUDA_SM = _setting("JAIDE_BENCH_CUDA_SM", "")
+CUDA_SM = _setting("JAIDE_BENCH_CUDA_SM", "100" if GPU_SPEC.split(":", 1)[0] == "B200" else "")
 
 
 def _gpu_count_from_spec(spec: str) -> int:
