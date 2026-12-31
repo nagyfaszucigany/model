@@ -4341,8 +4341,8 @@ pub const EmbeddingAccelerator = struct {
         const next_step: i64 = try checkedSigned(self.optimizer_step + 1);
         const handle = try owner.requireHandleUnlocked();
 
-        var tuple: ?*futhark.struct_futhark_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32 = null;
-        const rc = futhark.futhark_entry_embedding_update_sfd_master(
+        var tuple: ?*futhark.struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16 = null;
+        const rc = futhark.futhark_entry_embedding_update_sfd_with_shadow(
             handle,
             &tuple,
             self.master_weight.arr,
@@ -4358,30 +4358,33 @@ pub const EmbeddingAccelerator = struct {
             weight_floor,
         );
         if (rc != 0 or tuple == null) {
-            if (tuple) |produced| _ = futhark.futhark_free_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32(handle, produced);
+            if (tuple) |produced| _ = futhark.futhark_free_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16(handle, produced);
             return owner.recordFailureUnlocked(AccelError.FutharkSFDUpdateFailed);
         }
         const pending = tuple.?;
         var new_master: ?*futhark.struct_futhark_f32_2d = null;
         var new_momentum: ?*futhark.struct_futhark_f32_2d = null;
         var new_fisher: ?*futhark.struct_futhark_f32_2d = null;
-        const p0 = futhark.futhark_project_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32_0(handle, &new_master, pending);
-        const p1 = futhark.futhark_project_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32_1(handle, &new_momentum, pending);
-        const p2 = futhark.futhark_project_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32_2(handle, &new_fisher, pending);
-        _ = futhark.futhark_free_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32(handle, pending);
-        if (p0 != 0 or p1 != 0 or p2 != 0 or new_master == null or new_momentum == null or new_fisher == null) {
+        var shadow: ?*futhark.struct_futhark_f16_2d = null;
+        const p0 = futhark.futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_0(handle, &new_master, pending);
+        const p1 = futhark.futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_1(handle, &new_momentum, pending);
+        const p2 = futhark.futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_2(handle, &new_fisher, pending);
+        const p3 = futhark.futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_3(handle, &shadow, pending);
+        _ = futhark.futhark_free_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16(handle, pending);
+        var committed_weights = false;
+        defer if (!committed_weights) {
             if (new_master) |produced| _ = futhark.futhark_free_f32_2d(handle, produced);
             if (new_momentum) |produced| _ = futhark.futhark_free_f32_2d(handle, produced);
             if (new_fisher) |produced| _ = futhark.futhark_free_f32_2d(handle, produced);
+            if (shadow) |produced| _ = futhark.futhark_free_f16_2d(handle, produced);
+        };
+        if (p0 != 0 or p1 != 0 or p2 != 0 or p3 != 0 or new_master == null or new_momentum == null or new_fisher == null or shadow == null)
             return owner.recordFailureUnlocked(AccelError.FutharkProjectionFailed);
-        }
         try validateShapeF32_2DUnlocked(owner, new_master.?, self.vocab_size, self.dim);
         try validateShapeF32_2DUnlocked(owner, new_momentum.?, self.vocab_size, self.dim);
         try validateShapeF32_2DUnlocked(owner, new_fisher.?, self.vocab_size, self.dim);
-
-        var new_shadow = try convertMasterHandleToF16_2DUnlocked(owner, new_master.?, self.vocab_size, self.dim);
-        var committed_shadow = false;
-        defer if (!committed_shadow) new_shadow.deinitUnlocked();
+        try validateShapeF16_2DUnlocked(owner, shadow.?, self.vocab_size, self.dim);
+        const new_shadow = FutharkArray2DF16.adoptUnlocked(owner, shadow.?, self.vocab_size, self.dim);
         var new_grad = try FutharkArray2DF32.newZerosUnlocked(owner, self.allocator, self.vocab_size, self.dim);
         var committed_grad = false;
         defer if (!committed_grad) new_grad.deinitUnlocked();
@@ -4399,7 +4402,7 @@ pub const EmbeddingAccelerator = struct {
         self.momentum_state = FutharkArray2DF32.adoptUnlocked(owner, new_momentum.?, self.vocab_size, self.dim);
         self.fisher_state = FutharkArray2DF32.adoptUnlocked(owner, new_fisher.?, self.vocab_size, self.dim);
         self.grad_weight = new_grad;
-        committed_shadow = true;
+        committed_weights = true;
         committed_grad = true;
 
         self.optimizer_step += 1;

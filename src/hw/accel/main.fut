@@ -92,13 +92,10 @@ entry stack_update_sfd_block2x2_master [layers][rows][width]
       map (map (\(_,m,_) -> m)) updates,
       map (map (\(_,_,f) -> f)) updates)
 
-entry embedding_update_sfd_master [vocab_size][dim]
+let embedding_step [vocab_size][dim] (p: optimizer)
   (master_weight: [vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
   (momentum_state: [vocab_size][dim]f32) (fisher_state: [vocab_size][dim]f32)
-  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (optimizer_step: i64) (epsilon: f32)
-  (trust_ratio: f32) (weight_floor: f32)
   : ([vocab_size][dim]f32, [vocab_size][dim]f32, [vocab_size][dim]f32) =
-  let p = coefficients learning_rate momentum_beta fisher_gamma optimizer_step epsilon trust_ratio weight_floor
   let momentum = map2 (map2 (momentum_next p)) momentum_state grad_weight
   let fisher = map2 (map2 (\f g ->
     let grad = wide g
@@ -108,6 +105,25 @@ entry embedding_update_sfd_master [vocab_size][dim]
     let delta = p.lr * f64.f32 m / (p.mc * (f64.sqrt (f64.f32 f / p.fc) + p.eps))
     in apply_step w delta (trust_scale p w delta))) master_weight momentum fisher
   in (weights, momentum, fisher)
+
+entry embedding_update_sfd_master [vocab_size][dim]
+  (master_weight: [vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
+  (momentum_state: [vocab_size][dim]f32) (fisher_state: [vocab_size][dim]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (optimizer_step: i64) (epsilon: f32)
+  (trust_ratio: f32) (weight_floor: f32)
+  : ([vocab_size][dim]f32, [vocab_size][dim]f32, [vocab_size][dim]f32) =
+  let p = coefficients learning_rate momentum_beta fisher_gamma optimizer_step epsilon trust_ratio weight_floor
+  in embedding_step p master_weight grad_weight momentum_state fisher_state
+
+entry embedding_update_sfd_with_shadow [vocab_size][dim]
+  (master_weight: [vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
+  (momentum_state: [vocab_size][dim]f32) (fisher_state: [vocab_size][dim]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (optimizer_step: i64) (epsilon: f32)
+  (trust_ratio: f32) (weight_floor: f32)
+  : ([vocab_size][dim]f32, [vocab_size][dim]f32, [vocab_size][dim]f32, *[vocab_size][dim]f16) =
+  let p = coefficients learning_rate momentum_beta fisher_gamma optimizer_step epsilon trust_ratio weight_floor
+  let (weights, momentum, fisher) = embedding_step p master_weight grad_weight momentum_state fisher_state
+  in (weights, momentum, fisher, map (map to_half) weights)
 
 entry zeros_matrix_f32 (rows: i64) (cols: i64) : *[rows][cols]f32 =
   replicate rows (replicate cols 0f32)

@@ -169,6 +169,15 @@ class AcceleratedNumerics(unittest.TestCase):
         self.close(w, [[0.9]])
         self.close(f, [[1e6]])
 
+    def test_embedding_sfd_shadow(self):
+        args = ([[0.01, -0.02, 0.1]], [[0.003, -0.002, 0]],
+                [[0.005, -0.006, -0.007]], [[0.0001, 0, 0.0003]],
+                0.001, 0.9, 0.99, 7, 1e-8, 0.1, 0.001)
+        master, momentum, fisher = self.invoke("embedding_update_sfd_master", *args)
+        shadow, = self.invoke("master_weights_to_f16_2d", master)
+        result = self.invoke("embedding_update_sfd_with_shadow", *args)
+        self.close(result, [master, momentum, fisher, shadow])
+
     def test_invalid_diffusion(self):
         for args in [(1, 3, 1), (2, 4, 2), (1, 4, 3), (0, 4, 2), (1, 4, -1), (1, 4, 63)]:
             self.invoke("rsf_forward", [[1, 2, 3, 4]], [[0, 0]]*2, [[0, 0]]*2,

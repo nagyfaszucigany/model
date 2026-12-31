@@ -201,6 +201,27 @@ pub extern "c" fn futhark_entry_embedding_update_sfd_master(
     trust_ratio: f32,
     weight_floor: f32,
 ) c_int;
+pub const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16 = opaque {};
+pub extern "c" fn futhark_entry_embedding_update_sfd_with_shadow(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16,
+    master_weight: ?*const struct_futhark_f32_2d,
+    grad_weight: ?*const struct_futhark_f32_2d,
+    momentum_state: ?*const struct_futhark_f32_2d,
+    fisher_state: ?*const struct_futhark_f32_2d,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    optimizer_step: i64,
+    epsilon: f32,
+    trust_ratio: f32,
+    weight_floor: f32,
+) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_0(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_1(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_2(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_3(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f16_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_free_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16(ctx: ?*struct_futhark_context, value: *struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
 
 pub extern "c" fn futhark_free_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32(
     ctx: ?*struct_futhark_context,
