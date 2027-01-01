@@ -6,6 +6,7 @@ const AccelConfig = struct {
     abi_check_c: std.Build.LazyPath,
     cflags: []const []const u8,
     cuda_prefix: []const u8,
+    cuda_sm: ?u16,
     gpu: bool,
     options: *std.Build.Step.Options,
     jaide: *std.Build.Module,
@@ -25,6 +26,8 @@ fn generateFuthark(
     const directory = command.addOutputDirectoryArg(output);
     command.addArgs(&.{ backend, output });
     command.addFileArg(source);
+    command.addFileInput(b.path("src/hw/accel/graph_encoding.fut"));
+    command.addFileInput(b.path("src/hw/accel/sfd_common.fut"));
     command.addFileInput(b.path("src/hw/accel/futhark.pkg"));
     command.step.dependOn(&sync.step);
     return directory;
@@ -53,7 +56,21 @@ fn applyAccel(artifact: *std.Build.Step.Compile, cfg: AccelConfig, with_nccl: bo
     artifact.addIncludePath(cfg.include);
     artifact.addCSourceFile(.{ .file = cfg.kernels_c, .flags = cfg.cflags });
     artifact.addCSourceFile(.{ .file = cfg.abi_check_c, .flags = cfg.cflags });
-    if (cfg.gpu) linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
+    if (cfg.gpu) {
+        linkCudaRuntime(artifact, cfg.cuda_prefix, with_nccl);
+        const b = artifact.step.owner;
+        const compile = b.addSystemCommand(&.{ b.pathJoin(&.{ cfg.cuda_prefix, "bin", "nvcc" }), "-std=c++17", "-O3", "-Xcompiler=-fPIC", "-Xcompiler=-fno-exceptions", "-c" });
+        if (cfg.cuda_sm) |sm| {
+            compile.addArgs(&.{ "-gencode", b.fmt("arch=compute_{d},code=sm_{d}", .{ sm, sm }) });
+        } else {
+            compile.addArgs(&.{ "-arch=compute_100", "-code=sm_100" });
+        }
+        compile.addPrefixedDirectoryArg("-I", cfg.include);
+        compile.addFileArg(b.path("src/hw/accel/causal_wide.cu"));
+        compile.addFileInput(b.path("src/hw/accel/triple_wide.cuh"));
+        compile.addArg("-o");
+        artifact.addObjectFile(compile.addOutputFileArg("causal_wide.o"));
+    }
     artifact.root_module.addOptions("build_options", cfg.options);
     artifact.root_module.addImport("jaide", cfg.jaide);
 }
@@ -64,6 +81,7 @@ pub fn build(b: *std.Build) void {
 
     const gpu_enabled = b.option(bool, "gpu", "Enable GPU/CUDA via the Futhark CUDA backend") orelse false;
     const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA toolkit installation prefix") orelse "/usr/local/cuda";
+    const cuda_sm = b.option(u16, "cuda-sm", "Also compile the CUDA kernels for this SM");
     const rtl_enabled = b.option(bool, "rtl", "Compile the Clash RTL modules and link the RTL simulator") orelse false;
     const skip_futhark = b.option(bool, "skip-futhark", "Use pre-generated Futhark libraries") orelse false;
     const futhark_dir = b.option([]const u8, "futhark-dir", "Directory containing pre-generated Futhark libraries") orelse b.getInstallPath(.prefix, "futhark");
@@ -97,7 +115,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const futhark_lint_step = b.step("futhark-check", "Type check every Futhark source");
-    for ([_]std.Build.LazyPath{ main_fut, kernels_fut }) |source| {
+    for ([_]std.Build.LazyPath{ main_fut, kernels_fut, b.path(accel_dir ++ "/dense_sfd.fut") }) |source| {
         const check = b.addSystemCommand(&.{ "futhark", "check" });
         check.addFileArg(source);
         check.step.dependOn(&futhark_sync_step.step);
@@ -110,7 +128,7 @@ pub fn build(b: *std.Build) void {
     numerical_step.dependOn(&numerical_tests.step);
 
     const cpu_cflags = [_][]const u8{ "-O2", "-std=c11" };
-    const gpu_cflags = [_][]const u8{ "-O2", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
+    const gpu_cflags = [_][]const u8{ "-O3", "-std=c11", "-DJAIDE_FUTHARK_CUDA" };
 
     const jaide_mod = b.createModule(.{
         .root_source_file = b.path("src/lib_root.zig"),
@@ -127,10 +145,11 @@ pub fn build(b: *std.Build) void {
         main_cpu;
     const accel: AccelConfig = .{
         .include = generated_dir,
-        .kernels_c = generated_dir.path(b, if (gpu_enabled) "main_gpu.c" else "main_cpu.c"),
+        .kernels_c = if (gpu_enabled) b.path(accel_dir ++ "/blackwell_futhark.c") else generated_dir.path(b, "main_cpu.c"),
         .abi_check_c = b.path(accel_dir ++ "/futhark_abi_check.c"),
         .cflags = if (gpu_enabled) &gpu_cflags else &cpu_cflags,
         .cuda_prefix = cuda_prefix,
+        .cuda_sm = cuda_sm,
         .gpu = gpu_enabled,
         .options = build_options,
         .jaide = jaide_mod,
@@ -148,8 +167,18 @@ pub fn build(b: *std.Build) void {
     const inference_server_step = b.step("inference-server", "Build the inference server");
     inference_server_step.dependOn(&inference_install.step);
 
+    const evaluation = b.addExecutable(.{
+        .name = "jaide-evaluate",
+        .root_source_file = b.path("src/evaluate.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    applyAccel(evaluation, accel, false);
+    const evaluation_install = b.addInstallArtifact(evaluation, .{});
+    b.step("evaluate", "Build the checkpoint validation tool").dependOn(&evaluation_install.step);
+
     const distributed_futhark_step = b.step("distributed-futhark", "Build the Futhark-accelerated distributed trainer");
-    if (gpu_enabled) {
+    {
         const distributed_futhark_exe = b.addExecutable(.{
             .name = "jaide-distributed-futhark",
             .root_source_file = b.path("src/main_distributed_futhark.zig"),
@@ -160,10 +189,21 @@ pub fn build(b: *std.Build) void {
         const distributed_install = b.addInstallArtifact(distributed_futhark_exe, .{});
         b.getInstallStep().dependOn(&distributed_install.step);
         distributed_futhark_step.dependOn(&distributed_install.step);
-    } else {
-        const distributed_futhark_unavailable = b.addFail("jaide-distributed-futhark requires CUDA and NCCL; configure with -Dgpu=true");
-        distributed_futhark_step.dependOn(&distributed_futhark_unavailable.step);
     }
+
+    const dialogue_exe = b.addExecutable(.{
+        .name = "jaide-dialogue",
+        .root_source_file = b.path("src/dialogue_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    dialogue_exe.linkLibC();
+    dialogue_exe.root_module.addOptions("build_options", build_options);
+
+    const dialogue_install = b.addInstallArtifact(dialogue_exe, .{});
+    b.getInstallStep().dependOn(&dialogue_install.step);
+    const dialogue_step = b.step("dialogue", "Encode dialogue prompts and supervised pairs with MGT and SSI");
+    dialogue_step.dependOn(&dialogue_install.step);
 
     const pretokenize_exe = b.addExecutable(.{
         .name = "jaide-pretokenize",
@@ -192,6 +232,14 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&vocab_train_install.step);
     const vocab_train_step = b.step("vocab-train", "Build the offline vocabulary trainer");
     vocab_train_step.dependOn(&vocab_train_install.step);
+
+    const integration = b.addSystemCommand(&.{ "python3", "src/tests/training_integration.py", b.getInstallPath(.bin, "") });
+    integration.step.dependOn(inference_server_step);
+    integration.step.dependOn(distributed_futhark_step);
+    integration.step.dependOn(&evaluation_install.step);
+    integration.step.dependOn(pretokenize_step);
+    integration.step.dependOn(vocab_train_step);
+    b.step("test-training", "Run checkpoint, training, validation and HTTP integration tests").dependOn(&integration.step);
 
     const c_api_lib = b.addStaticLibrary(.{
         .name = "jaide",
@@ -231,6 +279,15 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Semantically analyse every Zig module without linking");
     check_step.dependOn(&semantic_check_obj.step);
     check_step.dependOn(&distributed_check_obj.step);
+
+    const tensor_tests = b.addTest(.{
+        .name = "dense-tensor-tests",
+        .root_source_file = b.path("src/dense_tensor.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    tensor_tests.linkLibC();
+    b.step("test-dense-tensor", "Test the dense SFD Tensor bridge").dependOn(&b.addRunArtifact(tensor_tests).step);
 
     const crev_tests = b.addTest(.{
         .name = "crev-tests",

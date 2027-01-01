@@ -13,9 +13,9 @@ const LAYER_TARGET_SPECTRAL_NORM: f32 = 0.9;
 const WEIGHT_COLUMN: usize = 0;
 const BIAS_COLUMN: usize = 1;
 const GPU_VALIDATION_SEED: u64 = 0x5D9F_1C33_A17B_0E45;
-const GPU_VALIDATION_BATCH: usize = 2;
-const MODEL_CROSS_CHECK_ABS_TOL: f32 = 5.0e-2;
-const MODEL_CROSS_CHECK_REL_TOL: f32 = 5.0e-2;
+const GPU_VALIDATION_BATCH: usize = 6;
+const MODEL_CROSS_CHECK_ABS_TOL: f32 = 2.0e-3;
+const MODEL_CROSS_CHECK_REL_TOL: f32 = 2.0e-3;
 const SAVE_VERSION: u32 = 7;
 const SAVE_VERSION_LEGACY: u32 = 6;
 const TENSOR_RANK_TAG: u64 = 2;
@@ -185,6 +185,8 @@ const LayerCore = struct {
     clip_max: f32,
     grad_mean: bool,
     gn_block: ?[]f32,
+    sample_products: ?[]f64 = null,
+    product_count: usize = 0,
     model_id: u64,
     layer_index: usize,
     rwlock: Thread.RwLock,
@@ -234,6 +236,9 @@ const LayerCore = struct {
         if (self.s_weight_grad) |*g| g.deinit();
         if (self.t_weight_grad) |*g| g.deinit();
         if (self.gn_block) |blk| self.allocator.free(blk);
+        if (self.sample_products) |blk| self.allocator.free(blk);
+        self.sample_products = null;
+        self.product_count = 0;
         self.s_weight_grad = null;
         self.t_weight_grad = null;
         self.gn_block = null;
@@ -241,6 +246,10 @@ const LayerCore = struct {
     pub fn ensureGradients(self: *LayerCore) !void {
         const need_swg = self.s_weight_grad == null;
         const need_twg = self.t_weight_grad == null;
+        if (self.sample_products == null) {
+            self.sample_products = try self.allocator.alloc(f64, try checkedMul(self.dim, 6));
+            @memset(self.sample_products.?, 0);
+        }
         if (!(need_swg or need_twg)) return;
         const weight_shape = [_]usize{ self.dim, coupling_width };
         var swg_new: ?Tensor = null;
@@ -257,7 +266,25 @@ const LayerCore = struct {
         swg_new = null;
         twg_new = null;
     }
+    fn recordProducts(self: *LayerCore, ds: []const f32, dt: []const f32, scale: f64) !void {
+        const products = self.sample_products orelse return error.NoGradients;
+        for ([_][]const f32{ ds, dt }, 0..) |values, branch| {
+            const offset = self.dim * 3 * branch;
+            for (0..self.dim) |d| {
+                const a = @as(f64, values[d * 2]) * scale;
+                const b = @as(f64, values[d * 2 + 1]) * scale;
+                if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.NonFinite;
+                products[offset + d * 3] += a * a;
+                products[offset + d * 3 + 1] += a * b;
+                products[offset + d * 3 + 2] += b * b;
+            }
+        }
+        self.product_count = try std.math.add(usize, self.product_count, 1);
+    }
     fn zeroGradients(self: *LayerCore) void {
+        self.zeroGaussNewton();
+        self.product_count = 0;
+        if (self.sample_products) |products| @memset(products, 0);
         if (self.s_weight_grad) |*g| zeroTensor(g);
         if (self.t_weight_grad) |*g| zeroTensor(g);
     }
@@ -415,7 +442,7 @@ const LayerCore = struct {
         @memset(k, 0.0);
         var t: usize = 0;
         while (t < seq_len) : (t += 1) {
-            tensor.causalKeyAccumulate(mask.*, x2_in[0..required], t, k);
+            if (!mask.full_causal) tensor.causalKeyAccumulate(mask.*, x2_in[0..required], t, k);
             var d: usize = 0;
             while (d < dim) : (d += 1) {
                 const raw = params.scaleWeight(d) * k[d] + params.scaleBias(d);
@@ -424,6 +451,7 @@ const LayerCore = struct {
                 blk[d * 3 + 0] += g_w * g_w;
                 blk[d * 3 + 1] += g_w * active;
                 blk[d * 3 + 2] += active * active;
+                if (mask.full_causal) k[d] += x2_in[t * dim + d];
             }
         }
     }
@@ -474,6 +502,7 @@ const LayerCore = struct {
             dx2_row_out,
         );
         try self.recordGaussNewtonRow(x2_row, params, logdet_adjoint);
+        try self.recordProducts(ds_weight_buf, dt_weight_buf, 1);
         if (self.s_weight_grad) |*swg| {
             if (swg.data.len >= expected) {
                 d = 0;
@@ -763,7 +792,6 @@ const RSFCore = struct {
     gpu_available: std.atomic.Value(u8),
     gpu_weight_version: u64,
     cpu_weight_version: u64,
-    f16_buf: ?[]f16,
     oftb: OFTB,
     layer_applications: std.atomic.Value(usize),
     frontier_depth: std.atomic.Value(usize),
@@ -968,7 +996,7 @@ fn collisionLossBlocked(z: *const Tensor, w: *const Tensor, dim: usize) !f32 {
     const batch = z.shape.dims[0];
     const dim2 = try checkedMul(dim, 2);
     if (z.shape.dims[1] != dim2) return error.ShapeMismatch;
-    const tokens_dim = try checkedMul(batch, dim);
+    const tokens_dim = try checkedMul(batch, dim2);
     if (tokens_dim == 0) return error.InvalidBatchSize;
     const n = try checkedMul(batch, dim2);
     if (z.data.len < n or w.data.len < n) return error.DataLengthMismatch;
@@ -976,7 +1004,7 @@ fn collisionLossBlocked(z: *const Tensor, w: *const Tensor, dim: usize) !f32 {
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const d = @as(f64, z.data[i]) - @as(f64, w.data[i]);
-        sum += d * d;
+        sum += if (@abs(d) <= 100) d * d else 200 * @abs(d) - 10000;
     }
     const loss: f32 = @floatCast(sum / @as(f64, @floatFromInt(tokens_dim)));
     if (!std.math.isFinite(loss)) return error.NonFinite;
@@ -1110,11 +1138,11 @@ fn midpointForwardAdjointOnCore(
     while (l > start) {
         l -= 1;
         const layer = &core.layers[l];
-        @memset(ds_buf, 0.0);
-        @memset(dt_buf, 0.0);
         const params = try layer.couplingParams();
         var b: usize = 0;
         while (b < batch) : (b += 1) {
+            @memset(ds_buf, 0.0);
+            @memset(dt_buf, 0.0);
             const row = state[b * dim2 .. b * dim2 + dim2];
             const grow = grad[b * dim2 .. b * dim2 + dim2];
             try core.oftb.inverseSliceInPlace(row);
@@ -1135,8 +1163,9 @@ fn midpointForwardAdjointOnCore(
                 &scratch,
             );
             @memcpy(grow, dx);
+            try layer.recordProducts(ds_buf, dt_buf, @floatFromInt(batch));
+            try addLayerParamGrads(layer, ds_buf, dt_buf);
         }
-        try addLayerParamGrads(layer, ds_buf, dt_buf);
         noteLayerApplication(core);
     }
     @memcpy(grad_input_blocked.data[0..n], grad[0..n]);
@@ -1182,11 +1211,11 @@ fn midpointBackwardAdjointOnCore(
     var l: usize = start;
     while (l < end) : (l += 1) {
         const layer = &core.layers[l];
-        @memset(ds_buf, 0.0);
-        @memset(dt_buf, 0.0);
         const params = try layer.couplingParams();
         var b: usize = 0;
         while (b < batch) : (b += 1) {
+            @memset(ds_buf, 0.0);
+            @memset(dt_buf, 0.0);
             const row = state[b * dim2 .. b * dim2 + dim2];
             const grow = grad[b * dim2 .. b * dim2 + dim2];
             @memcpy(u, row);
@@ -1210,8 +1239,9 @@ fn midpointBackwardAdjointOnCore(
             @memcpy(grow, gu);
             try core.oftb.forwardSliceInPlace(grow);
             @memcpy(row, o);
+            try layer.recordProducts(ds_buf, dt_buf, @floatFromInt(batch));
+            try addLayerParamGrads(layer, ds_buf, dt_buf);
         }
-        try addLayerParamGrads(layer, ds_buf, dt_buf);
         noteLayerApplication(core);
     }
 }
@@ -1223,12 +1253,12 @@ fn seedCollisionGrads(z: *const Tensor, w: *const Tensor, gz: []f32, gw: []f32, 
     const n = try checkedMul(batch, dim2);
     if (gz.len < n or gw.len < n) return error.DataLengthMismatch;
     if (!std.math.isFinite(grad_scale)) return error.NonFinite;
-    const tokens_dim = try checkedMul(batch, dim);
+    const tokens_dim = try checkedMul(batch, dim2);
     const inv_td = grad_scale / @as(f32, @floatFromInt(tokens_dim));
     if (!std.math.isFinite(inv_td)) return error.NonFinite;
     var i: usize = 0;
     while (i < n) : (i += 1) {
-        const g = 2.0 * (z.data[i] - w.data[i]) * inv_td;
+        const g = 2.0 * std.math.clamp(z.data[i] - w.data[i], -100, 100) * inv_td;
         if (!std.math.isFinite(g)) return error.NonFinite;
         gz[i] = g;
         gw[i] = -g;
@@ -1316,6 +1346,7 @@ fn midpointBackwardOnCore(
     layer_count: usize,
     grad_scale: f32,
     logdet_weight: f32,
+    mean_logdet: f32,
     parallel: bool,
 ) !void {
     try validateTensor2D(z_blocked);
@@ -1335,9 +1366,11 @@ fn midpointBackwardOnCore(
     defer allocator.free(gw);
     try seedCollisionGrads(z_blocked, w_blocked, gz, gw, dim, grad_scale);
     const tokens: f32 = @floatFromInt(batch);
-    const ld_shift = logdet_weight / tokens;
+    if (logdet_weight < 0) return error.InvalidLogdetWeight;
+    const width: f64 = @floatFromInt(try checkedMul(dim, layer_count));
+    const ld_shift: f32 = @floatCast(2 * @as(f64, grad_scale) * logdet_weight * mean_logdet / (width * width * tokens));
     if (!std.math.isFinite(ld_shift)) return error.NonFinite;
-    const logdet_adjoint = -ld_shift;
+    const logdet_adjoint = ld_shift;
     var li: usize = 0;
     while (li < layer_count) : (li += 1) try core.layers[li].ensureGradients();
     if (parallel) {
@@ -1418,9 +1451,6 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
         break :blk if (std.math.isFinite(s)) s else 1.0;
     };
     const allocator = scratchAllocator();
-    const state_len = try checkedMul(layer_count, dim2);
-    const states = try allocator.alloc(f32, state_len);
-    defer allocator.free(states);
     const cur = try allocator.alloc(f32, dim2);
     defer allocator.free(cur);
     const dy = try allocator.alloc(f32, dim2);
@@ -1443,7 +1473,6 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
         @memcpy(cur, input.data[b * dim2 .. b * dim2 + dim2]);
         var l: usize = 0;
         while (l < layer_count) : (l += 1) {
-            @memcpy(states[l * dim2 .. l * dim2 + dim2], cur);
             try core.layers[l].couplingForwardRow(cur, scale_buf, trans_buf);
             try core.oftb.forwardSliceInPlace(cur);
         }
@@ -1455,7 +1484,13 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
         var idx = layer_count;
         while (idx > 0) : (idx -= 1) {
             try core.oftb.backwardSliceInPlace(dy);
-            const state = states[(idx - 1) * dim2 .. (idx - 1) * dim2 + dim2];
+            if (idx == 1) {
+                @memcpy(cur, input.data[b * dim2 ..][0..dim2]);
+            } else {
+                try core.oftb.inverseSliceInPlace(cur);
+                try core.layers[idx - 1].couplingInverseRow(cur, scale_buf, trans_buf);
+            }
+            const state = cur;
             try core.layers[idx - 1].backwardFromInputsRow(
                 state[0..dim],
                 state[dim..dim2],
@@ -1625,36 +1660,6 @@ fn scatterSequence(x: *Tensor, shape: SequenceShape, sequence: usize, even: []co
     }
 }
 
-fn storeSequenceState(states: []f32, shape: SequenceShape, layer_count: usize, slot: usize, even: []const f32, odd: []const f32) !void {
-    if (slot > layer_count) return error.LayerIndexOutOfBounds;
-    const state_len = try shape.stateLen();
-    const seq_dim = try shape.seqDim();
-    const base = try checkedMul(slot, state_len);
-    if (states.len < base + state_len) return error.DataLengthMismatch;
-    if (even.len < seq_dim or odd.len < seq_dim) return error.DataLengthMismatch;
-    var t: usize = 0;
-    while (t < shape.seq_len) : (t += 1) {
-        const row = states[base + t * shape.dim2 ..][0..shape.dim2];
-        @memcpy(row[0..shape.dim], even[t * shape.dim ..][0..shape.dim]);
-        @memcpy(row[shape.dim..shape.dim2], odd[t * shape.dim ..][0..shape.dim]);
-    }
-}
-
-fn loadSequenceState(states: []const f32, shape: SequenceShape, layer_count: usize, slot: usize, even: []f32, odd: []f32) !void {
-    if (slot > layer_count) return error.LayerIndexOutOfBounds;
-    const state_len = try shape.stateLen();
-    const seq_dim = try shape.seqDim();
-    const base = try checkedMul(slot, state_len);
-    if (states.len < base + state_len) return error.DataLengthMismatch;
-    if (even.len < seq_dim or odd.len < seq_dim) return error.DataLengthMismatch;
-    var t: usize = 0;
-    while (t < shape.seq_len) : (t += 1) {
-        const row = states[base + t * shape.dim2 ..][0..shape.dim2];
-        @memcpy(even[t * shape.dim ..][0..shape.dim], row[0..shape.dim]);
-        @memcpy(odd[t * shape.dim ..][0..shape.dim], row[shape.dim..shape.dim2]);
-    }
-}
-
 fn forwardSequenceOnCore(core: *const RSFCore, x: *Tensor, mask: *const types.RSFSequenceMask, logdet_per_sequence: ?[]f32) !void {
     try validateModelMetadata(core);
     const shape = try sequenceShapeOf(x, mask, core);
@@ -1769,9 +1774,6 @@ fn backwardSequenceOnCore(
     const allocator = scratchAllocator();
     var scratch = try SequenceScratch.init(allocator, shape);
     defer scratch.deinit();
-    const states_len = try checkedMul(layer_count + 1, state_len);
-    const states = try allocator.alloc(f32, states_len);
-    defer allocator.free(states);
     const g1 = try allocator.alloc(f32, seq_dim);
     defer allocator.free(g1);
     const g2 = try allocator.alloc(f32, seq_dim);
@@ -1789,7 +1791,6 @@ fn backwardSequenceOnCore(
     var seq: usize = 0;
     while (seq < shape.num_sequences) : (seq += 1) {
         try gatherSequence(input, shape, seq, scratch.x1, scratch.x2);
-        try storeSequenceState(states, shape, layer_count, 0, scratch.x1, scratch.x2);
         var l: usize = 0;
         while (l < layer_count) : (l += 1) {
             const params = try core.layers[l].couplingParams();
@@ -1802,7 +1803,6 @@ fn backwardSequenceOnCore(
                 try core.oftb.forwardSliceInPlace(scratch.row);
                 scratch.splitRow(shape, t);
             }
-            try storeSequenceState(states, shape, layer_count, l + 1, scratch.x1, scratch.x2);
         }
         var check: usize = 0;
         while (check < state_len) : (check += 1) {
@@ -1810,7 +1810,7 @@ fn backwardSequenceOnCore(
             const token = check / shape.dim2;
             const within = check % shape.dim2;
             expected = output.data[(seq * shape.seq_len + token) * shape.dim2 + within];
-            const produced = states[layer_count * state_len + check];
+            const produced = if (within < shape.dim) scratch.x1[token * shape.dim + within] else scratch.x2[token * shape.dim + within - shape.dim];
             if (!valuesWithinTolerance(produced, expected, MODEL_CROSS_CHECK_ABS_TOL, MODEL_CROSS_CHECK_REL_TOL)) return error.StateMismatch;
         }
         try gatherSequence(grad_output, shape, seq, g1, g2);
@@ -1823,8 +1823,8 @@ fn backwardSequenceOnCore(
                 try core.oftb.backwardSliceInPlace(scratch.row);
                 scratch.splitGradientRow(shape, t, g1, g2);
             }
-            try loadSequenceState(states, shape, layer_count, idx - 1, scratch.x1, scratch.x2);
-            try loadSequenceState(states, shape, layer_count, idx, recovered1, recovered2);
+            @memcpy(recovered1, scratch.x1);
+            @memcpy(recovered2, scratch.x2);
             t = 0;
             while (t < shape.seq_len) : (t += 1) {
                 scratch.assembleGradientRow(shape, t, recovered1, recovered2);
@@ -1832,6 +1832,11 @@ fn backwardSequenceOnCore(
                 scratch.splitGradientRow(shape, t, recovered1, recovered2);
             }
             const params = try layer.couplingParams();
+            if (idx == 1) {
+                try gatherSequence(input, shape, seq, scratch.x1, scratch.x2);
+            } else {
+                _ = try tensor.causalCouplingInverse(params, mask.*, recovered1, recovered2, scratch.x1, scratch.x2, scratch.key, scratch.scale, scratch.trans);
+            }
             @memset(scratch.ds_weight[0..params_len], 0.0);
             @memset(scratch.dt_weight[0..params_len], 0.0);
             _ = try tensor.causalCouplingBackward(
@@ -1852,6 +1857,7 @@ fn backwardSequenceOnCore(
             try layer.recordCausalGaussNewton(params, mask, scratch.x2, logdet_weight, scratch.key);
             layer.rwlock.lock();
             defer layer.rwlock.unlock();
+            try layer.recordProducts(scratch.ds_weight, scratch.dt_weight, if (core.cfg.grad_mean) 1.0 / @as(f64, @floatFromInt(shape.seq_len)) else 1);
             if (layer.s_weight_grad) |*swg| {
                 if (swg.data.len >= params_len) {
                     var k: usize = 0;
@@ -1898,10 +1904,6 @@ fn disableGPU(core: *RSFCore) void {
             core.gpu_accel = null;
         }
     }
-    if (core.f16_buf) |buf| {
-        core.allocator.free(buf);
-        core.f16_buf = null;
-    }
     core.gpu_weight_version = 0;
 }
 fn validateF16Convertible(data: []const f32) !void {
@@ -1911,27 +1913,18 @@ fn validateF16Convertible(data: []const f32) !void {
         if (@abs(v) > max_f16) return error.NumericFailure;
     }
 }
-fn uploadLayerToAccel(core: *const RSFCore, layer: *const LayerCore, layer_index: usize, ga: *accel.RSFAccelerator, f16_buf: []f16) !void {
-    const per_layer = try checkedMul(core.dim, coupling_width);
-    if (f16_buf.len < per_layer) return error.DataLengthMismatch;
-    try validateTensor2DShape(&layer.s_weight, core.dim, coupling_width);
-    try validateTensor2DShape(&layer.t_weight, core.dim, coupling_width);
-    try validateF16Convertible(layer.s_weight.data);
-    try validateF16Convertible(layer.t_weight.data);
-    var i: usize = 0;
-    while (i < per_layer) : (i += 1) f16_buf[i] = @floatCast(layer.s_weight.data[i]);
-    try ga.setLayerWeightsS(layer_index, f16_buf[0..per_layer], core.dim, coupling_width);
-    i = 0;
-    while (i < per_layer) : (i += 1) f16_buf[i] = @floatCast(layer.t_weight.data[i]);
-    try ga.setLayerWeightsT(layer_index, f16_buf[0..per_layer], core.dim, coupling_width);
-}
 fn validateAcceleratorAgainstCPU(core: *const RSFCore, ga: *accel.RSFAccelerator) !void {
     const dim2 = try checkedMul(core.dim, 2);
     const allocator = scratchAllocator();
     var probe = try Tensor.init(allocator, &.{ GPU_VALIDATION_BATCH, dim2 });
     defer probe.deinit();
     var prng = types.PRNG.init(GPU_VALIDATION_SEED);
-    for (probe.data) |*v| v.* = prng.float() * 0.5 - 0.25;
+    @memset(probe.data, 0);
+    probe.data[dim2] = 1;
+    probe.data[dim2 * 3 - 1] = -1;
+    for ([_]f32{ 0.02, 0.25, 1.0 }, 3..) |amplitude, row| {
+        for (probe.data[row * dim2 ..][0..dim2]) |*v| v.* = (prng.float() * 2 - 1) * amplitude;
+    }
     var expected = try tensorClone(allocator, &probe);
     defer expected.deinit();
     try forwardOnCore(core, &expected);
@@ -1957,25 +1950,29 @@ fn syncAllLayersGPU(core: *RSFCore) !void {
         try validateF16Convertible(layer.s_weight.data);
         try validateF16Convertible(layer.t_weight.data);
     }
-    const local_f16 = try core.allocator.alloc(f16, per_layer);
-    var local_f16_owned = true;
-    errdefer if (local_f16_owned) core.allocator.free(local_f16);
+    const count = try checkedMul(layer_count, per_layer);
+    const s = try core.allocator.alloc(f32, count);
+    defer core.allocator.free(s);
+    const t = try core.allocator.alloc(f32, count);
+    defer core.allocator.free(t);
+    const zeros = try core.allocator.alloc(f32, try checkedMul(layer_count, try checkedMul(core.dim, 3)));
+    defer core.allocator.free(zeros);
+    @memset(zeros, 0);
+    for (core.layers, 0..) |layer, i| {
+        @memcpy(s[i * per_layer ..][0..per_layer], layer.s_weight.data);
+        @memcpy(t[i * per_layer ..][0..per_layer], layer.t_weight.data);
+    }
     const accel_model_dim = try checkedMul(core.dim, 2);
     var staged_accel = accel.RSFAccelerator.initMultiLayer(accel_model_dim, layer_count, core.allocator) catch return error.NoGPUAvailable;
     var staged_owned = true;
     errdefer if (staged_owned) staged_accel.deinit();
     try staged_accel.setClipRange(@floatCast(core.cfg.clip_min), @floatCast(core.cfg.clip_max));
-    var index: usize = 0;
-    while (index < layer_count) : (index += 1) {
-        try uploadLayerToAccel(core, &core.layers[index], index, &staged_accel, local_f16);
-    }
+    staged_accel.diffusion_enabled = core.cfg.global_diffusion;
+    try staged_accel.setOptimizerState(s, t, zeros[0..count], zeros[0..count], zeros, zeros, 0);
     try validateAcceleratorAgainstCPU(core, &staged_accel);
     if (core.gpu_accel) |*ga| ga.deinit();
-    if (core.f16_buf) |buf| core.allocator.free(buf);
     core.gpu_accel = staged_accel;
     staged_owned = false;
-    core.f16_buf = local_f16;
-    local_f16_owned = false;
     core.gpu_weight_version = core.cpu_weight_version;
     core.gpu_available.store(1, .monotonic);
     success = true;
@@ -2016,22 +2013,14 @@ fn tryForwardGPU(core: *RSFCore, x: *Tensor) bool {
 }
 fn gpuPathSelected(core: *const RSFCore) bool {
     if (comptime !accel.gpu_enabled) return false;
-    return core.gpu_available.load(.monotonic) != 0 or modelGPUCompatible(core);
+    return core.gpu_available.load(.monotonic) != 0;
 }
 fn forwardDispatchOnCore(core: *RSFCore, x: *Tensor) !void {
     try validateTensor2D(x);
     const dim2 = try checkedMul(core.dim, 2);
     if (x.shape.dims[1] != dim2) return error.ShapeMismatch;
     if (x.shape.dims[0] == 0) return error.InvalidBatchSize;
-    if (comptime accel.gpu_enabled) {
-        if (modelGPUCompatible(core)) {
-            if (tryForwardGPU(core, x)) return;
-            syncAllLayersGPU(core) catch {};
-            if (tryForwardGPU(core, x)) return;
-        } else if (core.gpu_available.load(.monotonic) != 0 or core.gpu_accel != null or core.f16_buf != null or core.gpu_weight_version != 0) {
-            disableGPU(core);
-        }
-    }
+    if (tryForwardGPU(core, x)) return;
     try forwardOnCore(core, x);
 }
 fn bumpWeightVersion(core: *RSFCore) void {
@@ -2310,7 +2299,7 @@ pub const RSFLatentState = struct {
     }
 
     pub fn inverseThrough(self: *RSFLatentState, model: *RSF) !void {
-        self.log_det -= try model.inverseLatentWithLogDet(self);
+        self.log_det += try model.inverseLatentWithLogDet(self);
     }
 
     pub fn roundtripError(self: *const RSFLatentState, model: *RSF, allocator: Allocator) !f32 {
@@ -2363,6 +2352,9 @@ pub const RSF = struct {
         return initWithConfig(allocator, model_dim, num_layers, .{});
     }
     pub fn initWithConfig(allocator: Allocator, model_dim: usize, num_layers: usize, cfg: RSFConfig) !RSF {
+        return initModel(allocator, model_dim, num_layers, cfg, true);
+    }
+    pub fn initModel(allocator: Allocator, model_dim: usize, num_layers: usize, cfg: RSFConfig, upload: bool) !RSF {
         try validateModelConfigValues(model_dim, num_layers, cfg);
         _ = try checkedMul(model_dim, coupling_width);
         _ = try checkedMul(model_dim, 2);
@@ -2381,7 +2373,6 @@ pub const RSF = struct {
             .gpu_available = std.atomic.Value(u8).init(0),
             .gpu_weight_version = 0,
             .cpu_weight_version = 1,
-            .f16_buf = null,
             .oftb = try initOFTBForConfig(model_dim, cfg.global_diffusion),
             .layer_applications = std.atomic.Value(usize).init(0),
             .frontier_depth = std.atomic.Value(usize).init(0),
@@ -2408,7 +2399,7 @@ pub const RSF = struct {
             initialized += 1;
         }
         try validateModelMetadata(core);
-        if (modelGPUCompatible(core)) {
+        if (upload and modelGPUCompatible(core)) {
             syncAllLayersGPU(core) catch disableGPU(core);
         }
         const id = try registerModelCore(core);
@@ -2666,6 +2657,26 @@ pub const RSF = struct {
         @memcpy(t_out[0..expected], target.t_weight.data[0..expected]);
     }
 
+    pub fn commitWeights(self: *RSF, s: []const Tensor, t: []const Tensor) !void {
+        const id = try handleId(self.id);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lock();
+        defer core.rwlock.unlock();
+        try validateModelMetadata(core);
+        if (s.len != core.layers.len or t.len != s.len) return error.ShapeMismatch;
+        for (core.layers, s, t) |layer, sw, tw| {
+            if (layer.s_weight.data.len != sw.data.len or layer.t_weight.data.len != tw.data.len) return error.DataLengthMismatch;
+            try ensureFiniteSlice(sw.data);
+            try ensureFiniteSlice(tw.data);
+        }
+        for (core.layers, s, t) |*layer, sw, tw| {
+            @memcpy(layer.s_weight.data, sw.data);
+            @memcpy(layer.t_weight.data, tw.data);
+        }
+        bumpWeightVersion(core);
+        refreshGPUAfterWeightChange(core);
+    }
     pub fn writeLayerWeights(self: *RSF, layer: usize, s_in: []const f32, t_in: []const f32) !void {
         const id = try handleId(self.id);
         const core = try acquireModelCore(id);
@@ -2720,21 +2731,17 @@ pub const RSF = struct {
         const model_dim = core.dim;
         const expected = try checkedMul(model_dim, 3);
         if (out.len < expected) return error.InvalidDataLength;
-        const grad = switch (branch) {
-            .s => target.s_weight_grad orelse return error.NoGradients,
-            .t => target.t_weight_grad orelse return error.NoGradients,
-        };
         target.rwlock.lockShared();
         defer target.rwlock.unlockShared();
-        try validateTensor2DShape(&grad, model_dim, coupling_width);
-        try ensureFiniteSlice(grad.data);
-        var d: usize = 0;
-        while (d < model_dim) : (d += 1) {
-            const g_w = grad.data[d * coupling_width + WEIGHT_COLUMN];
-            const g_b = grad.data[d * coupling_width + BIAS_COLUMN];
-            out[d * 3 + 0] = g_w * g_w;
-            out[d * 3 + 1] = g_w * g_b;
-            out[d * 3 + 2] = g_b * g_b;
+        const products = target.sample_products orelse return error.NoGradients;
+        const offset: usize = switch (branch) {
+            .s => 0,
+            .t => expected,
+        };
+        const divisor: f64 = if (target.grad_mean) @floatFromInt(@max(target.product_count, 1)) else 1;
+        for (products[offset..][0..expected], out[0..expected]) |sum, *value| {
+            value.* = @floatCast(sum / divisor);
+            if (!std.math.isFinite(value.*)) return error.NonFinite;
         }
     }
 
@@ -2796,6 +2803,9 @@ pub const RSF = struct {
             defer target.rwlock.unlock();
             for (s_grad.data) |*v| v.* *= scale;
             for (t_grad.data) |*v| v.* *= scale;
+            if (target.sample_products) |products| {
+                for (products) |*v| v.* *= @as(f64, scale) * scale;
+            }
         }
     }
 
@@ -2824,6 +2834,7 @@ pub const RSF = struct {
         }
         target.rwlock.lock();
         defer target.rwlock.unlock();
+        try target.recordProducts(s_in, t_in, 1);
         k = 0;
         while (k < expected) : (k += 1) {
             s_grad.data[k] += s_in[k];
@@ -2929,8 +2940,8 @@ pub const RSF = struct {
         const per_row = try allocator.alloc(f32, shape.batch);
         defer allocator.free(per_row);
         core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
         try forwardLogDetOnCore(core, &blocked, per_row);
-        core.rwlock.unlockShared();
         try blockedTensorToLatent(&blocked, state);
         return try meanLogDet(per_row, shape.batch);
     }
@@ -2948,8 +2959,8 @@ pub const RSF = struct {
         const per_row = try allocator.alloc(f32, shape.batch);
         defer allocator.free(per_row);
         core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
         try inverseLogDetOnCore(core, &blocked, per_row);
-        core.rwlock.unlockShared();
         try blockedTensorToLatent(&blocked, state);
         return try meanLogDet(per_row, shape.batch);
     }
@@ -3096,7 +3107,7 @@ pub const RSF = struct {
         defer gin.deinit();
         try latentToBlockedTensor(&result.z, &z_blocked);
         try latentToBlockedTensor(&result.w, &w_blocked);
-        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, false);
+        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, result.logdet_total, false);
         try blockedTensorToLatent(&gin, grad_input_out);
     }
 
@@ -3120,7 +3131,7 @@ pub const RSF = struct {
         defer gin.deinit();
         try latentToBlockedTensor(&result.z, &z_blocked);
         try latentToBlockedTensor(&result.w, &w_blocked);
-        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, true);
+        try midpointBackwardOnCore(core, &z_blocked, &w_blocked, &gin, 0, split.forward_layers, layer_count, grad_scale, logdet_weight, result.logdet_total, true);
         try blockedTensorToLatent(&gin, grad_input_out);
     }
 
@@ -3307,7 +3318,6 @@ pub const RSF = struct {
             .gpu_available = std.atomic.Value(u8).init(0),
             .gpu_weight_version = 0,
             .cpu_weight_version = 1,
-            .f16_buf = null,
             .oftb = try initOFTBForConfig(model_dim, loaded_cfg.global_diffusion),
             .layer_applications = std.atomic.Value(usize).init(0),
             .frontier_depth = std.atomic.Value(usize).init(0),
@@ -3371,9 +3381,10 @@ pub const RSF = struct {
                     const bits = try r.readInt(u32, .little);
                     crcUpdateU32LE(&hasher, bits);
                     const value: f32 = @bitCast(bits);
-                    if (!std.math.isFinite(value) or value < 0.0) return error.NonFinite;
+                    if (!std.math.isFinite(value)) return error.NonFinite;
                     blk[k] = value;
                 }
+                if (!tensor.validCovarianceBlocks(blk)) return error.InvalidCovariance;
                 core.layers[g].gn_block = blk;
             }
         }
@@ -3596,7 +3607,7 @@ fn writeSnapshot(snapshot: *const SavedModelSnapshot, w: anytype) !void {
     var g: usize = 0;
     while (g < snapshot.layers.len) : (g += 1) {
         const gn = snapshot.layers[g].gn_block;
-        if (gn.len < gn_len) return error.InvalidModelState;
+        if (gn.len < gn_len or !tensor.validCovarianceBlocks(gn)) return error.InvalidModelState;
         var k: usize = 0;
         while (k < gn_len) : (k += 1) {
             const bits = @as(u32, @bitCast(gn[k]));
@@ -3606,3 +3617,92 @@ fn writeSnapshot(snapshot: *const SavedModelSnapshot, w: anytype) !void {
     }
     try w.writeInt(u32, hasher.final(), .little);
 }
+
+pub const CausalDecoder = struct {
+    allocator: Allocator,
+    model_id: u64,
+    version: u64,
+    sums: []f64,
+    next: []f32,
+    scratch: []f32,
+    position: usize = 0,
+
+    pub fn init(allocator: Allocator, model: *const RSF) !CausalDecoder {
+        const id = try handleId(model.id);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
+        const count = try checkedMul(core.num_layers, core.dim);
+        const sums = try allocator.alloc(f64, count);
+        errdefer allocator.free(sums);
+        @memset(sums, 0);
+        const next = try allocator.alloc(f32, count);
+        errdefer allocator.free(next);
+        return .{ .allocator = allocator, .model_id = id, .version = core.cpu_weight_version, .sums = sums, .next = next, .scratch = try allocator.alloc(f32, try checkedMul(core.dim, 2)) };
+    }
+
+    pub fn deinit(self: *CausalDecoder) void {
+        self.allocator.free(self.sums);
+        self.allocator.free(self.next);
+        self.allocator.free(self.scratch);
+    }
+
+    pub fn advance(self: *CausalDecoder, input: []const f32, output: []f32) !void {
+        const core = try acquireModelCore(self.model_id);
+        defer releaseModelCore(self.model_id);
+        core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
+        if (self.version != core.cpu_weight_version) return error.StateMismatch;
+        const h = core.dim;
+        if (input.len != h * 2 or output.len != h * 2 or slicesAlias(input, output)) return error.InvalidArgument;
+        try ensureFiniteSlice(input);
+        const divisor = @sqrt(@as(f32, @floatFromInt(@max(self.position, 1))));
+        @memcpy(output, input);
+        for (core.layers, 0..) |*layer, l| {
+            std.mem.rotate(f32, output, (l + 1) % output.len);
+            const params = try layer.couplingParams();
+            for (0..h) |j| {
+                const k = l * h + j;
+                const key = @as(f32, @floatCast(self.sums[k])) / divisor;
+                const raw = @as(f64, params.scaleWeight(j)) * key + params.scaleBias(j);
+                const scale: f32 = @floatCast(std.math.clamp(raw, params.clip_min, params.clip_max));
+                self.next[k] = output[h + j];
+                output[j] = @floatCast(@as(f64, output[j]) * @exp(@as(f64, scale)));
+                output[h + j] = @floatCast(@as(f64, output[h + j]) + (@as(f64, params.translationWeight(j)) * output[j] + params.translationBias(j)));
+            }
+            try core.oftb.forwardSliceInPlace(output);
+        }
+        try ensureFiniteSlice(output);
+        @memcpy(self.scratch, output);
+        var l = core.num_layers;
+        while (l > 0) {
+            l -= 1;
+            const params = try core.layers[l].couplingParams();
+            try core.oftb.inverseSliceInPlace(self.scratch);
+            for (0..h) |j| {
+                const key = @as(f32, @floatCast(self.sums[l * h + j])) / divisor;
+                const raw = @as(f64, params.scaleWeight(j)) * key + params.scaleBias(j);
+                const scale: f32 = @floatCast(std.math.clamp(raw, params.clip_min, params.clip_max));
+                self.scratch[h + j] = @floatCast(@as(f64, self.scratch[h + j]) - (@as(f64, params.translationWeight(j)) * self.scratch[j] + params.translationBias(j)));
+                self.scratch[j] = @floatCast(@as(f64, self.scratch[j]) * @exp(-@as(f64, scale)));
+            }
+            std.mem.rotate(f32, self.scratch, (output.len - (l + 1) % output.len) % output.len);
+        }
+        var signal: f64 = 0;
+        var noise: f64 = 0;
+        for (input, self.scratch) |x, y| {
+            if (!std.math.isFinite(y)) return error.NonFinite;
+            const e = @as(f64, x) - y;
+            signal += @as(f64, x) * x;
+            noise += e * e;
+        }
+        if (noise > 1e-14 * @as(f64, @floatFromInt(input.len)) + signal * 2.5e-7) return error.InferenceInversionDrift;
+        self.position = try std.math.add(usize, self.position, 1);
+        for (self.sums, self.next) |*sum, v| sum.* += v;
+    }
+
+    fn slicesAlias(a: []const f32, b: []const f32) bool {
+        return @intFromPtr(a.ptr) < @intFromPtr(b.ptr) + b.len * 4 and @intFromPtr(b.ptr) < @intFromPtr(a.ptr) + a.len * 4;
+    }
+};

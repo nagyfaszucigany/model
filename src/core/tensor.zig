@@ -2673,6 +2673,17 @@ pub fn main() !void {
 pub const coupling_width: usize = 2;
 pub const coupling_weight_column: usize = 0;
 pub const coupling_bias_column: usize = 1;
+pub fn validCovarianceBlocks(values: []const f32) bool {
+    if (values.len % 3 != 0) return false;
+    for (0..values.len / 3) |i| {
+        const a: f64 = values[i * 3];
+        const b: f64 = values[i * 3 + 1];
+        const c: f64 = values[i * 3 + 2];
+        if (!std.math.isFinite(a) or !std.math.isFinite(b) or !std.math.isFinite(c) or a < 0 or c < 0 or b * b > a * c * (1 + 8 * std.math.floatEps(f32))) return false;
+    }
+    return true;
+}
+
 pub const rsf_default_clip_min: f32 = -5.0;
 pub const rsf_default_clip_max: f32 = 5.0;
 
@@ -2728,7 +2739,7 @@ pub fn clipCoupling(value: f32, clip_min: f32, clip_max: f32) f32 {
 }
 
 pub fn couplingSaturates(raw: f32, clip_min: f32, clip_max: f32) bool {
-    return raw < clip_min or raw > clip_max;
+    return raw <= clip_min or raw >= clip_max;
 }
 
 pub fn couplingScaleFromInput(params: RSFCouplingParams, x2_value: f32, d: usize) f32 {
@@ -2774,7 +2785,7 @@ pub fn couplingInverseHalves(params: RSFCouplingParams, y1: []f32, y2: []f32, sc
     while (d < dim) : (d += 1) {
         const raw = params.scaleWeight(d) * y2[d] + params.scaleBias(d);
         const clipped = clipCoupling(raw, params.clip_min, params.clip_max);
-        logdet += clipped;
+        logdet -= clipped;
         const factor = @exp(clipped);
         scale[d] = factor;
         y1[d] /= factor;
@@ -3097,7 +3108,7 @@ pub fn couplingInvertedFlowAdjointRow(
         const x2 = y2 - w_t * y1 - b_t;
         const raw = w_s * x2 + b_s;
         const clipped = clipCoupling(raw, params.clip_min, params.clip_max);
-        logdet += clipped;
+        logdet -= clipped;
         const saturated = couplingSaturates(raw, params.clip_min, params.clip_max);
         const inv_scale = @exp(-clipped);
         const x1 = y1 * inv_scale;
@@ -3691,7 +3702,7 @@ pub fn causalCouplingForward(
     @memset(k, 0.0);
     while (t < seq_len) : (t += 1) {
         const base = t * dim;
-        causalKeyAccumulate(mask, x2, t, k);
+        if (!mask.full_causal) causalKeyAccumulate(mask, x2, t, k);
         var d: usize = 0;
         while (d < dim) : (d += 1) {
             const raw = params.scaleWeight(d) * k[d] + params.scaleBias(d);
@@ -3705,7 +3716,9 @@ pub fn causalCouplingForward(
         while (d < dim) : (d += 1) {
             const shift = params.translationWeight(d) * y1[base + d] + params.translationBias(d);
             trans[d] = shift;
-            y2[base + d] = x2[base + d] + shift;
+            const original = x2[base + d];
+            if (mask.full_causal) k[d] += original;
+            y2[base + d] = original + shift;
         }
     }
     return logdet;
@@ -3743,14 +3756,15 @@ pub fn causalCouplingInverse(
     t = 0;
     while (t < seq_len) : (t += 1) {
         const base = t * dim;
-        causalKeyAccumulate(mask, x2, t, k);
+        if (!mask.full_causal) causalKeyAccumulate(mask, x2, t, k);
         for (0..dim) |d| {
             const raw = params.scaleWeight(d) * k[d] + params.scaleBias(d);
             const clipped = clipCoupling(raw, params.clip_min, params.clip_max);
-            logdet += clipped;
+            logdet -= clipped;
             const factor = @exp(clipped);
             scale[d] = factor;
             x1[base + d] = y1[base + d] / factor;
+            if (mask.full_causal) k[d] += x2[base + d];
         }
     }
     return logdet;
@@ -3786,7 +3800,7 @@ pub fn causalCouplingBackward(
     var logdet: f64 = 0.0;
     for (0..seq_len) |t| {
         const base = t * dim;
-        causalKeyAccumulate(mask, x2_in, t, k);
+        if (!mask.full_causal) causalKeyAccumulate(mask, x2_in, t, k);
         for (0..dim) |d| {
             const w_s = params.scaleWeight(d);
             const w_t = params.translationWeight(d);
@@ -3806,7 +3820,8 @@ pub fn causalCouplingBackward(
             dt_weight[d * coupling_width + coupling_weight_column] += g2 * y1_value;
             dt_weight[d * coupling_width + coupling_bias_column] += g2;
             dx1[base + d] = @exp(clipped) * mixed;
-            dx2[base + d] = g2 + w_s * ds;
+            dx2[base + d] = g2;
+            if (mask.full_causal) k[d] += x2_in[base + d];
         }
     }
     if (mask.full_causal) {
@@ -3822,16 +3837,17 @@ pub fn causalCouplingBackward(
             }
         }
     } else {
-        const incoming = key[0..dim];
-        for (0..seq_len) |i| {
-            const base = i * dim;
-            @memset(incoming, 0.0);
-            for (i + 1..seq_len) |t| {
-                if (!mask.get(t, i)) continue;
-                const source = t * dim;
-                for (0..dim) |d| incoming[d] += ds_scratch[source + d];
+        const Scatter = struct {
+            dst: []f32,
+            row: []const f32,
+            params: RSFCouplingParams,
+            fn add(self: *@This(), j: usize) void {
+                for (self.row, 0..) |v, d| self.dst[j * self.row.len + d] += self.params.scaleWeight(d) * v;
             }
-            for (0..dim) |d| dx2[base + d] += params.scaleWeight(d) * incoming[d];
+        };
+        for (0..seq_len) |t| {
+            var scatter = Scatter{ .dst = dx2, .row = ds_scratch[t * dim ..][0..dim], .params = params };
+            mask.rowSetBits(t, &scatter, Scatter.add);
         }
     }
     return logdet;
@@ -3910,26 +3926,33 @@ pub fn causalCouplingForwardBatch(state: *Tensor, mask: *const types.RSFSequence
     var total_logdet: f64 = 0.0;
     for (0..token_count / mask.seq_len) |sequence| {
         const offset = sequence * mask.seq_len * row_width;
-        for (0..mask.seq_len) |t| for (0..dim) |d| {
-            const index = offset + t * row_width + d * 2;
-            scratch_K[t * dim + d] = state.data[index + 1];
-        };
+        for (0..mask.seq_len) |t| {
+            const row = offset + t * row_width;
+            const keys = scratch_K[t * dim ..][0..dim];
+            if (mask.full_causal) {
+                for (keys, 0..) |*v, d| v.* = if (t == 0) 0 else scratch_K[(t - 1) * dim + d] + state.data[row - row_width + d * 2 + 1];
+            } else {
+                @memset(keys, 0);
+                const Sum = struct {
+                    rows: []const f32,
+                    keys: []f32,
+                    fn add(self: *@This(), j: usize) void {
+                        for (self.keys, 0..) |*v, d| v.* += self.rows[2 * (j * self.keys.len + d) + 1];
+                    }
+                };
+                var sum = Sum{ .rows = state.data[offset..], .keys = keys };
+                mask.rowSetBits(t, &sum, Sum.add);
+            }
+        }
         for (0..mask.seq_len) |t| {
             const row = offset + t * row_width;
             for (0..dim) |d| {
-                var key: f32 = 0.0;
-                if (mask.full_causal) {
-                    for (0..t) |j| key += scratch_K[j * dim + d];
-                } else {
-                    for (0..mask.seq_len) |j| {
-                        if (mask.get(t, j)) key += scratch_K[j * dim + d];
-                    }
-                }
+                const key = scratch_K[t * dim + d];
                 const raw = params.scaleWeight(d) * key + params.scaleBias(d);
                 const clipped = clipCoupling(raw, clip_min, clip_max);
                 total_logdet += clipped;
                 const x1 = state.data[row + d * 2];
-                const x2 = scratch_K[t * dim + d];
+                const x2 = state.data[row + d * 2 + 1];
                 const y1 = x1 * @exp(clipped);
                 const shift = params.translationWeight(d) * y1 + params.translationBias(d);
                 state.data[row + d * 2] = y1;

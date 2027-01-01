@@ -37,7 +37,7 @@ pub const RankerConfig = struct {
     pub const HEAD_LAYERS: usize = 1;
     pub const HEAD_STATE: usize = 4;
     pub const HEAD_COUPLING_WIDTH: usize = 2;
-    pub const EXPORT_VERSION: u8 = 3;
+    pub const EXPORT_VERSION: u8 = 4;
     pub const EXPORT_VERSION_LEGACY: u8 = 2;
     pub const RAW_FUSE_DIVISOR: f32 = 10.0;
 };
@@ -1476,6 +1476,11 @@ pub const Ranker = struct {
             const bits: u32 = @bitCast(t_buf[i]);
             try writer.writeInt(u32, bits, .little);
         }
+        try writer.writeInt(u64, self.head_sfd.step_count, .little);
+        const cfg = self.head_sfd.cfg;
+        try writer.writeInt(u64, cfg.warmup_steps, .little);
+        try writer.writeByte(@intFromEnum(cfg.fisher_mode));
+        for ([_]f32{ cfg.beta1, cfg.fisher_gamma, cfg.fisher_epsilon, cfg.eps, cfg.clip_threshold, cfg.weight_floor, cfg.fisher_max, cfg.spectral_target }) |v| try writer.writeInt(u32, @bitCast(v), .little);
         const flat = try self.head_sfd.exportFlatState(self.allocator);
         defer self.allocator.free(flat);
         try writer.writeInt(u64, @intCast(flat.len), .little);
@@ -1495,7 +1500,7 @@ pub const Ranker = struct {
 
     pub fn readFrom(self: *Ranker, reader: anytype, byte_length: u64) !void {
         const version = try reader.readByte();
-        if (version != RankerConfig.EXPORT_VERSION and version != RankerConfig.EXPORT_VERSION_LEGACY) return error.InvalidVersion;
+        if (version < RankerConfig.EXPORT_VERSION_LEGACY or version > RankerConfig.EXPORT_VERSION) return error.InvalidVersion;
 
         const weight_count = try reader.readInt(u64, .little);
         const ngram_count = try reader.readInt(u64, .little);
@@ -1518,7 +1523,7 @@ pub const Ranker = struct {
         errdefer head.deinit();
         var head_sfd = try SFD.init(self.allocator, &head);
         errdefer head_sfd.deinit();
-        if (version == RankerConfig.EXPORT_VERSION) {
+        if (version >= 3) {
             _ = try reader.readInt(u64, .little);
             if ((try reader.readInt(u64, .little)) != self.model_dim) return Error.RSFModelMismatch;
             if ((try reader.readByte()) != @intFromBool(self.model_global_diffusion)) return Error.RSFModelMismatch;
@@ -1532,11 +1537,20 @@ pub const Ranker = struct {
             if ((try reader.readInt(u64, .little)) != head_pair_len) return error.InvalidParameter;
             var translation: [head_pair_len]f32 = undefined;
             try readFiniteValues(reader, &translation);
+            if (version >= 4) {
+                head_sfd.step_count = try reader.readInt(u64, .little);
+                const cfg = &head_sfd.cfg;
+                cfg.warmup_steps = std.math.cast(usize, try reader.readInt(u64, .little)) orelse return error.InvalidParameter;
+                cfg.fisher_mode = try std.meta.intToEnum(@TypeOf(cfg.fisher_mode), try reader.readByte());
+                for ([_]*f32{ &cfg.beta1, &cfg.fisher_gamma, &cfg.fisher_epsilon, &cfg.eps, &cfg.clip_threshold, &cfg.weight_floor, &cfg.fisher_max, &cfg.spectral_target }) |v| v.* = @bitCast(try reader.readInt(u32, .little));
+                try @import("../optimizer/sfd.zig").validateConfig(cfg.*);
+            }
             const state_len = try reader.readInt(u64, .little);
             const state = try head_sfd.exportFlatState(self.allocator);
             defer self.allocator.free(state);
             if (state_len != state.len) return error.InvalidParameter;
-            if (byte_length != core_bytes + 58 + 8 * head_pair_len + 4 * state_len) return error.InvalidParameter;
+            const extra: u64 = if (version >= 4) 49 else 0;
+            if (byte_length != core_bytes + extra + 58 + 8 * head_pair_len + 4 * state_len) return error.InvalidParameter;
             try readFiniteValues(reader, state);
             try head.writeLayerWeights(0, &scaling, &translation);
             try head_sfd.importFlatState(state);

@@ -41,6 +41,69 @@ pub extern "c" fn futhark_context_config_set_debugging(cfg: ?*struct_futhark_con
 pub extern "c" fn futhark_context_config_set_profiling(cfg: ?*struct_futhark_context_config, flag: c_int) void;
 pub extern "c" fn futhark_context_config_set_unified_memory(cfg: ?*struct_futhark_context_config, flag: c_int) void;
 
+pub const TrainingWorkspace = opaque {};
+pub extern "c" fn jaide_workspace_create() ?*TrainingWorkspace;
+pub extern "c" fn jaide_workspace_destroy(workspace: *TrainingWorkspace) void;
+pub extern "c" fn jaide_train_causal_wide_ex(
+    ctx: *struct_futhark_context,
+    out: *?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    targets: ?*struct_futhark_f16_3d,
+    frozen_weights: ?*struct_futhark_f16_2d,
+    target_ids: ?[*]const u32,
+    inputs: *struct_futhark_f16_3d,
+    lengths: [*]const i64,
+    scales: *struct_futhark_f16_3d,
+    translations: *struct_futhark_f16_3d,
+    gradient_scale: f32,
+    clip_min: f32,
+    clip_max: f32,
+    prediction_weight: f32,
+    workspace: *TrainingWorkspace,
+) c_int;
+
+pub extern "c" fn jaide_triple_wide_ex(
+    ctx: *struct_futhark_context,
+    out: *?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    targets: ?*struct_futhark_f16_3d,
+    frozen_weights: ?*struct_futhark_f16_2d,
+    target_ids: ?[*]const u32,
+    inputs: *struct_futhark_f16_3d,
+    lengths: [*]const i64,
+    scales: *struct_futhark_f16_3d,
+    translations: *struct_futhark_f16_3d,
+    gradient_scale: f32,
+    clip_min: f32,
+    clip_max: f32,
+    reconstruction_weight: f32,
+    prediction_weight: f32,
+    logdet_weight: f32,
+    workspace: *TrainingWorkspace,
+) c_int;
+
+pub extern "c" fn jaide_embedding_forward(
+    ctx: *struct_futhark_context,
+    out: *?*struct_futhark_f16_3d,
+    tokens: *struct_futhark_i64_1d,
+    lengths: *struct_futhark_i64_1d,
+    weights: *struct_futhark_f16_2d,
+    sequence: i64,
+    contextual: bool,
+) c_int;
+
+pub extern "c" fn jaide_clear_embedding_gradient(ctx: *struct_futhark_context, gradient: *struct_futhark_f32_2d) c_int;
+
+pub extern "c" fn jaide_embedding_backward(
+    ctx: *struct_futhark_context,
+    tokens: *struct_futhark_i64_1d,
+    lengths: *struct_futhark_i64_1d,
+    delta: *struct_futhark_f32_3d,
+    weights: *struct_futhark_f32_2d,
+    contextual: bool,
+) c_int;
+
+const cuda_compute_capability_major: c_int = 75;
+extern "c" fn cudaDeviceGetAttribute(value: *c_int, attr: c_int, device: c_int) c_uint;
+
 pub fn configureGpuContext(
     cfg: ?*struct_futhark_context_config,
     cache_file: ?[*:0]const u8,
@@ -59,9 +122,14 @@ pub fn configureGpuContext(
         futhark_context_config_set_profiling(cfg, @intFromBool(prof_on or dbg_on));
         futhark_context_config_set_unified_memory(cfg, if (unified) 1 else 0);
         futhark_context_config_set_device(cfg, device_name);
-        futhark_context_config_set_default_group_size(cfg, gpu_default_group_size);
-        futhark_context_config_set_default_num_groups(cfg, gpu_default_num_groups);
-        futhark_context_config_set_default_tile_size(cfg, gpu_default_tile_size);
+        var major: c_int = 0;
+        if (cudaDeviceGetAttribute(&major, cuda_compute_capability_major, device) != cuda.cudaSuccess)
+            return error.DeviceQueryFailed;
+        if (major != 10) {
+            futhark_context_config_set_default_group_size(cfg, gpu_default_group_size);
+            futhark_context_config_set_default_num_groups(cfg, gpu_default_num_groups);
+            futhark_context_config_set_default_tile_size(cfg, gpu_default_tile_size);
+        }
         if (cache_file) |path| futhark_context_config_set_cache_file(cfg, path);
         return;
     }
@@ -140,6 +208,10 @@ pub extern "c" fn futhark_entry_zeros_matrix_f32(
     cols: i64,
 ) c_int;
 
+pub extern "c" fn futhark_entry_gradient_factor(ctx: ?*struct_futhark_context, out: *f32, s: ?*const struct_futhark_f32_3d, t: ?*const struct_futhark_f32_3d, e: ?*const struct_futhark_f32_2d, limit: f32) c_int;
+pub extern "c" fn futhark_entry_gradient_factor_device(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_1d, s: ?*const struct_futhark_f32_3d, t: ?*const struct_futhark_f32_3d, e: ?*const struct_futhark_f32_2d, limit: f32) c_int;
+pub extern "c" fn futhark_entry_scale_stack_f32(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_3d, s: ?*const struct_futhark_f32_3d, factor: f32) c_int;
+
 pub extern "c" fn futhark_entry_scale_matrix_f32(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f32_2d,
@@ -153,6 +225,17 @@ pub extern "c" fn futhark_entry_clip_matrix_global_norm_f32(
     values: ?*const struct_futhark_f32_2d,
     clip_norm: f32,
 ) c_int;
+
+pub const GeometryTuple = opaque {};
+pub extern "c" fn futhark_entry_embedding_geometry(ctx: ?*struct_futhark_context, out: *?*GeometryTuple, source: ?*const struct_futhark_f16_2d) c_int;
+pub extern "c" fn futhark_free_opaque_tup7_f32_f32_f32_f32_f32_f32_f32(ctx: ?*struct_futhark_context, obj: *GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_0(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_1(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_2(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_3(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_4(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_5(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
+pub extern "c" fn futhark_project_opaque_tup7_f32_f32_f32_f32_f32_f32_f32_6(ctx: ?*struct_futhark_context, out: *f32, obj: *const GeometryTuple) c_int;
 
 pub extern "c" fn futhark_entry_embedding_sum_squares(
     ctx: ?*struct_futhark_context,
@@ -187,6 +270,43 @@ pub extern "c" fn futhark_entry_embedding_update_sfd_master(
     trust_ratio: f32,
     weight_floor: f32,
 ) c_int;
+pub const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16 = opaque {};
+pub extern "c" fn futhark_entry_embedding_update_sfd_with_shadow(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16,
+    master_weight: ?*const struct_futhark_f32_2d,
+    grad_weight: ?*const struct_futhark_f32_2d,
+    momentum_state: ?*const struct_futhark_f32_2d,
+    fisher_state: ?*const struct_futhark_f32_2d,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    optimizer_step: i64,
+    epsilon: f32,
+    trust_ratio: f32,
+    weight_floor: f32,
+) c_int;
+pub extern "c" fn futhark_entry_embedding_update_sfd_device(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16,
+    master_weight: ?*const struct_futhark_f32_2d,
+    grad_weight: ?*const struct_futhark_f32_2d,
+    momentum_state: ?*const struct_futhark_f32_2d,
+    fisher_state: ?*const struct_futhark_f32_2d,
+    factor: ?*const struct_futhark_f32_1d,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    optimizer_step: i64,
+    epsilon: f32,
+    trust_ratio: f32,
+    weight_floor: f32,
+) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_0(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_1(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_2(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f32_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_project_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16_3(ctx: ?*struct_futhark_context, out: *?*struct_futhark_f16_2d, value: *const struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
+pub extern "c" fn futhark_free_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16(ctx: ?*struct_futhark_context, value: *struct_futhark_opaque_tup4_arr2d_f32_arr2d_f32_arr2d_f32_arr2d_f16) c_int;
 
 pub extern "c" fn futhark_free_opaque_tup3_arr2d_f32_arr2d_f32_arr2d_f32(
     ctx: ?*struct_futhark_context,
@@ -259,6 +379,47 @@ pub extern "c" fn futhark_entry_rsf_stack_backward_gradients_fused(
     stages: i64,
 ) c_int;
 
+pub extern "c" fn futhark_entry_rsf_train_prediction(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    in1_targets: ?*const struct_futhark_f16_3d,
+    in2_originals: ?*const struct_futhark_f16_3d,
+    in3_lengths: ?*const struct_futhark_i64_1d,
+    in4_weights_s: ?*const struct_futhark_f16_3d,
+    in5_weights_t: ?*const struct_futhark_f16_3d,
+    in6_grad_mean: bool,
+    in7_gradient_scale: f32,
+    in8_clip_min: f32,
+    in9_clip_max: f32,
+    in10_reconstruction_alpha: f32,
+    in11_forward_scale: f32,
+    in12_logdet_weight: f32,
+    diffusion: bool,
+    radix: i64,
+    block: i64,
+    stages: i64,
+) c_int;
+pub extern "c" fn futhark_entry_rsf_train_causal(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup6_fused_stack_gradients,
+    in1_targets: ?*const struct_futhark_f16_3d,
+    in2_originals: ?*const struct_futhark_f16_3d,
+    in3_lengths: ?*const struct_futhark_i64_1d,
+    in4_weights_s: ?*const struct_futhark_f16_3d,
+    in5_weights_t: ?*const struct_futhark_f16_3d,
+    in6_grad_mean: bool,
+    in7_gradient_scale: f32,
+    in8_clip_min: f32,
+    in9_clip_max: f32,
+    in10_reconstruction_alpha: f32,
+    in11_forward_scale: f32,
+    in12_logdet_weight: f32,
+    diffusion: bool,
+    radix: i64,
+    block: i64,
+    stages: i64,
+) c_int;
+
 pub extern "c" fn futhark_free_opaque_tup6_arr3d_f32_arr3d_f32_arr3d_f32_f32_f32_f32(
     ctx: ?*struct_futhark_context,
     obj: ?*struct_futhark_opaque_tup6_fused_stack_gradients,
@@ -307,6 +468,22 @@ pub extern "c" fn futhark_entry_stack_update_sfd_block2x2_master(
     gradients: ?*const struct_futhark_f32_3d,
     momentum_state: ?*const struct_futhark_f32_3d,
     fisher_blocks: ?*const struct_futhark_f32_3d,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    optimizer_step: i64,
+    epsilon: f32,
+    trust_ratio: f32,
+    weight_floor: f32,
+) c_int;
+pub extern "c" fn futhark_entry_stack_update_sfd_block2x2_device(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup3_stack_sfd,
+    master_weights: ?*const struct_futhark_f32_3d,
+    gradients: ?*const struct_futhark_f32_3d,
+    momentum_state: ?*const struct_futhark_f32_3d,
+    fisher_blocks: ?*const struct_futhark_f32_3d,
+    factor: ?*const struct_futhark_f32_1d,
     learning_rate: f32,
     momentum_beta: f32,
     fisher_gamma: f32,

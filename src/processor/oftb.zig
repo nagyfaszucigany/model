@@ -12,6 +12,7 @@ pub const OFTB = struct {
 
     dim: usize,
     global_diffusion: bool,
+    legacy_negation: bool = false,
     layout: ?types.RSFDiffusionLayout,
 
     pub fn init(d: usize) OFTB {
@@ -119,6 +120,9 @@ pub const OFTB = struct {
         if (!self.diffusionEnabled()) return;
 
         try tensor.diffuseRowAccurateInPlace(data, layout);
+        if (self.legacy_negation) {
+            for (data) |*v| v.* = -v.*;
+        }
     }
 
     pub fn fastWalshHadamardTransformInPlace(data: []f32) !void {
@@ -139,6 +143,9 @@ pub const OFTB = struct {
         const layout = self.layout.?;
         if (data.len != layout.row_len) return error.DimensionMismatch;
         try tensor.globalDiffuseRowStack(data, layout);
+        if (self.legacy_negation) {
+            for (data) |*v| v.* = -v.*;
+        }
     }
 
     pub fn logDetContribution(self: OFTB) f32 {
@@ -165,6 +172,9 @@ pub const OFTB = struct {
             const base = r * total;
             if (base + total > rows.len) return;
             tensor.globalDiffuseRowUnchecked(rows[base .. base + total], layout);
+            if (self.legacy_negation) {
+                for (rows[base .. base + total]) |*v| v.* = -v.*;
+            }
         }
     }
 
@@ -263,8 +273,10 @@ pub const OFTB = struct {
         return 1.0;
     }
 
-    pub fn isSymplectic(_: OFTB) bool {
-        return true;
+    pub fn isSymplectic(self: OFTB) bool {
+        if (!self.diffusionEnabled()) return true;
+        const layout = self.layout.?;
+        return layout.radix == 1 and layout.stages < @ctz(layout.block);
     }
 
     pub fn isOrthogonal(_: OFTB) bool {

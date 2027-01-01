@@ -18,7 +18,11 @@ dependencies = [
     "modal>=1.5.4",
 ]
 
+[project.optional-dependencies]
+evaluation = ["numpy>=2.0", "pyarrow>=17"]
+
 [project.urls]
+Issues = "https://github.com/nagyfaszucigany/model/issues"
 Repository = "https://github.com/nagyfaszucigany/model"
 
 [project.scripts]

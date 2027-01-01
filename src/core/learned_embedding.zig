@@ -13,35 +13,28 @@ pub const LearnedEmbedding = struct {
     fisher: ?Tensor = null,
 
     pub fn init(allocator: Allocator, v_size: usize, d: usize, seed: u64) !LearnedEmbedding {
-        var w = try Tensor.init(allocator, &.{ v_size, d });
-        errdefer w.deinit();
-        var g = try Tensor.init(allocator, &.{ v_size, d });
-        errdefer g.deinit();
-        var v = try Tensor.init(allocator, &.{ v_size, d });
-        errdefer v.deinit();
-        @memset(g.data, 0.0);
-        @memset(v.data, 0.0);
+        const result = try initStorage(allocator, v_size, d);
+        const w = result.weight;
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
         var i: usize = 0;
         while (i < w.data.len) : (i += 1) {
             w.data[i] = (random.float(f32) - 0.5) * 0.02;
         }
-        return LearnedEmbedding{
-            .weight = w,
-            .grad = g,
-            .velocity = v,
-            .vocab_size = v_size,
-            .dim = d,
-            .allocator = allocator,
-        };
+        return result;
     }
 
     pub fn initWithWeights(allocator: Allocator, v_size: usize, d: usize, weights: []const f32) !LearnedEmbedding {
-        if (v_size == 0 or d == 0) return error.InvalidDimensions;
         const expected = std.math.mul(usize, v_size, d) catch return error.InvalidDimensions;
         if (weights.len != expected) return error.InvalidDimensions;
+        for (weights) |value| if (!std.math.isFinite(value)) return error.InvalidWeight;
+        const result = try initStorage(allocator, v_size, d);
+        @memcpy(result.weight.data, weights);
+        return result;
+    }
 
+    pub fn initStorage(allocator: Allocator, v_size: usize, d: usize) !LearnedEmbedding {
+        if (v_size == 0 or d == 0) return error.InvalidDimensions;
         var w = try Tensor.init(allocator, &.{ v_size, d });
         errdefer w.deinit();
         var g = try Tensor.init(allocator, &.{ v_size, d });
@@ -49,10 +42,7 @@ pub const LearnedEmbedding = struct {
         var v = try Tensor.init(allocator, &.{ v_size, d });
         errdefer v.deinit();
 
-        for (weights, 0..) |value, index| {
-            if (!std.math.isFinite(value)) return error.InvalidWeight;
-            w.data[index] = value;
-        }
+        @memset(w.data, 0.0);
         @memset(g.data, 0.0);
         @memset(v.data, 0.0);
 

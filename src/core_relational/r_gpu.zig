@@ -2582,7 +2582,7 @@ pub const RelationalGraphProcessingUnit = struct {
         self.rsf_rows_flowed += shape.batch;
         self.execution_cycles += dist.layer_count;
         try blockedToLatent(rows, state);
-        state.log_det -= @as(f32, @floatCast(total_logdet / @as(f64, @floatFromInt(shape.batch))));
+        state.log_det += @as(f32, @floatCast(total_logdet / @as(f64, @floatFromInt(shape.batch))));
     }
 
     pub fn forwardRSFSequence(
@@ -2733,7 +2733,7 @@ pub const RelationalGraphProcessingUnit = struct {
         self.rsf_rows_flowed += shape.batch;
         self.execution_cycles += dist.layer_count;
         try blockedToLatent(rows, state);
-        state.log_det -= total_logdet / @as(f32, @floatFromInt(shape.batch));
+        state.log_det += total_logdet / @as(f32, @floatFromInt(shape.batch));
     }
 
     pub fn backwardRSF(
@@ -3613,7 +3613,7 @@ fn causalInverseRange(
             const raw = params.scaleWeight(i) * scratch_k[i] + params.scaleBias(i);
             const clipped = core_tensor.clipCoupling(raw, params.clip_min, params.clip_max);
             scale[i] = clipped;
-            logdet += clipped;
+            logdet -= clipped;
         }
         const base = t * dim * 2;
         for (0..width) |i| {

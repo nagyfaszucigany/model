@@ -92,3 +92,50 @@ test "analytic Fisher block inverse is exact" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.25), inverse.inv11, 1.0e-12);
     try std.testing.expectEqual(@as(f64, 0.0), inverse.inv01);
 }
+
+test "strict and sparse causal Jacobians match central differences" {
+    const params = try tensor.RSFCouplingParams.init(&.{ 0.25, -0.125 }, &.{ -0.25, 0.5 }, 1, -5, 5);
+    const x = [_]f32{ 1, 2, -0.5, 0.75 };
+    const inputs = [_]f32{ 0.25, -0.5, 0.75, 1 };
+    const g1 = [_]f32{ 0.5, 1, 1.5, 2 };
+    const g2 = [_]f32{ -0.5, 0.25, -0.75, 1 };
+    for ([_]bool{ true, false }) |full| {
+        var mask = if (full) try types.RSFSequenceMask.initCausal(std.testing.allocator, 4) else try types.RSFSequenceMask.initBand(std.testing.allocator, 4, 1);
+        defer mask.deinit();
+        var a: [4]f32 = undefined;
+        var b: [4]f32 = undefined;
+        var key: [1]f32 = undefined;
+        var scale: [1]f32 = undefined;
+        var shift: [1]f32 = undefined;
+        var ga: [4]f32 = undefined;
+        var gb: [4]f32 = undefined;
+        var ds: [4]f32 = undefined;
+        var sw = [_]f32{ 0, 0 };
+        var tw = [_]f32{ 0, 0 };
+        const ld = try tensor.causalCouplingForward(params, mask, &x, &inputs, &a, &b, &key, &scale, &shift);
+        _ = try tensor.causalCouplingBackward(params, mask, &inputs, &a, &g1, &g2, 0.125, &sw, &tw, &ga, &gb, &key, &ds);
+        const ild = try tensor.causalCouplingInverse(params, mask, &a, &b, &a, &b, &key, &scale, &shift);
+        try std.testing.expectApproxEqAbs(ld, -ild, 1e-6);
+        for (0..4) |j| {
+            const h = 0.001;
+            var diff: f64 = 0;
+            for ([_]f32{ -1, 1 }) |sign| {
+                var data = inputs;
+                data[j] += sign * h;
+                var value = 0.125 * try tensor.causalCouplingForward(params, mask, &x, &data, &a, &b, &key, &scale, &shift);
+                for (0..4) |i| value += @as(f64, a[i]) * g1[i] + @as(f64, b[i]) * g2[i];
+                diff += sign * value;
+            }
+            try std.testing.expectApproxEqAbs(diff / (2 * h), @as(f64, gb[j]), 0.0003);
+        }
+    }
+    try std.testing.expect(tensor.couplingSaturates(-5, -5, 5));
+    try std.testing.expect(tensor.couplingSaturates(5, -5, 5));
+}
+
+test "signed covariance and small Fisher blocks" {
+    try std.testing.expect(tensor.validCovarianceBlocks(&.{ 1, -2, 4 }));
+    try std.testing.expect(!tensor.validCovarianceBlocks(&.{ 1, -2, 3 }));
+    const block = jaide.sfd.blockInverseFisher(0, 0, 0, 1e-8);
+    try std.testing.expectApproxEqRel(@as(f64, 1e8), block.inv00, 1e-12);
+}

@@ -1,4 +1,5 @@
 const std = @import("std");
+const gpu = @import("build_options").gpu_acceleration;
 const nccl = @import("nccl_bindings.zig");
 
 fn constOpaquePtrFrom(value: anytype) !*const anyopaque {
@@ -104,7 +105,7 @@ pub const GPUCoordinator = struct {
     world_size: usize,
     rank: usize,
     device_id: i32,
-    cuda_context: *nccl.CudaContext,
+    cuda_context: ?*nccl.CudaContext,
     nccl_comm: ?*nccl.ncclComm,
     cuda_stream: ?*anyopaque,
 
@@ -122,6 +123,10 @@ pub const GPUCoordinator = struct {
             return error.RankTooLarge;
         }
 
+        if (!gpu) {
+            if (world_size != 1 or local_rank != 0) return error.DistributedTrainingRequiresCUDA;
+            return .{ .world_size = 1, .rank = 0, .device_id = -1, .cuda_context = null, .nccl_comm = null, .cuda_stream = null };
+        }
         var device_count: c_int = 0;
         try checkCuda(nccl.cudaGetDeviceCount(&device_count), "cudaGetDeviceCount", error.CudaGetDeviceCountFailed);
         if (device_count <= 0) {
@@ -170,6 +175,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn abort(self: *GPUCoordinator) void {
+        if (!gpu) return;
         if (self.nccl_comm) |comm| {
             const context_pushed = if (self.pushContext()) |_| true else |_| false;
             defer if (context_pushed) popContext();
@@ -179,6 +185,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn deinit(self: *GPUCoordinator) void {
+        if (!gpu) return;
         self.pushContext() catch return;
         defer popContext();
 
@@ -199,7 +206,7 @@ pub const GPUCoordinator = struct {
     }
 
     fn pushContext(self: *GPUCoordinator) !void {
-        try checkDriver(nccl.cuCtxPushCurrent_v2(self.cuda_context), "cuCtxPushCurrent");
+        try checkDriver(nccl.cuCtxPushCurrent_v2(self.cuda_context.?), "cuCtxPushCurrent");
     }
 
     fn requireComm(self: *GPUCoordinator) !*nccl.ncclComm {
@@ -211,6 +218,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn allocDeviceMemory(self: *GPUCoordinator, size: usize) !*anyopaque {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         if (size == 0) {
             return error.InvalidAllocationSize;
         }
@@ -224,6 +232,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn freeDeviceMemory(self: *GPUCoordinator, ptr: ?*anyopaque) void {
+        if (!gpu) return;
         const device_pointer = ptr orelse return;
         self.pushContext() catch return;
         defer popContext();
@@ -249,6 +258,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn copyHostToDevice(self: *GPUCoordinator, dst: anytype, src: anytype, size: usize) !void {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         if (size == 0) {
             return;
         }
@@ -259,6 +269,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn copyDeviceToHost(self: *GPUCoordinator, dst: anytype, src: anytype, size: usize) !void {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         if (size == 0) {
             return;
         }
@@ -308,6 +319,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn prepareGradientReduction(self: *GPUCoordinator, pointer: *anyopaque, count: usize) !GradientReduction {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         if (count == 0) return error.EmptyBuffer;
         _ = try std.math.mul(usize, count, @sizeOf(f32));
         try self.pushContext();
@@ -324,6 +336,7 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn reduceGradient(self: *GPUCoordinator, gradient: *const GradientReduction) !void {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         const stream = try self.requireStream();
         try self.pushContext();
         defer popContext();
@@ -338,11 +351,11 @@ pub const GPUCoordinator = struct {
             const original_address = try std.math.add(usize, original_base, offset * @sizeOf(f32));
             const reduction_buffer = gradient.staging orelse @as(*anyopaque, @ptrFromInt(original_address));
             if (gradient.staging != null) {
-                try checkDriver(nccl.cuMemcpyPeerAsync(@intFromPtr(reduction_buffer), self.cuda_context, original_address, gradient.original_context, bytes, stream), "cuMemcpyPeerAsync(staging)");
+                try checkDriver(nccl.cuMemcpyPeerAsync(@intFromPtr(reduction_buffer), self.cuda_context.?, original_address, gradient.original_context, bytes, stream), "cuMemcpyPeerAsync(staging)");
             }
             try self.allReduceFloat32(reduction_buffer, reduction_buffer, elements);
             if (gradient.staging != null) {
-                try checkDriver(nccl.cuMemcpyPeerAsync(original_address, gradient.original_context, @intFromPtr(reduction_buffer), self.cuda_context, bytes, stream), "cuMemcpyPeerAsync(gradient)");
+                try checkDriver(nccl.cuMemcpyPeerAsync(original_address, gradient.original_context, @intFromPtr(reduction_buffer), self.cuda_context.?, bytes, stream), "cuMemcpyPeerAsync(gradient)");
             }
             offset += elements;
         }
@@ -350,14 +363,17 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn allReduceFloat32(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat32, .ncclSum, "ncclAllReduceFloat32Sum");
     }
 
     pub fn allReduceFloat32Max(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
+        if (!gpu) return error.DistributedTrainingRequiresCUDA;
         try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat32, .ncclMax, "ncclAllReduceFloat32Max");
     }
 
     pub fn synchronize(self: *GPUCoordinator) !void {
+        if (!gpu) return;
         const stream = try self.requireStream();
         try self.pushContext();
         defer popContext();

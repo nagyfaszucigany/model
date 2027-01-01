@@ -1,14 +1,8 @@
-let sanitize_f32 (v: f32) : f32 =
-  if f32.isnan v || f32.isinf v then 0f32 else v
-
-let finite32 (v: f64) : f32 =
-  let largest = 3.4028234663852886e38f64
-  in assert (!f64.isnan v) (f32.f64 (f64.max (-largest) (f64.min largest v)))
+import "sfd_common"
+import "graph_encoding"
 
 let to_half (v: f32) : f16 =
-  if f32.isnan v then 0f16 else f16.f32 (f32.max (-65504f32) (f32.min 65504f32 v))
-
-let wide (x: f32) = f64.f32 (sanitize_f32 x)
+  assert (f32.abs v <= 65504) (f16.f32 v)
 
 let dot64 [n] (x: [n]f32) (y: [n]f32) =
   f64.sum (map2 (\a b -> f64.f32 a * f64.f32 b) x y)
@@ -41,7 +35,7 @@ let fwht_stages [n] (x: [n]f32) (block: i64) (stages: i64) : [n]f32 =
 
 let mix_radix_blocks [n] (x: [n]f32) (block: i64) (radix: i64) : [n]f32 =
   let width = assert (block > 0 && radix > 0 && n % block == 0 && n / block == radix) block
-  let coeff = 2f64 / f64.i64 radix
+  let coeff = if radix == 1 then 0f64 else 2f64 / f64.i64 radix
   let offsets = tabulate width (\o ->
     coeff * f64.sum (tabulate radix (\b -> f64.f32 x[b * width + o])))
   in tabulate n (\i -> finite32 (f64.f32 x[i] - offsets[i % width]))
@@ -67,13 +61,7 @@ let spectral_normalize_matrix_exact [m] (w: [m][2]f32) (target: f32) : ([m][2]f3
   let safe_w = map (map sanitize_f32) w
   let sigma = gram_sigma_max_2col safe_w
   let normalized = rescale safe_w sigma target
-  in (normalized, finite32 sigma, finite32 (gram_sigma_max_2col normalized))
-
-let splitmix64 (value: u64) : u64 =
-  let z0 = value + 0x9E3779B97F4A7C15u64
-  let z1 = (z0 ^ (z0 >> 30u64)) * 0xBF58476D1CE4E5B9u64
-  let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
-  in z2 ^ (z2 >> 31u64)
+  in (normalized, finite32 (f64.min 3.4028234663852886e38f64 sigma), finite32 (gram_sigma_max_2col normalized))
 
 entry stack_spectral_normalize_exact [layers][rows]
   (weights: *[layers][rows][2]f32)
@@ -85,74 +73,17 @@ entry stack_spectral_normalize_exact [layers][rows]
   let after = reduce f32.max 0f32 (map (\(_, _, sigma) -> sigma) results)
   in (normalized, before, after)
 
-type optimizer = {lr:f64, beta:f64, gamma:f64, mc:f64, fc:f64, eps:f64, trust:f64, floor:f64}
-
-let coefficients (lr: f32) (beta: f32) (gamma: f32) (step: i64)
-                 (eps: f32) (trust: f32) (floor: f32) : optimizer =
-  let decay v = f64.f32 (f32.max 0 (f32.min 0.99999994f32 (sanitize_f32 v)))
-  let b = decay beta
-  let g = decay gamma
-  let t = f64.i64 (i64.max 1 step)
-  in {lr=f64.max 0 (wide lr), beta=b, gamma=g, mc=1-b f64.** t, fc=1-g f64.** t,
-      eps=f64.max 1e-12 (wide eps), trust=f64.max 0 (f64.min 1 (wide trust)),
-      floor=f64.max 1e-12 (wide floor)}
-
-let momentum_next (p: optimizer) (m: f32) (g: f32) =
-  finite32 (p.beta * wide m + (1-p.beta) * wide g)
-
-let trust_scale (p: optimizer) (w: f32) (delta: f64) =
-  let limit = p.trust * f64.max p.floor (f64.abs (wide w))
-  in if f64.abs delta > limit then limit / f64.abs delta else 1f64
-
-let apply_step (weight: f32) (delta: f64) (factor: f64) =
-  let updated = f32.f64 (wide weight - factor * delta)
-  in if f32.isinf updated || f32.isnan updated then sanitize_f32 weight else updated
-
-let cap_fisher_diag (v: f64) =
-  f32.f64 (f64.min 1e6 (f64.max 0 v))
-
-let fisher_block (a: f64) (b: f64) (c: f64) =
-  let aa = cap_fisher_diag a
-  let cc = cap_fisher_diag c
-  let product = f64.f32 aa * f64.f32 cc
-  let bound = f64.sqrt product
-  let cross = f32.f64 (f64.max (-bound) (f64.min bound b))
-  let bb = if f64.f32 cross * f64.f32 cross > product
-           then f32.from_bits (f32.to_bits cross - 1u32) else cross
-  in [aa,bb,cc]
-
-let sfd_block_2x2_update (p: optimizer) (w: [2]f32) (g: [2]f32) (m: [2]f32) (f: [3]f32)
-                         : ([2]f32, [2]f32, [3]f32) =
-  let mn = map2 (momentum_next p) m g
-  let prev = fisher_block (wide f[0]) (wide f[1]) (wide f[2])
-  let gw = wide g[0]
-  let gb = wide g[1]
-  let blend i x = p.gamma * f64.f32 prev[i] + (1-p.gamma) * x
-  let fn = fisher_block (blend 0 (gw*gw)) (blend 1 (gw*gb)) (blend 2 (gb*gb))
-  let a = f64.f32 fn[0]
-  let b = f64.f32 fn[1]
-  let c = f64.f32 fn[2]
-  let lam = p.eps * p.fc
-  let det = (a*c - b*b) + lam * (a + c + lam)
-  let x = f64.f32 mn[0]
-  let y = f64.f32 mn[1]
-  let rate = p.lr * p.fc / p.mc
-  let dw = rate * ((c*x - b*y) + lam*x) / det
-  let db = rate * ((a*y - b*x) + lam*y) / det
-  let factor = f64.min (trust_scale p w[0] dw) (trust_scale p w[1] db)
-  in ([apply_step w[0] dw factor, apply_step w[1] db factor], mn, fn)
-
 entry master_weights_to_f16_3d [layers][rows][columns] (weights: [layers][rows][columns]f32): *[layers][rows][columns]f16 =
   map (map (map to_half)) weights
 
 entry master_weights_to_f16_2d [rows][columns] (weights: [rows][columns]f32): *[rows][columns]f16 =
   map (map to_half) weights
 
-entry stack_update_sfd_block2x2_master [layers][rows]
-  (master_weights: *[layers][rows][2]f32)
-  (gradients: [layers][rows][2]f32)
-  (momentum: *[layers][rows][2]f32)
-  (fisher_blocks: *[layers][rows][3]f32)
+entry stack_update_sfd_block2x2_master [layers][rows][width]
+  (master_weights: [layers][rows][2]f32)
+  (gradients: [layers][rows][width]f32)
+  (momentum: [layers][rows][2]f32)
+  (fisher_blocks: [layers][rows][3]f32)
   (lr: f32) (beta1: f32) (beta2: f32) (step: i64) (eps: f32) (trust_ratio: f32) (weight_floor: f32)
   : (*[layers][rows][2]f32, *[layers][rows][2]f32, *[layers][rows][3]f32) =
   let p = coefficients lr beta1 beta2 step eps trust_ratio weight_floor
@@ -161,13 +92,10 @@ entry stack_update_sfd_block2x2_master [layers][rows]
       map (map (\(_,m,_) -> m)) updates,
       map (map (\(_,_,f) -> f)) updates)
 
-entry embedding_update_sfd_master [vocab_size][dim]
-  (master_weight: *[vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
-  (momentum_state: *[vocab_size][dim]f32) (fisher_state: *[vocab_size][dim]f32)
-  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (optimizer_step: i64) (epsilon: f32)
-  (trust_ratio: f32) (weight_floor: f32)
+let embedding_step [vocab_size][dim] (p: optimizer)
+  (master_weight: [vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
+  (momentum_state: [vocab_size][dim]f32) (fisher_state: [vocab_size][dim]f32)
   : ([vocab_size][dim]f32, [vocab_size][dim]f32, [vocab_size][dim]f32) =
-  let p = coefficients learning_rate momentum_beta fisher_gamma optimizer_step epsilon trust_ratio weight_floor
   let momentum = map2 (map2 (momentum_next p)) momentum_state grad_weight
   let fisher = map2 (map2 (\f g ->
     let grad = wide g
@@ -178,8 +106,72 @@ entry embedding_update_sfd_master [vocab_size][dim]
     in apply_step w delta (trust_scale p w delta))) master_weight momentum fisher
   in (weights, momentum, fisher)
 
+entry embedding_update_sfd_master [vocab_size][dim]
+  (master_weight: [vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
+  (momentum_state: [vocab_size][dim]f32) (fisher_state: [vocab_size][dim]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (optimizer_step: i64) (epsilon: f32)
+  (trust_ratio: f32) (weight_floor: f32)
+  : ([vocab_size][dim]f32, [vocab_size][dim]f32, [vocab_size][dim]f32) =
+  let p = coefficients learning_rate momentum_beta fisher_gamma optimizer_step epsilon trust_ratio weight_floor
+  in embedding_step p master_weight grad_weight momentum_state fisher_state
+
+entry embedding_update_sfd_with_shadow [vocab_size][dim]
+  (master_weight: [vocab_size][dim]f32) (grad_weight: [vocab_size][dim]f32)
+  (momentum_state: [vocab_size][dim]f32) (fisher_state: [vocab_size][dim]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (optimizer_step: i64) (epsilon: f32)
+  (trust_ratio: f32) (weight_floor: f32)
+  : ([vocab_size][dim]f32, [vocab_size][dim]f32, [vocab_size][dim]f32, *[vocab_size][dim]f16) =
+  let p = coefficients learning_rate momentum_beta fisher_gamma optimizer_step epsilon trust_ratio weight_floor
+  let (weights, momentum, fisher) = embedding_step p master_weight grad_weight momentum_state fisher_state
+  in (weights, momentum, fisher, map (map to_half) weights)
+
 entry zeros_matrix_f32 (rows: i64) (cols: i64) : *[rows][cols]f32 =
   replicate rows (replicate cols 0f32)
+
+let gradient_factor_value [l][h][v][d][w] (s:[l][h][w]f32) (t:[l][h][w]f32) (e:[v][d]f32) (limit:f32) : f32 =
+  let ss = flatten (map (\row -> row[:2]) (flatten s))
+  let tt = flatten (map (\row -> row[:2]) (flatten t))
+  let ee = flatten e
+  let norm = f64.sqrt (dot64 ss ss + dot64 tt tt + dot64 ee ee)
+  in assert (!f64.isnan norm && !f64.isinf norm && limit > 0)
+     (if norm > f64.f32 limit then f32.f64 (f64.f32 limit/norm) else 1)
+
+entry gradient_factor [l][h][v][d][w]
+  (s: [l][h][w]f32) (t: [l][h][w]f32) (e: [v][d]f32) (limit: f32) : f32 =
+  gradient_factor_value s t e limit
+
+entry gradient_factor_device [l][h][v][d][w]
+  (s: [l][h][w]f32) (t: [l][h][w]f32) (e: [v][d]f32) (limit: f32) : *[1]f32 =
+  [gradient_factor_value s t e limit]
+
+entry stack_update_sfd_block2x2_device [layers][rows][width]
+  (master: [layers][rows][2]f32) (grad: [layers][rows][width]f32)
+  (momentum: [layers][rows][2]f32) (fisher: [layers][rows][3]f32) (factor: [1]f32)
+  (lr: f32) (beta1: f32) (beta2: f32) (step: i64) (eps: f32) (trust: f32) (floor: f32)
+  : (*[layers][rows][2]f32, *[layers][rows][2]f32, *[layers][rows][3]f32) =
+  let p = coefficients lr beta1 beta2 step eps trust floor
+  let scale = factor[0]
+  let updates = map4 (map4 (\w g m f ->
+    let clipped = tabulate width (\j -> sanitize_f32 (g[j]*scale*(if j < 2 then 1 else scale)))
+    in sfd_block_2x2_update p w clipped m f)) master grad momentum fisher
+  in (map (map (\(w,_,_) -> w)) updates,
+      map (map (\(_,m,_) -> m)) updates,
+      map (map (\(_,_,f) -> f)) updates)
+
+entry embedding_update_sfd_device [vocab][dim]
+  (master: [vocab][dim]f32) (grad: [vocab][dim]f32)
+  (momentum: [vocab][dim]f32) (fisher: [vocab][dim]f32) (factor: [1]f32)
+  (lr: f32) (beta1: f32) (beta2: f32) (step: i64) (eps: f32) (trust: f32) (floor: f32)
+  : ([vocab][dim]f32, [vocab][dim]f32, [vocab][dim]f32, *[vocab][dim]f16) =
+  let p = coefficients lr beta1 beta2 step eps trust floor
+  let scale = wide factor[0]
+  let clipped = map (map (\g -> finite32 (wide g * scale))) grad
+  let (weights, next_momentum, next_fisher) = embedding_step p master clipped momentum fisher
+  in (weights, next_momentum, next_fisher, map (map to_half) weights)
+
+entry scale_stack_f32 [l][h][w] (s:[l][h][w]f32) (factor:f32) : *[l][h][w]f32 =
+  map (map (\row -> tabulate w (\j ->
+    sanitize_f32 (row[j]*factor*(if j<2 then 1 else factor))))) s
 
 entry scale_matrix_f32 [rows][columns] (values: *[rows][columns]f32) (scale_factor: f32) : *[rows][columns]f32 =
   map (map (\value -> finite32 (wide value * wide scale_factor))) values
@@ -278,41 +270,33 @@ entry embedding_spectral_normalize [vocab_size][dim]
   let final_v = if restart then axis else right
   let final_u = if restart then fallback else left
   let before = f64.max best (f64.sqrt largest)
-  let bound = if power_iters == 0 || dim <= 2 || vocab_size <= 2
-              then spectral_bound w
-              else before
+  let bound = spectral_bound w
   let normalized = rescale w bound target
   let after = norm64 (matvec normalized final_v)
   in (normalized, map f32.f64 final_u, map f32.f64 final_v, finite32 before, finite32 after)
 
-let graph_derive_qubit_states [n] (hashes: [n]u64) : ([n]f32, [n]f32, [n]f32, [n]f32) =
-  let pi = 3.14159265358979323846f32
-  let two_pi = 2f32 * pi
-  let inv_m = 1f32 / 1000000f32
-  let secondary = map splitmix64 hashes
-  let raw_re_a = map (\h -> f32.cos (two_pi * f32.u64 (h % 1000000u64) * inv_m)) hashes
-  let raw_im_a = map (\h -> f32.sin (two_pi * f32.u64 ((h >> 20u64) % 1000000u64) * inv_m)) hashes
-  let raw_re_b = map (\h -> f32.cos (two_pi * f32.u64 ((h >> 40u64) % 1000000u64) * inv_m)) hashes
-  let raw_im_b = map (\s -> f32.sin (two_pi * f32.u64 (s % 1000000u64) * inv_m)) secondary
-  let norms = map4 (\ra ia rb ib ->
-    let s = ra * ra + ia * ia + rb * rb + ib * ib
-    in if s > 1e-30f32 then f32.sqrt s else 1f32) raw_re_a raw_im_a raw_re_b raw_im_b
-  in (map2 (/) raw_re_a norms, map2 (/) raw_im_a norms, map2 (/) raw_re_b norms, map2 (/) raw_im_b norms)
-
 entry graph_batch_encode [n] (data_hashes: [n]u64) (seed: u64) : ([]u64, []f32, []f32, []f32, []f32, []i64, []i64) =
-  let seed_mix = splitmix64 seed
-  let mixed = map (\h -> splitmix64 (h ^ seed_mix)) data_hashes
-  let (re_a, im_a, re_b, im_b) = graph_derive_qubit_states mixed
-  let ne = n * 3
-  let edge_srcs = tabulate ne (\flat_i ->
-    let node_i = flat_i / 3
-    let pred_k = flat_i % 3
-    in if node_i > pred_k then node_i else -1i64)
-  let edge_tgts = tabulate ne (\flat_i ->
-    let node_i = flat_i / 3
-    let pred_k = flat_i % 3
-    in if node_i > pred_k then node_i - pred_k - 1 else -1i64)
-  in (copy data_hashes, re_a, im_a, re_b, im_b, edge_srcs, edge_tgts)
+  encode_graph data_hashes seed
+
+entry embedding_geometry [vocab][d] (source: [vocab][d]f16) : (f32,f32,f32,f32,f32,f32,f32) =
+  let n = i64.min 64 vocab
+  let size = f64.i64 (i64.max 1 n)
+  let rows = tabulate n (\i -> map (sanitize_f32 <-< f32.f16) source[i*vocab/n])
+  let energy = map (\v -> dot64 v v) rows
+  let total = f64.sum energy
+  let norms = map f64.sqrt energy
+  let center = map (\col -> f64.sum (map f64.f32 col)/size) (transpose rows)
+  let center_sq = f64.sum (map (\x -> x*x) center)
+  let var_mean = f64.max 0 (total/size-center_sq)/f64.i64 (i64.max 1 d)
+  let gram = tabulate n (\i -> tabulate n (\j -> dot64 rows[i] rows[j]))
+  let energy_sq = f64.sum (map (\x -> x*x) (flatten gram))
+  let effective_rank = if energy_sq > 0 then total*total/energy_sq else 0
+  let cosine = f64.sum (flatten (tabulate n (\i -> tabulate n (\j ->
+    if i == j || norms[i] == 0 || norms[j] == 0 then 0
+    else gram[i,j]/(norms[i]*norms[j]))))) / f64.max 1 (size*(size-1))
+  let lo = if n > 0 then reduce f64.min f64.inf norms else 0
+  in (finite32 lo, finite32 (f64.sum norms/size), finite32 (reduce f64.max 0 norms),
+      finite32 cosine, finite32 effective_rank, finite32 var_mean, finite32 (f64.sqrt center_sq))
 
 entry embedding_sum_squares [vocab_size][dim] (source: [vocab_size][dim]f16) : f32 =
   let squared = map (\row ->
@@ -449,31 +433,22 @@ let layer_adjoint [h] (p: flow) (inverse: bool) (shift: f64)
   let next = if inverse then rotate p left right else (left ++ right) :> [h*2]f32
   in (map (\(a,b,c,d,_,_) -> (a,b,c,d)) parts, next)
 
-let replay_size = 4i64
-
 let backprop [n][layers][h] (p: flow) (inverse: bool) (shift: f64)
     (ws: [layers][h][2]f16) (wt: [layers][h][2]f16)
-    (inputs: [n][h*2]f32) (gradient: [n][h*2]f32)
+    (inputs: [n][h*2]f32) (outputs: [n][h*2]f32) (gradient: [n][h*2]f32)
     (initial_s: *[layers][h][2]f64) (initial_t: *[layers][h][2]f64) =
-  loop (gs,gt,g) = (initial_s,initial_t,gradient) for chunk < (layers+replay_size-1)/replay_size do
-    let end = layers - chunk*replay_size
-    let start = i64.max 0 (end-replay_size)
-    let count = end-start
-    let (checkpoint,_) = run_layers p inverse start ws wt inputs
-    let tape = loop states = replicate replay_size checkpoint for step < count-1 do
-      let l = layer_number inverse layers (start+step)
-      let next = map (\row ->
-        let (x,_,_,_,_,_) = coupling p inverse ws[l] wt[l] row
-        in x) states[step]
-      in states with [step+1] = next
-    in loop (sg,tg,delta) = (gs,gt,g) for j < count do
-      let l = layer_number inverse layers (end-1-j)
-      let (terms,dx) = unzip (map2 (layer_adjoint p inverse shift ws[l] wt[l]) tape[count-1-j] delta)
-      let sums = map (reduce (\(a,b,c,d) (e,f,k,r) -> (a+e,b+f,c+k,d+r))
-        (0f64,0f64,0f64,0f64)) (transpose terms)
-      let ds = map2 (\prev (a,b,_,_) -> [prev[0]+a,prev[1]+b]) sg[l] sums
-      let dt = map2 (\prev (_,_,c,d) -> [prev[0]+c,prev[1]+d]) tg[l] sums
-      in (sg with [l] = ds,tg with [l] = dt,dx)
+  let (gs,gt,g,_) = loop (sg,tg,delta,state) = (initial_s,initial_t,gradient,outputs) for j < layers do
+    let l = layer_number inverse layers (layers-1-j)
+    let previous = (if j+1 == layers then inputs else map (\row ->
+      let (x,_,_,_,_,_) = coupling p (!inverse) ws[l] wt[l] row
+      in x) state) :> [n][h*2]f32
+    let (terms,dx) = unzip (map2 (layer_adjoint p inverse shift ws[l] wt[l]) previous delta)
+    let sums = map (reduce (\(a,b,c,d) (e,f,k,r) -> (a+e,b+f,c+k,d+r))
+      (0f64,0f64,0f64,0f64)) (transpose terms)
+    let ds = map2 (\prev (a,b,_,_) -> [prev[0]+a,prev[1]+b]) sg[l] sums
+    let dt = map2 (\prev (_,_,c,d) -> [prev[0]+c,prev[1]+d]) tg[l] sums
+    in (sg with [l] = ds,tg with [l] = dt,dx,previous)
+  in (gs,gt,g)
 
 let active_slots [batch] (seq: i64) (lengths: [batch]i64) =
   filter (\i -> i % seq < lengths[i/seq]) (iota (batch*seq))
@@ -485,9 +460,9 @@ let select_rows [b][n][width][k] (indices: [k]i64) (input: [b][n][width]f16) =
 let residual [n][d] (mean: bool) (scale: f32) (x: [n][d]f32) (y: [n][d]f32) =
   let divisor = if mean then f64.max 1 (f64.i64 n * f64.i64 d) else 1
   let diff = map2 (map2 (\a b -> f64.f32 a - f64.f32 b)) x y
-  let loss = f64.sum (map (\e -> f64.min 10000 (e*e)) (flatten diff)) / divisor
+  let loss = f64.sum (map (\e -> if f64.abs e <= 100 then e*e else 200*f64.abs e - 10000) (flatten diff)) / divisor
   let grad = map (map (\e ->
-    if f64.abs e < 100 then finite32 (2*e*f64.f32 scale/divisor) else 0f32)) diff
+    finite32 (2*f64.max (-100) (f64.min 100 e)*f64.f32 scale/divisor))) diff
   in (loss,grad)
 
 let scale_gradients [l][h] (factor: f32) (values: [l][h][2]f64) =
@@ -528,17 +503,83 @@ entry rsf_stack_backward_gradients_fused [batch_size][seq_len][half][num_layers]
   let (recon_loss,dr) = residual grad_mean reconstruction_alpha reconstructed x
   let zeros = replicate num_layers (replicate half [0f64,0f64])
   let (rs,rt,dy) = if reconstruction_alpha > 0 then
-    backprop p true 0 weights_s weights_t y dr (copy zeros) (copy zeros)
+    backprop p true 0 weights_s weights_t y reconstructed dr (copy zeros) (copy zeros)
     else (copy zeros,copy zeros,dr)
   let upstream = map2 (map2 (\a b -> finite32 (f64.f32 a + f64.f32 b))) prediction dy
-  let (gs,gt,dx) = backprop p false (f64.f32 logdet_weight/divisor) weights_s weights_t
-                     x upstream (copy rs) (copy rt)
-  let delta = map2 (map2 (\a b -> finite32 (f64.f32 a - f64.f32 b))) dx dr
   let (_,ld_total) = run_layers p false num_layers weights_s weights_t x
+  let width = f64.i64 (i64.max 1 (num_layers*half))
+  let shift = (if grad_mean then 1 else f64.i64 (2*half)) * (-2)*f64.f32 logdet_weight*ld_total/(divisor*width*width*f64.i64 (i64.max 1 (length indices)))
+  let (gs,gt,dx) = backprop p false shift weights_s weights_t
+                     x y upstream (copy rs) (copy rt)
+  let delta = map2 (map2 (\a b -> finite32 (f64.f32 a - f64.f32 b))) dx dr
   let ld = ld_total / divisor
   in (scale_gradients gradient_scale gs, scale_gradients gradient_scale gt,
       copy (padded_delta batch_size seq_len indices delta),
-      finite32 (loss * f64.f32 forward_scale), finite32 recon_loss, finite32 ld)
+      finite32 (loss * f64.f32 forward_scale + recon_loss*f64.f32 reconstruction_alpha - shift*ld_total/2), finite32 recon_loss, finite32 ld)
+
+let angular [n][d] (mean: bool) (scale: f32) (rows: [n][d]f32) (targets: [n][d]f32) =
+  let divisor = if mean then f64.i64 (i64.max 1 n) else 1 / f64.i64 d
+  let (loss,grads) = unzip (tabulate n (\i ->
+    let x = rows[i]
+    let t = targets[i]
+    let neg = targets[(i+1)%i64.max 1 n]
+    let xx = 1e-12 + dot64 x x
+    let tx = f64.sqrt (xx*(1e-12 + dot64 t t))
+    let nx = f64.sqrt (xx*(1e-12 + dot64 neg neg))
+    let pos = dot64 x t / tx
+    let other = dot64 x neg / nx
+    let valid = dot64 t t > 0
+    let gap = if valid && t != neg then f64.max 0 (0.2+other-pos) else 0
+    let g = tabulate d (\j ->
+      let dp = f64.f32 t[j]/tx - pos*f64.f32 x[j]/xx
+      let dn = f64.f32 neg[j]/nx - other*f64.f32 x[j]/xx
+      in if valid then finite32 ((gap*(dn-dp)-dp)*f64.f32 scale/divisor) else 0)
+    in (if valid then 1-pos+gap*gap/2 else 0,g)))
+  in (f64.sum loss/divisor,grads)
+
+entry rsf_train_prediction [batch_size][seq_len][half][num_layers]
+  (targets: [batch_size][seq_len][half*2]f16)
+  (originals: [batch_size][seq_len][half*2]f16)
+  (lengths: [batch_size]i64)
+  (weights_s: [num_layers][half][2]f16)
+  (weights_t: [num_layers][half][2]f16)
+  (grad_mean: bool)
+  (gradient_scale: f32)
+  (clip_min: f32)
+  (clip_max: f32)
+  (reconstruction_alpha: f32)
+  (forward_scale: f32)
+  (logdet_weight: f32)
+  (diffusion: bool)
+  (radix: i64) (block: i64) (stages: i64)
+  : (*[num_layers][half][2]f32, *[num_layers][half][2]f32,
+     *[batch_size][seq_len][half*2]f32,
+     f32, f32, f32) =
+  let p = assert (reconstruction_alpha >= 0 && forward_scale >= 0 && gradient_scale >= 0)
+          (flow_config clip_min clip_max diffusion radix block stages)
+  let indices = active_slots seq_len lengths
+  let divisor = if grad_mean then f64.i64 (i64.max 1 (length indices)) else 1
+  let target = select_rows indices targets
+  let x = select_rows indices originals
+  let (y,total) = run_layers p false num_layers weights_s weights_t x
+  let (prediction,g) = angular grad_mean forward_scale y target
+  let (radial,gr) = residual grad_mean forward_scale y target
+  let upstream = map2 (map2 (+)) g gr
+  let zeros = replicate num_layers (replicate half [0f64,0f64])
+  let (rs,rt,direct,reverse) = if reconstruction_alpha > 0 then
+    let (back,_) = run_layers p true num_layers weights_s weights_t target
+    let (err,dr) = residual grad_mean reconstruction_alpha back x
+    let (s,t,_) = backprop p true 0 weights_s weights_t target back dr (copy zeros) (copy zeros)
+    in (s,t,dr,err)
+    else (copy zeros,copy zeros,map (map (\_ -> 0f32)) x,0f64)
+  let width = f64.i64 (i64.max 1 (num_layers*half))
+  let shift = (if grad_mean then 1 else f64.i64 (2*half)) * (-2)*f64.f32 logdet_weight*total/(divisor*width*width*f64.i64 (i64.max 1 (length indices)))
+  let (gs,gt,dx) = backprop p false shift weights_s weights_t x y upstream (copy rs) (copy rt)
+  let delta = map2 (map2 (-)) dx direct
+  let loss = (prediction+radial)*f64.f32 forward_scale + reverse*f64.f32 reconstruction_alpha - shift*total/2
+  in (scale_gradients gradient_scale gs, scale_gradients gradient_scale gt,
+      copy (padded_delta batch_size seq_len indices delta),
+      finite32 loss, finite32 reverse, finite32 (total/divisor))
 
 entry rsf_stack_midpoint_fused [batch_size][seq_len][half][num_layers]
   (inputs: [batch_size][seq_len][half*2]f16)
@@ -559,21 +600,22 @@ entry rsf_stack_midpoint_fused [batch_size][seq_len][half][num_layers]
   let split = num_layers/2
   let indices = active_slots seq_len lengths
   let divisor = if grad_mean then f64.i64 (i64.max 1 (length indices)) else 1
-  let shift = f64.f32 logdet_weight/divisor
   let x = select_rows indices inputs
   let target = select_rows indices targets
   let (z,ld_fwd) = run_layers p false split weights_s weights_t x
   let (w,ld_inv) = run_layers p true (num_layers-split) weights_s weights_t target
+  let volume_size = f64.i64 (i64.max 1 (num_layers*half))
+  let shift = (if grad_mean then 1 else f64.i64 (2*half)) * (-2) * f64.f32 logdet_weight * (ld_fwd+ld_inv) / (divisor*volume_size*volume_size*f64.i64 (i64.max 1 (length indices)))
   let (loss,gz) = residual grad_mean 1 z w
   let gw = map (map (\v -> -v)) gz
   let zeros n = replicate n (replicate half [0f64,0f64])
-  let (fs,ft,delta) = backprop p false shift weights_s[:split] weights_t[:split] x gz
+  let (fs,ft,delta) = backprop p false shift weights_s[:split] weights_t[:split] x z gz
                         (zeros split) (zeros split)
-  let (bs,bt,_) = backprop p true shift weights_s[split:] weights_t[split:] target gw
+  let (bs,bt,_) = backprop p true shift weights_s[split:] weights_t[split:] target w gw
                     (zeros (num_layers-split)) (zeros (num_layers-split))
   in (scale_gradients gradient_scale ((fs ++ bs) :> [num_layers][half][2]f64),
       scale_gradients gradient_scale ((ft ++ bt) :> [num_layers][half][2]f64),
-      copy (padded_delta batch_size seq_len indices (map (map (*gradient_scale)) delta)),
+      copy (padded_delta batch_size seq_len indices delta),
       finite32 loss, finite32 (ld_fwd / divisor), finite32 (ld_inv / divisor))
 
 let strict_keys [n][h] (x: [n][h]f32) =
@@ -689,3 +731,97 @@ entry rsf_stack_inverse_causal [batch_size][seq_len][half][num_layers]
   : *[batch_size][seq_len][half*2]f16 =
   let p = flow_config clip_min clip_max diffusion radix block stages
   in causal_stack strict_keys p true weights_s weights_t outputs
+
+let permute_row [width] (distance:i64) (row:[width]f32) =
+  tabulate width (\j -> row[(j+distance)%width])
+
+let causal_keys [n][h] (x:[n][h]f32) =
+  map2 (\i row -> map (\v -> v / f32.sqrt (f32.i64 (i64.max 1 i))) row)
+    (iota n) (strict_keys x)
+
+let sequence_layer [n][h] (p:flow) (layer:i64) (ws:[h][2]f16) (wt:[h][2]f16)
+                   (x:[n][h*2]f32) =
+  let rows = map (permute_row (layer+1)) x
+  let second = map (\row -> row[h:] :> [h]f32) rows
+  let keys = causal_keys second
+  in unzip (map3 (\row key b ->
+    let (s,_) = unzip (map2 (log_scale p) ws key)
+    let u = map2 (dilate false) (row[:h] :> [h]f32) s
+    in (rotate p u (map3 (translate false) wt u b), f64.sum (map f64.f32 s)))
+    rows keys second)
+
+let sequence_adjoint [n][h] (p:flow) (layer:i64) (volume:f64)
+                     (ws:[h][2]f16) (wt:[h][2]f16)
+                     (x:[n][h*2]f32) (grad:[n][h*2]f32) (length_n:i64) =
+  let (u,v) = unzip (map (unrotate p h) x)
+  let (du,dv) = unzip (map (unrotate p h) grad)
+  let second = map2 (map3 (translate true) wt) u v
+  let keys = causal_keys second
+  let terms = tabulate n (\i -> tabulate h (\j ->
+    let (s,active) = log_scale p ws[j] keys[i,j]
+    let a = dilate true u[i,j] s
+    let db = f64.f32 dv[i,j]
+    let mixed = f64.f32 du[i,j] + f64.f16 wt[j,0]*db
+    let ds = if active && i<length_n then mixed*f64.f32 u[i,j]+volume else 0
+    let dk = ds*f64.f16 ws[j,0]/f64.sqrt (f64.i64 (i64.max 1 i))
+    in (a,finite32 (mixed*f64.exp (f64.f32 s)),finite32 dk,
+        (ds*f64.f32 keys[i,j],ds,db*f64.f32 u[i,j],db))))
+  let first = map (map (\(a,_,_,_) -> a)) terms
+  let da = map (map (\(_,a,_,_) -> a)) terms
+  let dk = map (map (\(_,_,k,_) -> k)) terms
+  let db = map2 (map2 (+)) dv (reverse (strict_keys (reverse dk)))
+  let join a b = permute_row (-layer-1) ((a ++ b) :> [h*2]f32)
+  in (map2 join first second, map2 join da db,map (map (\(_,_,_,t) -> t)) terms)
+
+entry rsf_train_causal [b][n][h][layers]
+  (targets:[b][n][h*2]f16) (inputs:[b][n][h*2]f16) (lengths:[b]i64)
+  (ws:[layers][h][2]f16) (wt:[layers][h][2]f16)
+  (mean:bool) (factor:f32) (lo:f32) (hi:f32) (inverse_weight:f32)
+  (forward_weight:f32) (volume_weight:f32) (diffusion:bool)
+  (radix:i64) (block:i64) (stages:i64)
+  : (*[layers][h][5]f32,*[layers][h][5]f32,*[b][n][h*2]f32,f32,f32,f32) =
+  let p = assert (inverse_weight==0 && forward_weight>=0 && volume_weight>=0)
+          (flow_config lo hi diffusion radix block stages)
+  let indices = active_slots n lengths
+  let start = map (map (map f32.f16)) inputs
+  let (y,total) = loop (x,ld) = (start,0f64) for l < layers do
+    let (out,volumes) = unzip (map (sequence_layer p l ws[l] wt[l]) x)
+    let flat = flatten volumes
+    in (out,ld+f64.sum (map (\i -> flat[i]) indices))
+  let target = select_rows indices targets
+  let flat = flatten y
+  let active = map (\i -> flat[i]) indices
+  let (angular_loss,g) = angular mean forward_weight active target
+  let (radial,gr) = residual mean forward_weight active target
+  let upstream = padded_delta b n indices (map2 (map2 (+)) g gr)
+  let count = f64.i64 (i64.max 1 (length indices))
+  let divisor = if mean then count else 1
+  let width = f64.i64 (i64.max 1 (layers*h))
+  let volume = (if mean then 1 else f64.i64 (2*h)) * 2*f64.f32 volume_weight*total/(width*width*count*divisor)
+  let zeros = replicate layers (replicate h (replicate 5 0f64))
+  let (gs,gt,delta,reconstructed) =
+    loop (sg,tg,grad,state) = (copy zeros,copy zeros,upstream,y) for step < layers do
+      let l = layers-1-step
+      let result = map3 (sequence_adjoint p l volume ws[l] wt[l]) state grad lengths
+      let previous = map (\(x,_,_) -> x) result
+      let dx = map (\(_,x,_) -> x) result
+      let sample_sums = map (\(_,_,terms) -> map (reduce
+        (\(a1,b1,c1,d1) (a2,b2,c2,d2) -> (a1+a2,b1+b2,c1+c2,d1+d2))
+        (0f64,0f64,0f64,0f64)) (transpose terms)) result
+      let moments len a b1 =
+        let weight = if len==0 then 0 else if mean then count/f64.i64 len else 1
+        in [a,b1,a*a*weight,a*b1*weight,b1*b1*weight]
+      let sums samples = reduce (map2 (+)) (replicate 5 0f64) samples
+      let ds = map (\col -> sums (map2 (\len (a1,b1,_,_) -> moments len a1 b1) lengths col)) (transpose sample_sums)
+      let dt = map (\col -> sums (map2 (\len (_,_,c1,d1) -> moments len c1 d1) lengths col)) (transpose sample_sums)
+      in (sg with [l] = ds,tg with [l] = dt,dx,previous)
+  let actual = flatten reconstructed
+  let expected = flatten start
+  let (drift,_) = residual mean 0 (map (\i -> actual[i]) indices) (map (\i -> expected[i]) indices)
+  let loss = (angular_loss+radial)*f64.f32 forward_weight+volume*total/2
+  let scale = map (map (map (\x -> finite32 (f64.f32 factor*x))))
+  in (scale gs,scale gt,copy delta,
+      finite32 loss,finite32 drift,finite32 (total/divisor))
+
+entry zeros_tensor_f32 (rows:i64) (cols:i64) (width:i64) : *[rows][cols][width]f32 =
+  replicate rows (replicate cols (replicate width 0f32))

@@ -1220,6 +1220,7 @@ pub const CouplingBatch = struct {
         if (params.dim != self.dim) return core_types.RSFBindingError.RSFDimMismatch;
         try scratch.require(mask.seq_len, self.dim);
         const p = try params.params();
+        if (mask.seq_len == 0 or self.count % mask.seq_len != 0) return error.InvalidSequenceLength;
         const sequences = self.count / mask.seq_len;
         var total: f64 = 0.0;
         for (0..sequences) |s| {
@@ -1230,13 +1231,13 @@ pub const CouplingBatch = struct {
                 mask.*,
                 scratch.x1,
                 scratch.x2,
-                scratch.x1,
-                scratch.x2,
+                scratch.y1,
+                scratch.y2,
                 scratch.key,
                 scratch.scale,
                 scratch.trans,
             );
-            scatterHalves(scratch.x1, scratch.x2, mask.seq_len, self.dim, self.rows.items[base .. base + mask.seq_len * self.rowLen()]);
+            scatterHalves(scratch.y1, scratch.y2, mask.seq_len, self.dim, self.rows.items[base .. base + mask.seq_len * self.rowLen()]);
         }
         return total;
     }
@@ -1247,6 +1248,7 @@ pub const CouplingBatch = struct {
         if (params.dim != self.dim) return core_types.RSFBindingError.RSFDimMismatch;
         try scratch.require(mask.seq_len, self.dim);
         const p = try params.params();
+        if (mask.seq_len == 0 or self.count % mask.seq_len != 0) return error.InvalidSequenceLength;
         const sequences = self.count / mask.seq_len;
         for (0..sequences) |s| {
             const base = s * mask.seq_len * self.rowLen();
@@ -1256,18 +1258,20 @@ pub const CouplingBatch = struct {
                 mask.*,
                 scratch.x1,
                 scratch.x2,
-                scratch.x1,
-                scratch.x2,
+                scratch.y1,
+                scratch.y2,
                 scratch.key,
                 scratch.scale,
                 scratch.trans,
             );
-            scatterHalves(scratch.x1, scratch.x2, mask.seq_len, self.dim, self.rows.items[base .. base + mask.seq_len * self.rowLen()]);
+            scatterHalves(scratch.y1, scratch.y2, mask.seq_len, self.dim, self.rows.items[base .. base + mask.seq_len * self.rowLen()]);
         }
     }
 };
 
 pub const CausalCouplingScratch = struct {
+    y1: []f32,
+    y2: []f32,
     x1: []f32,
     x2: []f32,
     key: []f32,
@@ -1280,12 +1284,29 @@ pub const CausalCouplingScratch = struct {
     const Self = @This();
 
     pub fn init(allocator: Allocator, seq_len: usize, dim: usize) !Self {
+        const count = try std.math.mul(usize, seq_len, dim);
+        const x1 = try allocator.alloc(f32, count);
+        errdefer allocator.free(x1);
+        const x2 = try allocator.alloc(f32, count);
+        errdefer allocator.free(x2);
+        const y1 = try allocator.alloc(f32, count);
+        errdefer allocator.free(y1);
+        const y2 = try allocator.alloc(f32, count);
+        errdefer allocator.free(y2);
+        const key = try allocator.alloc(f32, dim);
+        errdefer allocator.free(key);
+        const scale = try allocator.alloc(f32, dim);
+        errdefer allocator.free(scale);
+        const trans = try allocator.alloc(f32, dim);
+        errdefer allocator.free(trans);
         return Self{
-            .x1 = try allocator.alloc(f32, seq_len * dim),
-            .x2 = try allocator.alloc(f32, seq_len * dim),
-            .key = try allocator.alloc(f32, dim),
-            .scale = try allocator.alloc(f32, dim),
-            .trans = try allocator.alloc(f32, dim),
+            .x1 = x1,
+            .x2 = x2,
+            .y1 = y1,
+            .y2 = y2,
+            .key = key,
+            .scale = scale,
+            .trans = trans,
             .seq_len = seq_len,
             .dim = dim,
             .allocator = allocator,
@@ -1293,6 +1314,10 @@ pub const CausalCouplingScratch = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.allocator.free(self.y1);
+        self.allocator.free(self.y2);
+        self.y1 = &.{};
+        self.y2 = &.{};
         self.allocator.free(self.x1);
         self.allocator.free(self.x2);
         self.allocator.free(self.key);
