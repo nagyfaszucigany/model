@@ -30,6 +30,7 @@ const MAX_DISTRIBUTED_VOCAB_SIZE: u64 = 1 << 24;
 const MAX_DISTRIBUTED_GRAPH_NODES: u32 = 1 << 20;
 const MAX_DISTRIBUTED_GRAPH_EDGES: u32 = 1 << 24;
 const MAX_DISTRIBUTED_ID_LENGTH: u32 = 1 << 20;
+const chat_page_html = @embedFile("chat_page.html");
 const MAX_DISTRIBUTED_NODE_DATA_LENGTH: u32 = 1 << 24;
 
 fn checkpointOpenReadFile(path: []const u8) !fs.File {
@@ -938,14 +939,16 @@ pub const InferenceServer = struct {
                 request.head.expect = "100-continue";
             }
 
-            const is_health = request.head.method == .GET and mem.eql(u8, request.head.target, "/v1/health");
+            const target_path = mem.splitScalar(u8, request.head.target, '?').first();
+            const is_health = request.head.method == .GET and mem.eql(u8, target_path, "/v1/health");
+            const is_chat_page = request.head.method == .GET and (mem.eql(u8, target_path, "/") or mem.eql(u8, target_path, "/index.html"));
             const is_inference = request.head.method == .POST and mem.eql(u8, request.head.target, "/v1/inference");
             const is_batch = request.head.method == .POST and mem.eql(u8, request.head.target, "/v1/batch_inference");
-            if (!is_health and !is_inference and !is_batch) {
+            if (!is_health and !is_chat_page and !is_inference and !is_batch) {
                 try sendError(&request, allocator, "Endpoint not found", .not_found);
                 return;
             }
-            if (!is_health) {
+            if (!is_health and !is_chat_page) {
                 if (self.api_key) |expected| {
                     if (!checkAuthorization(&request, expected)) {
                         try sendError(&request, allocator, "Invalid or missing API key", .unauthorized);
@@ -971,7 +974,9 @@ pub const InferenceServer = struct {
                 _ = try reader.read(&empty);
             }
 
-            if (is_health) {
+            if (is_chat_page) {
+                try self.handleChatPage(&request);
+            } else if (is_health) {
                 try self.handleHealth(&request, allocator);
             } else if (is_inference) {
                 try self.handleInference(&request, body, allocator);
@@ -1007,6 +1012,20 @@ pub const InferenceServer = struct {
             authenticated = constantTimeEqual(mem.trim(u8, value[7..], " \t"), expected_key);
         }
         return authenticated;
+    }
+
+    fn handleChatPage(self: *InferenceServer, http: *std.http.Server.Request) !void {
+        _ = self;
+        try http.respond(chat_page_html, .{
+            .status = .ok,
+            .keep_alive = true,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "X-Content-Type-Options", .value = "nosniff" },
+                .{ .name = "Content-Security-Policy", .value = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'" },
+            },
+        });
     }
 
     fn handleHealth(self: *InferenceServer, http: *std.http.Server.Request, allocator: Allocator) !void {

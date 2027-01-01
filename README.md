@@ -136,6 +136,33 @@ inference endpoint. Training itself keeps its own watchdogs
 (`JAIDE_BENCH_INIT_DEADLINE`, `JAIDE_BENCH_IDLE_WATCHDOG`) so a stalled step is
 reported by name instead of waiting for the container timeout.
 
+## Web chat
+
+The inference server also serves a small browser chat page at `/` (and
+`/index.html`). The page is `src/api/chat_page.html`, embedded into the server
+binary; it needs no build step and no external assets.
+
+```sh
+zig build inference-server
+JAIDE_API_KEY=<key> zig-out/bin/jaide-inference-server --host 127.0.0.1 --port 8080 --model <checkpoint>
+# then open http://127.0.0.1:8080/
+```
+
+The page posts to `POST /v1/inference` with `max_tokens: 256`. When the server
+requires an API key, the page asks for it after the first `401` and keeps it in
+`sessionStorage` for the tab. The attachment button only reads text files
+locally (up to 256 KiB) and inserts their contents into the message box; nothing
+is uploaded. The header shows the `GET /v1/health` model state.
+
+The input row keeps the structure of the liquid-glass markup it was rebuilt
+from (`.ib-row`, `.ibox`, `#ta`, `#btn-gal`, `#sbtn`, `#sico`, `data-haptic`,
+`data-lg-engine-mount`), but the pre-generated base64 displacement maps and
+inline SVG filter blobs of that markup are not vendored: the page generates one
+SVG displacement filter procedurally at runtime instead, and the CSS
+`backdrop-filter` glass layers serve as the fallback where SVG filters behind
+`backdrop-filter` are unsupported. Send is a submit button inside the form so
+Enter-to-send works with native form semantics.
+
 ## Tests
 
 ```sh
